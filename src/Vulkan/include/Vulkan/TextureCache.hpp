@@ -102,10 +102,7 @@ public:
 
 private:
     std::optional<VmaImageParameters> CreateTex(TextureKey);
-    void                              allocateCmd();
     void                              purgeQueuedWorkForKey(std::string_view key);
-    vvk::CommandBuffers               m_tex_cmds;
-    vvk::CommandBuffer                m_tex_cmd;
 
     struct ImageCacheRevision {
         uint64_t content { 0 };

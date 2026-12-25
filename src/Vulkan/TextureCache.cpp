@@ -158,54 +158,6 @@ VkSamplerCreateInfo GenSamplerInfo(const TextureSample& sam, uint32_t mipmap_lev
     return sampler_info;
 }
 
-VkResult TransImgLayout(const vvk::Queue& queue, vvk::CommandBuffer& cmd,
-                        const ImageParameters& image, VkImageLayout layout) {
-    VkResult result;
-    do {
-        result = cmd.Begin(VkCommandBufferBeginInfo {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .pNext = nullptr,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        });
-        if (result != VK_SUCCESS) break;
-
-        VkImageSubresourceRange subresourceRange {
-            .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel   = 0,
-            .levelCount     = VK_REMAINING_MIP_LEVELS,
-            .baseArrayLayer = 0,
-            .layerCount     = VK_REMAINING_ARRAY_LAYERS,
-        };
-        {
-            VkImageMemoryBarrier out_bar {
-                .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .pNext            = nullptr,
-                .srcAccessMask    = VK_ACCESS_MEMORY_WRITE_BIT,
-                .dstAccessMask    = VK_ACCESS_MEMORY_READ_BIT,
-                .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
-                .newLayout        = layout,
-                .image            = image.handle,
-                .subresourceRange = subresourceRange,
-            };
-            cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                VK_DEPENDENCY_BY_REGION_BIT,
-                                out_bar);
-        }
-        result = cmd.End();
-        if (result != VK_SUCCESS) break;
-
-        VkSubmitInfo sub_info {
-            .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .pNext              = nullptr,
-            .commandBufferCount = 1,
-            .pCommandBuffers    = cmd.address(),
-        };
-        result = queue.Submit(sub_info);
-    } while (false);
-    return result;
-}
-
 void RecordClearNewRenderTargetToTransparentBlack(vvk::CommandBuffer& cmd,
                                                   const ImageParameters& image) {
     VkImageSubresourceRange subresourceRange {
@@ -793,29 +745,16 @@ std::optional<ExImageParameters> TextureCache::CreateExTex(uint32_t width, uint3
         .unnormalizedCoordinates = false,
     };
 
-    auto opt = CreateExImage(width,
-                             height,
-                             format,
-                             tiling,
-                             sampler_info,
-                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                             m_device.device(),
-                             m_device.gpu(),
-                             export_mode,
-                             export_drm_fourcc,
-                             m_device.supportExt(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)
-                                 ? export_drm_modifiers
-                                 : std::span<const uint64_t> {},
-                             memory_preference);
-    if (opt.has_value()) {
-        const auto& eximg = opt.value();
-
-        if (! m_tex_cmd) allocateCmd();
-        TransImgLayout(m_device.graphics_queue().handle, m_tex_cmd, eximg, VK_IMAGE_LAYOUT_GENERAL);
-        VVK_CHECK(m_device.handle().WaitIdle());
-    }
-    return opt;
+    // FinPass discards every pixel and transitions the slot from UNDEFINED
+    // to TRANSFER_DST on first use. No initial queue work is needed here.
+    return CreateExImage(width, height, format, tiling, sampler_info,
+                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                         m_device.device(), m_device.gpu(), export_mode, export_drm_fourcc,
+                         m_device.supportExt(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)
+                             ? export_drm_modifiers
+                             : std::span<const uint64_t> {},
+                         memory_preference);
 }
 
 ImageSlotsRef TextureCache::CreateTex(Image& image) {
@@ -883,12 +822,6 @@ std::optional<ImageSlotsRef> TextureCache::FindTex(std::string_view key) const {
     if (texture_it == m_tex_map.end()) return std::nullopt;
     if (!TextureSlotsResident(texture_it->second)) return std::nullopt;
     return ImageSlotsRef(texture_it->second);
-}
-
-void TextureCache::allocateCmd() {
-    const auto& pool = m_device.cmd_pool();
-    VVK_CHECK(pool.Allocate(1, VK_COMMAND_BUFFER_LEVEL_PRIMARY, m_tex_cmds));
-    m_tex_cmd = vvk::CommandBuffer(m_tex_cmds[0], m_device.handle().Dispatch());
 }
 
 std::optional<VmaImageParameters> TextureCache::CreateTex(TextureKey tex_key) {
