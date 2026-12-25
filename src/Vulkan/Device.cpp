@@ -61,11 +61,6 @@ bool Device::CheckGPU(vvk::PhysicalDevice gpu, std::span<const Extension> exts, 
             }
         }
     }
-    const auto features = gpu.GetFeatures();
-    if (! features.geometryShader) {
-        LOG_INFO("reject vulkan device \"%s\": missing geometryShader feature", gpu_props.deviceName);
-        return false;
-    }
     return true;
 }
 
@@ -145,14 +140,8 @@ bool Device::Create(Instance& inst,
             return s.c_str();
         });
     bool rq_surface = ! inst.offscreen();
-    const auto gpu_props = inst.gpu().GetProperties();
     const auto supported_features = inst.gpu().GetFeatures();
-    if (! supported_features.geometryShader) {
-        LOG_ERROR("cannot create vulkan device '%s': required geometryShader feature is unavailable",
-                  gpu_props.deviceName);
-        return false;
-    }
-    device.m_features.geometryShader = VK_TRUE;
+    device.m_features.geometryShader = supported_features.geometryShader;
     device.m_features.samplerAnisotropy = supported_features.samplerAnisotropy;
     VVK_CHECK_BOOL_RE(vvk::Device::Create(device.m_device,
                                           *device.m_gpu,

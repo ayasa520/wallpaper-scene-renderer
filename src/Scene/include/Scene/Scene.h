@@ -109,6 +109,9 @@ public:
         int                        built_quality { -1 };
     };
 
+    // Dynamic layers must select the same shader stages as the initial scene.
+    bool geometryShadersEnabled { true };
+
     // HDR materials require both authored Bloom and HDR to be enabled when the scene loads.
     // Keep that initial eligibility separate from live Bloom properties: scripts can change
     // the post-process effect without changing an already compiled material's combinations

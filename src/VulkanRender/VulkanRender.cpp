@@ -217,6 +217,9 @@ VulkanRender::VulkanRender(): pImpl(std::make_unique<Impl>()) {}
 VulkanRender::~VulkanRender() { pImpl->destroy(); };
 
 bool VulkanRender::inited() const { return pImpl->m_inited; }
+bool VulkanRender::supportsGeometryShaders() const {
+    return pImpl->m_device->features().geometryShader;
+}
 
 bool VulkanRender::init(RenderInitInfo info) { return pImpl->init(info); }
 void VulkanRender::destroy() { pImpl->destroy(); }

@@ -78,7 +78,6 @@ struct ParseContext {
 enum class GeometryStagePolicy {
     Disabled,
     MatchMaterial,
-    Required,
 };
 
 struct MaterialLoadResult {

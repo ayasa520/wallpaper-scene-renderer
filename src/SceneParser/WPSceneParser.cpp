@@ -938,27 +938,15 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         .preprocess_info = {},
         .debug_name      = wpmat.shader + ".vert",
     });
-    if (geometry_stage != GeometryStagePolicy::Disabled) {
+    if (geometry_stage == GeometryStagePolicy::MatchMaterial && pScene->geometryShadersEnabled) {
         const auto geometry_path = shaderPath + ".geom";
-        const bool geometry_source_exists = vfs.Contains(geometry_path);
-        if (! geometry_source_exists && geometry_stage == GeometryStagePolicy::Required) {
-            LOG_ERROR("material '%s' required geometry shader source missing shader='%s' path='%s'",
-                      wpmat.shader.c_str(),
-                      wpmat.shader.c_str(),
-                      geometry_path.c_str());
-            return std::nullopt;
-        }
-        if (geometry_source_exists) {
+        if (vfs.Contains(geometry_path)) {
             sd_units.push_back(WPShaderUnit {
                 .stage           = ShaderType::GEOMETRY,
                 .src             = fs::GetFileContent(vfs, geometry_path),
                 .preprocess_info = {},
                 .debug_name      = wpmat.shader + ".geom",
             });
-            // GS_ENABLED describes a stage that was successfully materialized. It is deliberately
-            // set after the VFS check so combo state and mesh topology cannot claim a geometry ABI
-            // that the selected material does not actually provide.
-            pWPShaderInfo->combos["GS_ENABLED"] = "1";
             geometry_stage_loaded = true;
         }
     }
@@ -1071,6 +1059,12 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
     for (const auto& el : wpmat.combos) {
         pWPShaderInfo->combos[el.first] = std::to_string(el.second);
     }
+    // The compiled stages and the mesh must agree even when an authored combo
+    // requests geometry expansion on a device without geometry shaders.
+    if (geometry_stage_loaded)
+        pWPShaderInfo->combos["GS_ENABLED"] = "1";
+    else if (geometry_stage != GeometryStagePolicy::Disabled)
+        pWPShaderInfo->combos.erase("GS_ENABLED");
 
     // This host-owned compile flag is not a request for HDR bloom or float output storage.
     // Inject it after authored combinations so every ordinary material loader, including
@@ -4382,10 +4376,8 @@ bool wallpaper::CreateDynamicSceneLayer(
 
 std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std::string& buf,
                                             fs::VFS& vfs, audio::SoundManager& sm,
-                                            const UserPropertyMap*  user_properties,
-                                            double                  text_render_scale,
-                                            std::array<uint32_t, 2> output_extent,
-                                            int32_t                 postprocessing_quality) {
+                                            const UserPropertyMap* user_properties,
+                                            RenderOptions options) {
     nlohmann::json json;
     if (! PARSE_JSON(buf, json)) return nullptr;
 
@@ -4513,7 +4505,8 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     }
 
     InitContext(context, vfs, sc, scene_id);
-    context.scene->bloom.quality = postprocessing_quality;
+    context.scene->geometryShadersEnabled = options.geometry_shaders;
+    context.scene->bloom.quality = options.postprocessing_quality;
     // Material eligibility belongs to the authored scene at load time. Read literal flags
     // or a property's initial value without evaluating its user binding or script; the live
     // Bloom state parsed above has a different lifetime and must not select shader families.
@@ -4530,7 +4523,7 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     const bool authored_hdr = authored_flag_enabled("hdr");
     context.scene->hdrMaterialsEligible = authored_bloom && authored_hdr;
     LOG_INFO("SceneMaterialQuality: quality=%d authored-bloom=%s authored-hdr=%s hdr-materials=%s",
-             postprocessing_quality, authored_bloom ? "true" : "false",
+             options.postprocessing_quality, authored_bloom ? "true" : "false",
              authored_hdr ? "true" : "false", context.scene->UsesHdrMaterials() ? "true" : "false");
     for (const auto& obj : wp_objs) {
         // Every authored object becomes exactly one SceneObject in parse order before per-type
@@ -4543,10 +4536,9 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     // The output framebuffer already exists when a scene loads. Record its extent before objects
     // are materialized so fullscreen layers can size their effect targets from it; the renderer
     // refreshes the same field with the identical extent when it frames the first output.
-    context.scene->physicalOutputExtent = output_extent;
+    context.scene->physicalOutputExtent = options.output_extent;
     // Text atlases and effect ping-pong stay in the authored letter box. Desktop density is
     // applied when those results are composited, not by rebuilding glyphs at the output scale.
-    (void)text_render_scale;
     context.scene->textRenderScale = 1.0;
     for (const auto dependency_source_id : dependency_source_ids) {
         context.scene->MarkLayerOffscreenDependencySource(dependency_source_id);
@@ -4697,5 +4689,5 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
 
 std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std::string& buf,
                                             fs::VFS& vfs, audio::SoundManager& sm) {
-    return Parse(scene_id, buf, vfs, sm, nullptr);
+    return Parse(scene_id, buf, vfs, sm, nullptr, {});
 }

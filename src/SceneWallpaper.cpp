@@ -361,15 +361,11 @@ public:
             m_scene_loaded.store(false, std::memory_order_release);
     }
 
-    double textRenderScale() const {
-        // Text stays in the authored letter box. Desktop render scale is applied when the
-        // composited result is presented, not by enlarging atlases or effect ping-pong.
-        return 1.0;
+    WPSceneParser::RenderOptions renderOptions(int32_t quality) const {
+        return { .output_extent = { m_output_width, m_output_height },
+                 .postprocessing_quality = quality,
+                 .geometry_shaders = m_render->supportsGeometryShaders() };
     }
-
-    // Pixel size of the output framebuffer the renderer was initialized (or last reconfigured)
-    // with. Scene loading uses it to size fullscreen effect targets, which sample that framebuffer.
-    std::array<uint32_t, 2> outputExtent() const { return { m_output_width, m_output_height }; }
 
 private:
     void RefreshRenderGraphIfNeeded() {
@@ -1330,9 +1326,7 @@ void MainHandler::loadScene() {
                                      vfs,
                                      *m_sound_manager,
                                      &m_user_properties,
-                                     m_render_handler->textRenderScale(),
-                                     m_render_handler->outputExtent(),
-                                     m_postprocessing_quality);
+                                     m_render_handler->renderOptions(m_postprocessing_quality));
         LOG_INFO("SceneLoad: stage=parse-complete");
         scene->SetReflectionsEnabled(m_reflections_enabled);
         scene->volumetrics.quality = m_volumetrics_quality;

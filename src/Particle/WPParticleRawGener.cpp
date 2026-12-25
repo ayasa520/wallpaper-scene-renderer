@@ -58,6 +58,8 @@ enum class ParticleVertexAttr : usize {
     Color,
     TexCoordVec4,
     TexCoordC2,
+    TexCoordC3,
+    TexCoordC4,
     TexCoordVec4C1,
     TexCoordVec4C2,
     TexCoordVec4C3,
@@ -68,7 +70,8 @@ enum class ParticleVertexAttr : usize {
 constexpr std::array<std::string_view, static_cast<usize>(ParticleVertexAttr::Count)>
     kParticleVertexAttrNames {
         WE_IN_POSITION,       WE_IN_POSITIONVEC4,   WE_IN_COLOR,
-        WE_IN_TEXCOORDVEC4,   WE_IN_TEXCOORDC2,     WE_IN_TEXCOORDVEC4C1,
+        WE_IN_TEXCOORDVEC4,   WE_IN_TEXCOORDC2,     WE_IN_TEXCOORDC3,
+        WE_IN_TEXCOORDC4,     WE_IN_TEXCOORDVEC4C1,
         WE_IN_TEXCOORDVEC4C2, WE_IN_TEXCOORDVEC4C3, WE_IN_TEXCOORDVEC3C2,
     };
 
@@ -84,6 +87,7 @@ struct ParticleVertexLayout {
     };
 
     usize stride { 0 };
+    std::optional<usize> corner_offset;
     std::array<Attribute, static_cast<usize>(ParticleVertexAttr::Count)> attributes {};
 
     const Attribute& At(ParticleVertexAttr attr) const noexcept {
@@ -91,8 +95,9 @@ struct ParticleVertexLayout {
     }
 };
 
-std::optional<ParticleVertexLayout> ResolveParticleVertexLayout(const SceneVertexArray& vertices,
-                                                                 const ParticleRenderDiagnostics& diagnostics) {
+std::optional<ParticleVertexLayout> ResolveParticleVertexLayout(
+    const SceneVertexArray& vertices, const ParticleRenderPlan& plan,
+    const ParticleRenderDiagnostics& diagnostics) {
     ParticleVertexLayout layout;
     for (const auto& attribute : vertices.Attributes()) {
         const usize width = SceneVertexArray::TypeCount(attribute.type);
@@ -119,6 +124,17 @@ std::optional<ParticleVertexLayout> ResolveParticleVertexLayout(const SceneVerte
                   layout.stride,
                   vertices.OneSize());
         return std::nullopt;
+    }
+    if (plan.expansion == ParticleExpansionMode::IndexedQuad) {
+        const auto corner = plan.IsRope()
+            ? (plan.thick_format ? ParticleVertexAttr::TexCoordC4 : ParticleVertexAttr::TexCoordC3)
+            : ParticleVertexAttr::TexCoordVec4;
+        const auto& attribute = layout.At(corner);
+        if (attribute.width < 2) {
+            LOG_ERROR("missing particle quad corner for %s", diagnostics.renderer_name);
+            return std::nullopt;
+        }
+        layout.corner_offset = attribute.offset;
     }
     return layout;
 }
@@ -169,29 +185,26 @@ public:
         return Write(attr, std::span<const float>(values));
     }
 
-    bool EnsureCapacity(size_t additional_vertices, std::string_view operation) const {
-        if (next_vertex_ <= vertex_capacity_ &&
-            additional_vertices <= vertex_capacity_ - next_vertex_) {
-            return true;
+    // Check capacity as we write each vertex. The caller drops the entire
+    // draw on failure, so there is no need to count live particles in advance.
+    bool Commit() {
+        if (! layout_.corner_offset) return CommitVertex();
+        constexpr std::array<std::array<float, 2>, 4> corners {{
+            { 0.0f, 1.0f }, { 1.0f, 1.0f }, { 1.0f, 0.0f }, { 0.0f, 0.0f },
+        }};
+        for (const auto& corner : corners) {
+            std::copy(corner.begin(), corner.end(), storage_.data() + *layout_.corner_offset);
+            if (! CommitVertex()) return false;
         }
-        LOG_ERROR("particle vertex capacity exceeded object='%.*s' material='%.*s' renderer=%s "
-                  "expansion=%s operation='%.*s' written=%zu requested=%zu capacity=%zu",
-                  static_cast<int>(diagnostics_.object_name.size()),
-                  diagnostics_.object_name.data(),
-                  static_cast<int>(diagnostics_.material_name.size()),
-                  diagnostics_.material_name.data(),
-                  diagnostics_.renderer_name,
-                  diagnostics_.expansion_name,
-                  static_cast<int>(operation.size()),
-                  operation.data(),
-                  next_vertex_,
-                  additional_vertices,
-                  vertex_capacity_);
-        return false;
+        return true;
     }
 
-    bool Commit() {
-        if (! vertices_.SetVertexs(next_vertex_, storage_)) {
+    size_t Written() const noexcept { return next_vertex_; }
+    const ParticleRenderDiagnostics& Diagnostics() const noexcept { return diagnostics_; }
+
+private:
+    bool CommitVertex() {
+        if (next_vertex_ >= vertex_capacity_ || ! vertices_.SetVertexs(next_vertex_, storage_)) {
             LOG_ERROR("particle vertex commit failed object='%.*s' material='%.*s' renderer=%s "
                       "expansion=%s vertex=%zu capacity=%zu",
                       static_cast<int>(diagnostics_.object_name.size()),
@@ -208,10 +221,6 @@ public:
         return true;
     }
 
-    size_t Written() const noexcept { return next_vertex_; }
-    const ParticleRenderDiagnostics& Diagnostics() const noexcept { return diagnostics_; }
-
-private:
     SceneVertexArray&          vertices_;
     ParticleVertexLayout       layout_;
     ParticleRenderDiagnostics diagnostics_;
@@ -235,19 +244,6 @@ bool ForEachLiveParticle(std::span<const std::unique_ptr<ParticleInstance>> inst
         }
     }
     return true;
-}
-
-size_t CountLiveParticles(std::span<const std::unique_ptr<ParticleInstance>> instances) {
-    size_t live_particle_count { 0 };
-    for (const auto& instance : instances) {
-        if (instance->IsNoLiveParticle()) continue;
-        const auto particles = instance->Particles();
-        live_particle_count += static_cast<size_t>(std::count_if(
-            particles.begin(), particles.end(), [](const Particle& p) {
-                return ParticleModify::LifetimeOk(p);
-            }));
-    }
-    return live_particle_count;
 }
 
 struct SpriteParticleRenderData {
@@ -287,79 +283,26 @@ bool WriteSpriteCommonAttributes(ParticleVertexWriter& writer,
     return ! thick_format || writer.Write(ParticleVertexAttr::TexCoordVec4C1, data.velocity_lifetime);
 }
 
-bool GenParticlePointData(std::span<const std::unique_ptr<ParticleInstance>> instances,
-                          const ParticleRawGenSpecOp& specOp, bool thick_format,
-                          ParticleVertexWriter& writer, float alpha_multiplier) {
-    if (! writer.EnsureCapacity(CountLiveParticles(instances), "sprite-point")) return false;
-
+bool GenSpriteParticleData(std::span<const std::unique_ptr<ParticleInstance>> instances,
+                           const ParticleRawGenSpecOp& specOp, const ParticleRenderPlan& plan,
+                           ParticleVertexWriter& writer, float alpha_multiplier) {
     return ForEachLiveParticle(instances, [&](const ParticleInstance& instance,
                                                const Particle& particle) {
         const auto data =
             PrepareSpriteParticleData(instance, particle, specOp, alpha_multiplier);
         writer.BeginVertex();
-        // Point-expanded materials receive simulation rotation and size directly; their geometry
-        // stage creates the four authored corners after the vertex shader has run once.
-        return WriteSpriteCommonAttributes(writer, data, thick_format) &&
+        if (plan.expansion == ParticleExpansionMode::IndexedQuad &&
+            ! writer.Write(ParticleVertexAttr::TexCoordC2,
+                           std::array { particle.rotation[0], particle.rotation[1] })) {
+            return false;
+        }
+        return WriteSpriteCommonAttributes(writer, data, plan.thick_format) &&
             writer.Write(ParticleVertexAttr::TexCoordVec4,
                          std::array { particle.rotation[0],
                                       particle.rotation[1],
                                       particle.rotation[2],
                                       particle.size / 2.0f }) &&
             writer.Commit();
-    });
-}
-
-bool GenParticleQuadData(std::span<const std::unique_ptr<ParticleInstance>> instances,
-                         const ParticleRawGenSpecOp& specOp, bool thick_format,
-                         ParticleVertexWriter& writer, float alpha_multiplier) {
-    constexpr std::array<std::array<float, 2>, 4> kCorners {
-        std::array { 0.0f, 1.0f },
-        std::array { 1.0f, 1.0f },
-        std::array { 1.0f, 0.0f },
-        std::array { 0.0f, 0.0f },
-    };
-
-    const size_t live_particle_count = CountLiveParticles(instances);
-    constexpr size_t kVerticesPerParticle = kCorners.size();
-    if (live_particle_count > std::numeric_limits<size_t>::max() / kVerticesPerParticle) {
-        const auto& diagnostics = writer.Diagnostics();
-        LOG_ERROR("particle quad vertex count overflow object='%.*s' material='%.*s' "
-                  "renderer=%s expansion=%s particles=%zu",
-                  static_cast<int>(diagnostics.object_name.size()),
-                  diagnostics.object_name.data(),
-                  static_cast<int>(diagnostics.material_name.size()),
-                  diagnostics.material_name.data(),
-                  diagnostics.renderer_name,
-                  diagnostics.expansion_name,
-                  live_particle_count);
-        return false;
-    }
-    const size_t required_vertices = live_particle_count * kVerticesPerParticle;
-    if (! writer.EnsureCapacity(required_vertices, "sprite-indexed-quad")) return false;
-
-    return ForEachLiveParticle(instances, [&](const ParticleInstance& instance,
-                                               const Particle& particle) {
-        const auto data =
-            PrepareSpriteParticleData(instance, particle, specOp, alpha_multiplier);
-
-        // A non-GS particle shader receives four invocations with identical simulation data. Only
-        // the authored corner changes, and the rotation pair remains in TexCoordC2 exactly as the
-        // original vertex shader declares it.
-        for (const auto& corner : kCorners) {
-            writer.BeginVertex();
-            if (! WriteSpriteCommonAttributes(writer, data, thick_format) ||
-                ! writer.Write(ParticleVertexAttr::TexCoordVec4,
-                               std::array { corner[0],
-                                            corner[1],
-                                            particle.rotation[2],
-                                            particle.size / 2.0f }) ||
-                ! writer.Write(ParticleVertexAttr::TexCoordC2,
-                               std::array { particle.rotation[0], particle.rotation[1] }) ||
-                ! writer.Commit()) {
-                return false;
-            }
-        }
-        return true;
     });
 }
 
@@ -416,23 +359,6 @@ private:
 
 bool GenRopeParticleData(const ParticleInstance& instance, bool thick_format,
                          ParticleVertexWriter& writer, float alpha_multiplier) {
-    /*
-    attribute vec4 a_PositionVec4;
-    attribute vec4 a_TexCoordVec4;
-    attribute vec4 a_TexCoordVec4C1;
-
-    #if THICKFORMAT
-    attribute vec4 a_TexCoordVec4C2;
-    attribute vec4 a_TexCoordVec4C3;
-    #else
-    attribute vec3 a_TexCoordVec3C2;
-    #endif
-
-    attribute vec4 a_Color;
-
-    #define in_ParticleTrailLength (a_TexCoordVec4.w)
-    #define in_ParticleTrailPosition (a_TexCoordVec4C1.w)
-    */
     const auto particles = instance.Particles();
     std::vector<const Particle*> live_particles;
     live_particles.reserve(particles.size());
@@ -449,7 +375,6 @@ bool GenRopeParticleData(const ParticleInstance& instance, bool thick_format,
     const size_t alive_count  = live_particles.size();
     const size_t num_segments = alive_count - 1;
     const float  trail_length = static_cast<float>(alive_count);
-    if (! writer.EnsureCapacity(num_segments, "rope-current-chain")) return false;
 
     for (size_t i = 0; i < num_segments; i++) {
         const auto& p0_src = i > 0 ? *live_particles[i - 1] : *live_particles[i];
@@ -462,14 +387,8 @@ bool GenRopeParticleData(const ParticleInstance& instance, bool thick_format,
         const Vector3f p2 = RenderParticlePosition(instance, p2_src.position);
         const Vector3f p3 = RenderParticlePosition(instance, p3_src.position);
 
-        /*
-         * A rope segment is submitted as one point primitive.  The stock Wallpaper Engine
-         * vertex and geometry shaders consume the four adjacent particle positions directly:
-         * p0/p3 provide the Bezier tangents, while p1/p2 are the segment endpoints.  Keeping
-         * this exact input contract moves ribbon expansion, interpolation, and subdivision into
-         * genericropeparticle.geom; the CPU only uploads adjacent current particle positions and
-         * never synthesizes ribbon vertices.
-         */
+        // p1/p2 are the segment endpoints. Both shader paths use the adjacent
+        // positions p0/p3 to compute tangents at those endpoints.
         writer.BeginVertex();
         if (! writer.Write(
                 ParticleVertexAttr::PositionVec4,
@@ -517,15 +436,13 @@ bool GenRopeTrailSegments(const ParticleInstance& instance, const Particle& part
     const size_t trail_length = trail.Length();
     if (trail_length == 0) return true;
 
-    if (! writer.EnsureCapacity(trail_length, "rope-history")) return false;
-
     const float size = particle.size / 2.0f;
     const auto point = [&](size_t point_index) {
         if (point_index == 0) return RenderParticlePosition(instance, particle.position);
         return RenderParticlePosition(instance, trail.At(trail_length - point_index));
     };
 
-    // Each live head emits a fixed number of point primitives. Segment zero starts at the current
+    // Each live head emits a fixed number of segments. Segment zero starts at the current
     // operator-complete head position, while following points walk newest-to-oldest history.
     for (size_t sample_index = 0; sample_index < trail_length; sample_index++) {
         const Vector3f start = point(sample_index);
@@ -622,16 +539,11 @@ bool ValidateParticleMeshContract(const SceneMesh& mesh, const ParticleRenderPla
                                   const ParticleRenderDiagnostics& diagnostics) {
     const bool shader_selection_valid =
         plan.IsRope() == (plan.shader_selection == ParticleShaderSelection::StockRope);
-    const bool expansion_valid =
-        ! plan.IsRope() || plan.expansion == ParticleExpansionMode::GeometryPoint;
-    const MeshPrimitive expected_primitive =
-        plan.IsRope() || plan.expansion == ParticleExpansionMode::GeometryPoint
-        ? MeshPrimitive::POINT
-        : MeshPrimitive::TRIANGLE;
-    const size_t expected_index_count =
-        ! plan.IsRope() && plan.expansion == ParticleExpansionMode::IndexedQuad ? 1 : 0;
+    const bool indexed = plan.expansion == ParticleExpansionMode::IndexedQuad;
+    const auto expected_primitive = indexed ? MeshPrimitive::TRIANGLE : MeshPrimitive::POINT;
+    const size_t expected_index_count = indexed ? 1 : 0;
 
-    if (shader_selection_valid && expansion_valid && mesh.VertexCount() == 1 &&
+    if (shader_selection_valid && mesh.VertexCount() == 1 &&
         mesh.Primitive() == expected_primitive && mesh.IndexCount() == expected_index_count) {
         return true;
     }
@@ -679,7 +591,7 @@ void WPParticleRawGener::GenGLData(std::span<const std::unique_ptr<ParticleInsta
     if (! ValidateParticleMeshContract(mesh, plan, diagnostics)) return;
 
     auto& sv = mesh.GetVertexArray(0);
-    const auto layout = ResolveParticleVertexLayout(sv, diagnostics);
+    const auto layout = ResolveParticleVertexLayout(sv, plan, diagnostics);
     if (! layout.has_value()) return;
     ParticleVertexWriter writer(sv, std::move(*layout), diagnostics);
 
@@ -687,11 +599,7 @@ void WPParticleRawGener::GenGLData(std::span<const std::unique_ptr<ParticleInsta
     switch (plan.renderer) {
     case ParticleRendererKind::Sprite:
     case ParticleRendererKind::SpriteTrail:
-        generated = plan.expansion == ParticleExpansionMode::GeometryPoint
-            ? GenParticlePointData(
-                  instances, specOp, plan.thick_format, writer, alpha_multiplier)
-            : GenParticleQuadData(
-                  instances, specOp, plan.thick_format, writer, alpha_multiplier);
+        generated = GenSpriteParticleData(instances, specOp, plan, writer, alpha_multiplier);
         break;
     case ParticleRendererKind::Rope:
         for (size_t instance_index = 0; instance_index < instances.size(); instance_index++) {

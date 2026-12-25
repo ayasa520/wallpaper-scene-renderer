@@ -48,6 +48,7 @@ public:
 
     ExSwapchain* exSwapchain() const;
     bool inited() const;
+    bool supportsGeometryShaders() const;
 
 private:
     struct Impl;

@@ -29,8 +29,9 @@ using namespace wallpaper;
 using namespace Eigen;
 
 void ConfigureParticleMesh(SceneMesh& mesh, uint32_t count, const ParticleRenderPlan& plan) {
+    std::vector<SceneVertexArray::SceneVertexAttribute> attrs;
     if (plan.IsRope()) {
-        std::vector<SceneVertexArray::SceneVertexAttribute> attrs {
+        attrs = {
             { WE_IN_POSITIONVEC4.data(), VertexType::FLOAT4 },
             { WE_IN_TEXCOORDVEC4.data(), VertexType::FLOAT4 },
             { WE_IN_TEXCOORDVEC4C1.data(), VertexType::FLOAT4 },
@@ -42,22 +43,15 @@ void ConfigureParticleMesh(SceneMesh& mesh, uint32_t count, const ParticleRender
             attrs.push_back({ WE_IN_TEXCOORDVEC3C2.data(), VertexType::FLOAT3 });
         }
         attrs.push_back({ WE_IN_COLOR.data(), VertexType::FLOAT4 });
-
-        // Rope renderers always submit one point per logical segment. Their stock geometry stage
-        // owns spline expansion, so an index buffer or CPU-generated ribbon would describe a
-        // different shader ABI than the one resolved in ParticleRenderPlan.
-        mesh.AddVertexArray(SceneVertexArray(attrs, count));
-        mesh.SetPrimitive(MeshPrimitive::POINT);
-        return;
-    }
-
-    std::vector<SceneVertexArray::SceneVertexAttribute> attrs {
-        { WE_IN_POSITION.data(), VertexType::FLOAT3 },
-        { WE_IN_TEXCOORDVEC4.data(), VertexType::FLOAT4 },
-        { WE_IN_COLOR.data(), VertexType::FLOAT4 },
-    };
-    if (plan.thick_format) {
-        attrs.push_back({ WE_IN_TEXCOORDVEC4C1.data(), VertexType::FLOAT4 });
+    } else {
+        attrs = {
+            { WE_IN_POSITION.data(), VertexType::FLOAT3 },
+            { WE_IN_TEXCOORDVEC4.data(), VertexType::FLOAT4 },
+            { WE_IN_COLOR.data(), VertexType::FLOAT4 },
+        };
+        if (plan.thick_format) {
+            attrs.push_back({ WE_IN_TEXCOORDVEC4C1.data(), VertexType::FLOAT4 });
+        }
     }
 
     if (plan.expansion == ParticleExpansionMode::GeometryPoint) {
@@ -66,12 +60,12 @@ void ConfigureParticleMesh(SceneMesh& mesh, uint32_t count, const ParticleRender
         return;
     }
 
-    // Authored particle materials without a geometry stage consume four vertex invocations per
-    // live particle. The extra attribute carries the authored rotation pair, while TexCoordVec4.xy
-    // carries the individual quad corner expected by the original vertex shader.
-    attrs.push_back({ WE_IN_TEXCOORDC2.data(), VertexType::FLOAT2 });
-    mesh.AddVertexArray(
-        SceneVertexArray(attrs, static_cast<size_t>(count) * static_cast<size_t>(4)));
+    // Sprites reuse TexCoordVec4.xy for the corner and move rotation to C2.
+    // Ropes keep the control points intact and append a dedicated corner pair.
+    const auto uv = plan.IsRope() ? (plan.thick_format ? WE_IN_TEXCOORDC4 : WE_IN_TEXCOORDC3)
+                                  : WE_IN_TEXCOORDC2;
+    attrs.push_back({ uv.data(), VertexType::FLOAT2 });
+    mesh.AddVertexArray(SceneVertexArray(attrs, static_cast<size_t>(count) * 4));
     mesh.AddIndexArray(SceneIndexArray(count));
     mesh.SetPrimitive(MeshPrimitive::TRIANGLE);
 }
@@ -460,8 +454,7 @@ void AttachExtraParticleRenderer(ParseContext& context, wpscene::WPParticleObjec
                                        &svData,
                                        context.user_properties,
                                        &shaderInfo,
-                                       rope_shader ? GeometryStagePolicy::Required
-                                                   : GeometryStagePolicy::MatchMaterial);
+                                       GeometryStagePolicy::MatchMaterial);
     } catch (const std::exception& e) {
         LOG_ERROR("load particleobj '%s' extra renderer '%s' material exception: %s",
                   wppartobj.name.c_str(),
@@ -666,16 +659,11 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
         shaderInfo.combos["TRAILRENDERER"] = "1";
     }
     if (renderer.thick_format) {
-        // Wallpaper Engine unconditionally selects THICKFORMAT for the stock rope renderer. The
-        // endpoint size and color are part of that ABI and must reach the geometry shader so each
-        // segment interpolates into the next particle instead of changing abruptly at its boundary.
+        // Rope endpoints carry separate size and color for interpolation.
         shaderInfo.combos["THICKFORMAT"] = "1";
     }
     if (rope_shader) {
-        // Wallpaper Engine selects the GS-enabled vertex branch and expands each rope segment in
-        // genericropeparticle.geom. Its subdivision value is the count of additional
-        // pairs emitted between endpoints, so forward the authored value verbatim to the shader
-        // combo rather than pre-tessellating it in the particle uploader.
+        // The geometry shader performs any additional subdivision between endpoints.
         const uint32_t subdivision = static_cast<uint32_t>(
             std::lround(std::max(0.0f, particle_renderer.subdivision)));
         shaderInfo.combos["TRAILSUBDIVISION"] = std::to_string(subdivision);
@@ -697,8 +685,7 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
                                        &svData,
                                        context.user_properties,
                                        &shaderInfo,
-                                       rope_shader ? GeometryStagePolicy::Required
-                                                   : GeometryStagePolicy::MatchMaterial);
+                                       GeometryStagePolicy::MatchMaterial);
     } catch (const std::exception& e) {
         LOG_ERROR("load particleobj '%s' material exception: %s", wppartobj.name.c_str(), e.what());
     }
