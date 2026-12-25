@@ -199,7 +199,6 @@ public:
     }
 
     size_t Written() const noexcept { return next_vertex_; }
-    const ParticleRenderDiagnostics& Diagnostics() const noexcept { return diagnostics_; }
 
 private:
     bool CommitVertex() {
@@ -461,34 +460,24 @@ bool GenRopeTrailSegments(const ParticleInstance& instance, const Particle& part
 }
 
 bool GenRopeTrailData(std::span<const std::unique_ptr<ParticleInstance>> instances,
-                      bool thick_format, ParticleVertexWriter& writer,
+                      const ParticleRenderOutput& output, ParticleVertexWriter& writer,
                       float alpha_multiplier) {
+    auto& values = output.mesh->Material()->customShader.constValues;
+    const auto render_var = values.find("g_RenderVar0");
+    if (render_var != values.end() && render_var->second.size() >= 3)
+        render_var->second[2] = output.trail_phase;
+
     for (size_t instance_index = 0; instance_index < instances.size(); instance_index++) {
         const auto& instance = *instances[instance_index];
         if (instance.IsNoLiveParticle()) continue;
         const auto particles = instance.Particles();
-        const auto trails    = instance.Trails();
-        if (particles.size() != trails.size()) {
-            const auto& diagnostics = writer.Diagnostics();
-            LOG_ERROR("particle trail slot invariant violated object='%.*s' material='%.*s' "
-                      "renderer=%s expansion=%s instance=%zu particles=%zu trails=%zu",
-                      static_cast<int>(diagnostics.object_name.size()),
-                      diagnostics.object_name.data(),
-                      static_cast<int>(diagnostics.material_name.size()),
-                      diagnostics.material_name.data(),
-                      diagnostics.renderer_name,
-                      diagnostics.expansion_name,
-                      instance_index,
-                      particles.size(),
-                      trails.size());
-            return false;
-        }
+        const auto& trails = output.trails[instance_index];
         for (size_t slot = 0; slot < particles.size(); slot++) {
             if (! ParticleModify::LifetimeOk(particles[slot])) continue;
             if (! GenRopeTrailSegments(instance,
                                        particles[slot],
                                        trails[slot],
-                                       thick_format,
+                                       output.plan.thick_format,
                                        writer,
                                        alpha_multiplier)) {
                 return false;
@@ -540,9 +529,11 @@ bool ValidateParticleMeshContract(const SceneMesh& mesh, const ParticleRenderPla
 } // namespace
 
 void WPParticleRawGener::GenGLData(std::span<const std::unique_ptr<ParticleInstance>> instances,
-                                   SceneMesh& mesh, ParticleRawGenSpecOp& specOp,
-                                   const ParticleRenderPlan& plan,
+                                   const ParticleRawGenSpecOp& specOp,
+                                   const ParticleRenderOutput& output,
                                    std::string_view object_name, float alpha_multiplier) {
+    auto& mesh = *output.mesh;
+    const auto& plan = output.plan;
     const auto* material = mesh.Material();
     const std::string_view material_name = material != nullptr
         ? std::string_view(material->name)
@@ -583,8 +574,7 @@ void WPParticleRawGener::GenGLData(std::span<const std::unique_ptr<ParticleInsta
         }
         break;
     case ParticleRendererKind::RopeTrail:
-        generated =
-            GenRopeTrailData(instances, plan.thick_format, writer, alpha_multiplier);
+        generated = GenRopeTrailData(instances, output, writer, alpha_multiplier);
         break;
     }
 

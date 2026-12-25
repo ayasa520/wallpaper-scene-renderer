@@ -35,18 +35,12 @@ Eigen::Vector3d TransformPoint(const Eigen::Matrix4d& transform, const Eigen::Ve
 }
 } // namespace
 
-void ParticleTrail::Reset() noexcept {
+void ParticleTrail::Initialize(const Particle& particle, uint16_t segments) {
+    positions.assign(segments, particle.position);
+    spawn_sequence    = particle.spawnSequence;
     head              = 0;
-    sample_count      = 0;
-    previous_position = Eigen::Vector3f::Zero();
-}
-
-void ParticleTrail::Initialize(const Eigen::Vector3f& position) noexcept {
-    Reset();
-    if (positions.empty()) return;
-    std::fill(positions.begin(), positions.end(), position);
     sample_count      = 1;
-    previous_position = position;
+    previous_position = particle.position;
 }
 
 void ParticleTrail::Push(const Eigen::Vector3f& position) noexcept {
@@ -70,7 +64,6 @@ void ParticleInstance::Refresh() {
     SetNoLiveParticle(false);
     GetBoundedData() = {};
     ParticlesVec().clear();
-    TrailsVec().clear();
 }
 
 bool ParticleInstance::IsDeath() const { return m_is_death; }
@@ -81,8 +74,6 @@ void ParticleInstance::SetNoLiveParticle(bool v) { m_no_live_particle = v; };
 
 std::span<const Particle> ParticleInstance::Particles() const { return m_particles; };
 std::vector<Particle>&    ParticleInstance::ParticlesVec() { return m_particles; };
-std::span<const ParticleTrail> ParticleInstance::Trails() const { return m_trails; };
-std::vector<ParticleTrail>&    ParticleInstance::TrailsVec() { return m_trails; };
 std::vector<ParticleEmitRuntime>& ParticleInstance::EmitRuntimes() { return m_emit_runtimes; }
 std::span<const ParticleEmitRuntime> ParticleInstance::EmitRuntimes() const {
     return m_emit_runtimes;
@@ -93,25 +84,14 @@ const ParticleInstance::BoundedData& ParticleInstance::GetBoundedData() const {
     return m_bounded_data;
 }
 
-ParticleSubSystem::ParticleSubSystem(ParticleSystem& p, std::shared_ptr<SceneMesh> sm,
-                                     uint32_t maxcount, double rate, u32 maxcount_instance,
-                                     double probability, SpawnType type,
-                                     ParticleRenderPlan render_plan,
-                                     ParticleRawGenSpecOp specOp, uint16_t trail_length,
-                                     double trail_duration,
-                                     std::function<void(float)> trail_uniform_update)
+ParticleSubSystem::ParticleSubSystem(ParticleSystem& p, uint32_t maxcount, double rate,
+                                     u32 maxcount_instance, double probability, SpawnType type,
+                                     ParticleRawGenSpecOp specOp)
     : m_sys(p),
-      m_mesh(std::move(sm)),
       m_genSpecOp(std::move(specOp)),
-      m_render_plan(render_plan),
       m_maxcount(maxcount),
       m_rate(rate),
       m_time(0),
-      m_trail_length(trail_length),
-      m_trail_sample_interval(trail_length == 0
-                                  ? 0.0
-                                  : trail_duration / static_cast<double>(trail_length)),
-      m_trail_uniform_update(std::move(trail_uniform_update)),
       m_maxcount_instance(maxcount_instance),
       m_probability(probability),
       m_spawn_type(type) {};
@@ -361,74 +341,52 @@ void ParticleSubSystem::AddChild(std::unique_ptr<ParticleSubSystem>&& child) {
     m_children.emplace_back(std::move(child));
 }
 
-void ParticleSubSystem::SynchronizeTrailSlots(ParticleInstance& instance) {
-    if (m_trail_length == 0) return;
-    auto& particles = instance.ParticlesVec();
-    auto& trails    = instance.TrailsVec();
-    trails.resize(particles.size());
-    for (auto& trail : trails) {
-        if (trail.positions.size() == m_trail_length) continue;
-        trail.positions.assign(m_trail_length, Eigen::Vector3f::Zero());
-        trail.Reset();
-    }
-}
-
-void ParticleSubSystem::SampleTrailHistory(double frame_time) {
-    if (m_trail_length == 0) return;
-
+void ParticleRenderOutput::SampleTrails(
+    std::span<const std::unique_ptr<ParticleInstance>> instances, double frame_time) {
     const double delta = std::max(0.0, frame_time);
     size_t       sample_steps { 0 };
     double       remainder { 0.0 };
-    if (m_trail_sample_interval > 0.0) {
-        const double elapsed = m_trail_sample_accumulator + delta;
-        const double total_steps = std::floor(elapsed / m_trail_sample_interval);
-        remainder = elapsed - total_steps * m_trail_sample_interval;
+    if (sample_interval > 0.0) {
+        const double elapsed = accumulator + delta;
+        const double total_steps = std::floor(elapsed / sample_interval);
+        remainder = elapsed - total_steps * sample_interval;
         if (remainder < 0.0) remainder = 0.0;
-        if (remainder >= m_trail_sample_interval) {
-            remainder = std::fmod(remainder, m_trail_sample_interval);
+        if (remainder >= sample_interval) {
+            remainder = std::fmod(remainder, sample_interval);
         }
-        m_trail_sample_accumulator = remainder;
-        sample_steps = total_steps >= static_cast<double>(m_trail_length)
-            ? m_trail_length
+        accumulator = remainder;
+        sample_steps = total_steps >= static_cast<double>(segments)
+            ? segments
             : static_cast<size_t>(total_steps);
-        if (m_trail_uniform_update) {
-            m_trail_uniform_update(static_cast<float>(
-                std::clamp(remainder / m_trail_sample_interval, 0.0, 1.0)));
-        }
+        trail_phase = static_cast<float>(std::clamp(remainder / sample_interval, 0.0, 1.0));
     } else {
         sample_steps = 1;
-        if (m_trail_uniform_update) m_trail_uniform_update(1.0f);
     }
 
-    // History is sampled only after every particle operator has finished. Positions remain in
-    // simulation space; the bounded event anchor is applied once by the extraction helper.
-    for (auto& instance_ptr : m_instances) {
-        auto& instance  = *instance_ptr;
-        auto& particles = instance.ParticlesVec();
-        auto& trails    = instance.TrailsVec();
-        if (trails.size() != particles.size()) {
-            LOG_ERROR("particle trail slot invariant violated particles=%zu trails=%zu",
-                      particles.size(),
-                      trails.size());
-            return;
-        }
+    // Sample the operator-complete positions. Instance and particle slots can
+    // both be reused, so a newly spawned head must start a fresh ring even
+    // when its slot still has storage from an earlier particle.
+    trails.resize(instances.size());
+    for (size_t i = 0; i < instances.size(); ++i) {
+        const auto& instance = *instances[i];
+        if (instance.IsNoLiveParticle()) continue;
+        const auto particles = instance.Particles();
+        auto& slots = trails[i];
+        slots.resize(particles.size());
         for (size_t index = 0; index < particles.size(); index++) {
             const auto& particle = particles[index];
             if (! ParticleModify::LifetimeOk(particle)) continue;
 
-            auto& trail = trails[index];
-            if (trail.Length() == 0) {
-                // Initialize the fixed ring from the operator-complete head on its first sample
-                // pass. The topology is fully degenerate for the first extracted frame instead of
-                // drawing back to the spawn position before the authored movement operator ran.
-                trail.Initialize(particle.position);
+            auto& trail = slots[index];
+            if (trail.positions.empty() || trail.spawn_sequence != particle.spawnSequence) {
+                trail.Initialize(particle, segments);
                 continue;
             }
 
             const Eigen::Vector3f previous = trail.previous_position;
             for (size_t sample = 0; sample < sample_steps; sample++) {
                 const double age = remainder +
-                    static_cast<double>(sample_steps - sample - 1) * m_trail_sample_interval;
+                    static_cast<double>(sample_steps - sample - 1) * sample_interval;
                 const double amount = delta > 0.0
                     ? std::clamp((delta - age) / delta, 0.0, 1.0)
                     : 1.0;
@@ -459,16 +417,18 @@ ParticleInstance* ParticleSubSystem::QueryNewInstance() {
 }
 
 void ParticleSubSystem::MarkMeshesDirty() {
-    if (m_mesh) m_mesh->SetDirty();
-    for (auto& extra : m_extra_outputs) {
-        if (extra.mesh) extra.mesh->SetDirty();
-    }
+    for (auto& output : m_outputs) output.mesh->SetDirty();
 }
 
 void ParticleSubSystem::AddRenderOutput(std::shared_ptr<SceneMesh> mesh, ParticleRenderPlan plan,
-                                        ParticleRawGenSpecOp spec_op) {
-    if (! mesh) return;
-    m_extra_outputs.push_back({ std::move(mesh), std::move(plan), std::move(spec_op) });
+                                        uint16_t segments, double duration) {
+    m_outputs.push_back({
+        .mesh = std::move(mesh),
+        .plan = plan,
+        .segments = segments,
+        .sample_interval = segments ? duration / segments : 0.0,
+        .trails = {},
+    });
 }
 
 void ParticleSubSystem::Prewarm(double seconds) {
@@ -556,7 +516,6 @@ void ParticleSubSystem::Emitt() {
         // clear when death if follow
         if (inst->IsDeath() && m_spawn_type == SpawnType::EVENT_FOLLOW) {
             inst->ParticlesVec().clear();
-            inst->TrailsVec().clear();
         }
 
         if (! inst->IsDeath()) {
@@ -576,8 +535,6 @@ void ParticleSubSystem::Emitt() {
             }
         }
 
-        SynchronizeTrailSlots(*inst);
-
         // event_death is always death after emitop
         if (m_spawn_type == SpawnType::EVENT_DEATH) inst->SetDeath(true);
 
@@ -594,10 +551,6 @@ void ParticleSubSystem::Emitt() {
             i++;
 
             if (ParticleModify::IsNew(p)) {
-                if (m_trail_length != 0) {
-                    auto& trail = inst->TrailsVec()[static_cast<size_t>(i)];
-                    trail.Reset();
-                }
                 // new spawn
                 for (auto& child : m_children) {
                     if (child->Type() == SpawnType::EVENT_FOLLOW ||
@@ -649,32 +602,17 @@ void ParticleSubSystem::Emitt() {
         inst->SetNoLiveParticle(! has_live);
     }
 
-    // Multiply frame delta by instanceoverride.rate before advancing the particle system.
-    // Trail history is part of that system state, so sampling it with raw wall time would
-    // make a rate-5 rope move in one time domain while retaining history in another,
-    // producing compressed and misdirected ribbons.
-    SampleTrailHistory(particleTime);
-
     const std::string_view object_name = m_node != nullptr
         ? std::string_view(m_node->Name())
         : std::string_view("(unbound-particle-object)");
-    if (! m_suppress_mesh_gen) {
-        MarkMeshesDirty();
-        m_sys.gener->GenGLData(m_instances,
-                              *m_mesh,
-                              m_genSpecOp,
-                              m_render_plan,
-                              object_name,
-                              m_runtime_alpha_override);
-        for (auto& extra : m_extra_outputs) {
-            if (! extra.mesh) continue;
-            m_sys.gener->GenGLData(m_instances,
-                                  *extra.mesh,
-                                  extra.spec_op,
-                                  extra.plan,
-                                  object_name,
-                                  m_runtime_alpha_override);
-        }
+    for (auto& output : m_outputs) {
+        // Trails advance in simulation time even during prewarm, when uploading
+        // intermediate meshes would be wasted work.
+        if (output.plan.UsesHistory()) output.SampleTrails(m_instances, particleTime);
+        if (m_suppress_mesh_gen) continue;
+        output.mesh->SetDirty();
+        m_sys.gener->GenGLData(m_instances, m_genSpecOp, output, object_name,
+                               m_runtime_alpha_override);
     }
 
     for (auto& child : m_children) {

@@ -7,7 +7,6 @@
 
 #include <memory>
 #include <optional>
-#include <functional>
 #include <cstdint>
 
 namespace wallpaper
@@ -25,15 +24,15 @@ class ParticleSystem;
 
 struct ParticleTrail {
     std::vector<Eigen::Vector3f> positions;
+    uint64_t                     spawn_sequence { 0 };
     uint16_t                     head { 0 }; // Newest ring element.
     uint16_t                     sample_count { 0 }; // Real samples, capped at positions.size().
     Eigen::Vector3f              previous_position { Eigen::Vector3f::Zero() };
 
-    void            Reset() noexcept;
-    void            Initialize(const Eigen::Vector3f& position) noexcept;
+    void            Initialize(const Particle& particle, uint16_t segments);
     void            Push(const Eigen::Vector3f& position) noexcept;
     // A zero sample count marks an unused slot. Once initialized, the complete fixed-size ring is
-    // emitted so the geometry shader receives stable topology while sample_count tracks real age.
+    // emitted so the mesh retains stable topology while sample_count tracks real age.
     size_t          Length() const noexcept { return sample_count == 0 ? 0 : positions.size(); }
     Eigen::Vector3f At(size_t logical_index) const noexcept;
 };
@@ -58,8 +57,6 @@ public:
 
     std::span<const Particle>      Particles() const;
     std::vector<Particle>&         ParticlesVec();
-    std::span<const ParticleTrail> Trails() const;
-    std::vector<ParticleTrail>&    TrailsVec();
     std::vector<ParticleEmitRuntime>& EmitRuntimes();
     std::span<const ParticleEmitRuntime> EmitRuntimes() const;
 
@@ -70,9 +67,22 @@ private:
     bool                            m_is_death { false };
     bool                            m_no_live_particle { false };
     std::vector<Particle>           m_particles;
-    std::vector<ParticleTrail>      m_trails;
     std::vector<ParticleEmitRuntime> m_emit_runtimes;
     BoundedData                     m_bounded_data;
+};
+
+// Outputs share the particle simulation, but each rope trail samples it at
+// its own interval and can have a different number of segments per particle.
+struct ParticleRenderOutput {
+    std::shared_ptr<SceneMesh> mesh;
+    ParticleRenderPlan         plan;
+    uint16_t                   segments { 0 };
+    double                     sample_interval { 0.0 };
+    double                     accumulator { 0.0 };
+    float                      trail_phase { 1.0f };
+    std::vector<std::vector<ParticleTrail>> trails;
+
+    void SampleTrails(std::span<const std::unique_ptr<ParticleInstance>>, double frame_time);
 };
 
 class ParticleSubSystem : NoCopy, NoMove {
@@ -86,12 +96,8 @@ public:
     };
 
 public:
-    ParticleSubSystem(ParticleSystem& p, std::shared_ptr<SceneMesh> sm, uint32_t maxcount,
-                      double rate, u32 maxcount_instance, double probability, SpawnType type,
-                      ParticleRenderPlan render_plan, ParticleRawGenSpecOp specOp,
-                      uint16_t trail_length = 0,
-                      double trail_duration = 0.0,
-                      std::function<void(float)> trail_uniform_update = {});
+    ParticleSubSystem(ParticleSystem& p, uint32_t maxcount, double rate, u32 maxcount_instance,
+                      double probability, SpawnType type, ParticleRawGenSpecOp specOp);
     ~ParticleSubSystem();
 
     void Emitt();
@@ -100,7 +106,7 @@ public:
     // maxcount: 0.2s at 500 or more particles, otherwise 0.05s.
     void Prewarm(double seconds);
     void AddRenderOutput(std::shared_ptr<SceneMesh> mesh, ParticleRenderPlan plan,
-                         ParticleRawGenSpecOp spec_op);
+                         uint16_t segments, double duration);
 
     ParticleInstance* QueryNewInstance();
 
@@ -134,21 +140,11 @@ private:
     void ApplyRuntimeSizeDeltaToParticle(Particle& particle, float size_delta) const;
     void ApplyRuntimeSizeDeltaToInstances(float size_delta);
     void ApplyRuntimeSizeOverrideToNewParticle(Particle& particle) const;
-    void SynchronizeTrailSlots(ParticleInstance& instance);
-    void SampleTrailHistory(double frame_time);
     void MarkMeshesDirty();
     void ResetInstanceEmitRuntimes(ParticleInstance&);
 
-    struct ExtraRenderOutput {
-        std::shared_ptr<SceneMesh> mesh;
-        ParticleRenderPlan         plan;
-        ParticleRawGenSpecOp       spec_op;
-    };
-
-    ParticleSystem&            m_sys;
-    std::shared_ptr<SceneMesh> m_mesh;
-    std::vector<ExtraRenderOutput> m_extra_outputs;
-    //	std::vector<std::unique_ptr<ParticleEmitter>> m_emiters;
+    ParticleSystem&                   m_sys;
+    std::vector<ParticleRenderOutput> m_outputs;
     std::vector<ParticleEmittOp>         m_emiters;
     std::vector<ParticleEmitterTiming>   m_emit_timings;
 
@@ -159,7 +155,6 @@ private:
     std::array<ParticleControlpoint, 8> m_controlpoints;
 
     ParticleRawGenSpecOp m_genSpecOp;
-    ParticleRenderPlan   m_render_plan;
     u32                  m_maxcount;
     // Layer `instanceoverride.rate` scales the displayed simulation step (age, emit credit,
     // operators). starttime prewarm uses raw steps and must not apply this again.
@@ -172,10 +167,6 @@ private:
     double                     m_time;
     uint64_t                   m_next_spawn_sequence { 0 };
     bool                       m_suppress_mesh_gen { false };
-    uint16_t                   m_trail_length { 0 };
-    double                     m_trail_sample_interval { 0.0 };
-    double                     m_trail_sample_accumulator { 0.0 };
-    std::function<void(float)> m_trail_uniform_update;
 
     std::vector<std::unique_ptr<ParticleSubSystem>> m_children;
     std::vector<std::unique_ptr<ParticleInstance>>  m_instances;

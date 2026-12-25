@@ -16,13 +16,14 @@ struct ParticleRawGenSpec {
 using ParticleRawGenSpecOp = std::function<void(const Particle&, const ParticleRawGenSpec&)>;
 
 class ParticleInstance;
+struct ParticleRenderOutput;
 class IParticleRawGener {
 public:
     IParticleRawGener()          = default;
     virtual ~IParticleRawGener() = default;
 
-    virtual void GenGLData(std::span<const std::unique_ptr<ParticleInstance>>, SceneMesh&,
-                           ParticleRawGenSpecOp&, const ParticleRenderPlan&,
+    virtual void GenGLData(std::span<const std::unique_ptr<ParticleInstance>>,
+                           const ParticleRawGenSpecOp&, const ParticleRenderOutput&,
                            std::string_view object_name, float alpha_multiplier) = 0;
 };
 } // namespace wallpaper

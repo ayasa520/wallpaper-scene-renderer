@@ -364,8 +364,8 @@ void AttachExtraParticleRenderer(ParseContext& context, wpscene::WPParticleObjec
                                  const wpscene::ParticleRender& particle_renderer,
                                  SceneNode& parent_node, ParticleSubSystem& subsystem,
                                  const WPShaderValueData& parent_sv,
-                                 const ParticleRawGenSpecOp& spec_op, u32 maxcount,
-                                 u32 mesh_instancecount, std::string_view particle_debug_name,
+                                 u32 maxcount, u32 mesh_instancecount,
+                                 std::string_view particle_debug_name,
                                  bool register_layer_nodes) {
     const auto renderer_spec = DescribeParticleRender(particle_renderer.name);
     if (! renderer_spec.has_value()) {
@@ -491,7 +491,7 @@ void AttachExtraParticleRenderer(ParseContext& context, wpscene::WPParticleObjec
     RegisterUserShaderValueBindings(
         context, effective_material, shaderInfo, extra_node.get(), wppartobj.id, wppartobj.name);
 
-    subsystem.AddRenderOutput(spMesh, render_plan, spec_op);
+    subsystem.AddRenderOutput(spMesh, render_plan, trail_length, particle_renderer.length);
     parent_node.AppendChild(extra_node);
     if (register_layer_nodes) {
         context.scene->AddLayerRuntimeNode(wppartobj.id, extra_node.get());
@@ -722,19 +722,6 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
     };
     ConfigureParticleMesh(mesh, *mesh_capacity, render_plan);
 
-    std::function<void(float)> trail_uniform_update;
-    if (render_rope_trail) {
-        std::weak_ptr<SceneMesh> weak_mesh = spMesh;
-        trail_uniform_update = [weak_mesh](float normalized_remainder) {
-            const auto mesh = weak_mesh.lock();
-            if (! mesh || mesh->Material() == nullptr) return;
-            auto& values = mesh->Material()->customShader.constValues;
-            const auto render_var = values.find("g_RenderVar0");
-            if (render_var == values.end() || render_var->second.size() < 3) return;
-            render_var->second[2] = normalized_remainder;
-        };
-    }
-
     const ParticleRawGenSpecOp spec_op = [=](const Particle& p, const ParticleRawGenSpec& spec) {
         auto& lifetime = *(spec.lifetime);
         if (lifetime <= 0.0f) {
@@ -753,18 +740,9 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
         }
     };
     auto particleSub = std::make_unique<ParticleSubSystem>(
-        *context.scene->paritileSys,
-        spMesh,
-        maxcount,
-        override.rate,
-        child_data.maxcount,
-        child_data.probability,
-        spawn_type,
-        render_plan,
-        spec_op,
-        trail_length,
-        render_rope_trail ? static_cast<double>(particle_renderer.length) : 0.0,
-        std::move(trail_uniform_update));
+        *context.scene->paritileSys, maxcount, override.rate, child_data.maxcount,
+        child_data.probability, spawn_type, spec_op);
+    particleSub->AddRenderOutput(spMesh, render_plan, trail_length, particle_renderer.length);
     auto* particle_subsystem = particleSub.get();
     particleSub->SetSceneNode(spNode.get());
     // The live layer alpha override multiplies fully evaluated particle alpha at render time,
@@ -817,7 +795,6 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
                                     *spNode,
                                     *particleSub,
                                     svData,
-                                    spec_op,
                                     maxcount,
                                     mesh_instancecount,
                                     particle_debug_name,
