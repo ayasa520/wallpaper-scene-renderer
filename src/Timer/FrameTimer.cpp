@@ -1,10 +1,8 @@
 #include "FrameTimer.hpp"
-#include "Utils//Logging.h"
 
 #include <numeric>
 
 using namespace wallpaper;
-using micros = std::chrono::microseconds;
 using namespace std::chrono;
 
 FrameTimer::FrameTimer(std::function<void()> cb)
@@ -27,13 +25,6 @@ double FrameTimer::IdeaTime() const {
     return duration_cast<duration<double>>(time).count();
 }
 
-void FrameTimer::UpdateFrametime() {
-    m_frametime.store(std::accumulate(m_frametime_queue.begin(),
-                                      m_frametime_queue.end(),
-                                      duration_cast<microseconds>(0s)) /
-                      m_frametime_queue.size());
-}
-
 void FrameTimer::SetRequiredFps(u16 value) {
     m_req_fps = value;
     // Preserve the fractional part of rates such as 60 Hz. The old millisecond division produced
@@ -44,25 +35,18 @@ void FrameTimer::SetRequiredFps(u16 value) {
         static_cast<uint64_t>(m_req_fps));
     m_ideatime = ideatime;
     m_timer.SetInterval(ideatime);
-    for (usize i = 0; i < FrameTimer::FRAMETIME_QUEUE_SIZE; i++) {
-        AddFrametime(ideatime);
-    }
-    UpdateFrametime();
-}
-
-void FrameTimer::AddFrametime(micros t) {
-    m_frametime_queue.push_back(t);
-    while (m_frametime_queue.size() > FrameTimer::FRAMETIME_QUEUE_SIZE) {
-        m_frametime_queue.pop_front();
-    }
+    m_frame_times.fill(ideatime);
+    m_frametime = ideatime;
 }
 
 void FrameTimer::FrameBegin() { m_clock = steady_clock::now(); }
 void FrameTimer::FrameEnd() {
     auto now = steady_clock::now();
     const auto elapsed = duration_cast<microseconds>(now - m_clock);
-    AddFrametime(elapsed);
-    UpdateFrametime();
+    m_frame_times[m_next_sample] = elapsed;
+    m_next_sample = (m_next_sample + 1) % m_frame_times.size();
+    const auto total = std::accumulate(m_frame_times.begin(), m_frame_times.end(), 0us);
+    m_frametime = total / m_frame_times.size();
 
     m_frame_outstanding.store(false, std::memory_order_release);
     if (Running() && elapsed >= m_ideatime.load()) {

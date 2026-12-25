@@ -1,18 +1,16 @@
 #pragma once
 
 #include "ThreadTimer.hpp"
-#include <deque>
+#include <array>
 
 namespace wallpaper
 {
 class FrameTimer : NoCopy, NoMove {
-    constexpr static usize FRAMETIME_QUEUE_SIZE { 5 };
-
 public:
     FrameTimer(std::function<void()> callback = {});
     ~FrameTimer();
 
-    // call brefore run
+    // Set the callback before starting the timer.
     void SetCallback(const std::function<void()>&);
 
     void Run();
@@ -38,11 +36,9 @@ public:
     void FrameEnd();
 
 private:
-    void AddFrametime(std::chrono::microseconds);
-    void UpdateFrametime();
-
-    std::function<void()>                 m_callback;
-    std::deque<std::chrono::microseconds> m_frametime_queue;
+    std::function<void()>                    m_callback;
+    std::array<std::chrono::microseconds, 5> m_frame_times;
+    usize                                    m_next_sample { 0 };
 
     u16                                    m_req_fps;
     std::atomic<std::chrono::microseconds> m_frametime;
