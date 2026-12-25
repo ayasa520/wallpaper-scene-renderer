@@ -9,7 +9,7 @@ if(WP_VIDEO_VA)
     pkg_check_modules(WP_VA QUIET IMPORTED_TARGET gstreamer-va-1.0>=1.22 libva)
 endif()
 
-add_library(wpVideo STATIC Decode.cpp DmaBufFrame.cpp)
+add_library(wpVideo STATIC Decode.cpp DmaBufFrame.cpp CudaFrame.cpp)
 target_include_directories(wpVideo PUBLIC include)
 target_compile_features(wpVideo PUBLIC cxx_std_20)
 target_link_libraries(wpVideo PUBLIC PkgConfig::WP_VIDEO)

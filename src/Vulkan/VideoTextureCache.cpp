@@ -6,6 +6,7 @@
 #include "TextureCache.hpp"
 #include "Util.hpp"
 #include "Utils/Logging.h"
+#include "Video/CudaFrame.hpp"
 #include "Video/Decode.hpp"
 #include "Video/DmaBufFrame.hpp"
 
@@ -23,7 +24,6 @@
 #include <vector>
 
 #include <drm_fourcc.h>
-#include <ffnvcodec/dynlink_cuda.h>
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
@@ -33,19 +33,6 @@ using namespace wallpaper;
 using namespace wallpaper::vulkan;
 
 extern "C" {
-typedef struct _GstCudaMemory GstCudaMemory;
-typedef struct _GstCudaContext GstCudaContext;
-typedef struct _GstCudaStream GstCudaStream;
-
-gboolean gst_is_cuda_memory(GstMemory* mem);
-GstCudaStream* gst_cuda_memory_get_stream(GstCudaMemory* mem);
-CUstream gst_cuda_stream_get_handle(GstCudaStream* stream);
-gboolean gst_cuda_context_push(GstCudaContext* ctx);
-gboolean gst_cuda_context_pop(CUcontext* cuda_ctx);
-GstContext* gst_context_new_cuda_context(GstCudaContext* cuda_ctx);
-
-CUresult CUDAAPI CuGetErrorName(CUresult error, const char** pStr);
-CUresult CUDAAPI CuGetErrorString(CUresult error, const char** pStr);
 CUresult CUDAAPI CuImportExternalMemory(CUexternalMemory* extMem_out,
                                         const CUDA_EXTERNAL_MEMORY_HANDLE_DESC* memHandleDesc);
 CUresult CUDAAPI CuMemFree(CUdeviceptr ptr);
@@ -53,29 +40,10 @@ CUresult CUDAAPI CuDestroyExternalMemory(CUexternalMemory extMem);
 CUresult CUDAAPI CuExternalMemoryGetMappedBuffer(CUdeviceptr* devPtr,
                                                  CUexternalMemory extMem,
                                                  const CUDA_EXTERNAL_MEMORY_BUFFER_DESC* bufferDesc);
-CUresult CUDAAPI CuModuleLoadData(CUmodule* module, const void* image);
-CUresult CUDAAPI CuModuleUnload(CUmodule module);
-CUresult CUDAAPI CuModuleGetFunction(CUfunction* hfunc, CUmodule hmod, const char* name);
-CUresult CUDAAPI CuLaunchKernel(CUfunction f,
-                                unsigned int gridDimX,
-                                unsigned int gridDimY,
-                                unsigned int gridDimZ,
-                                unsigned int blockDimX,
-                                unsigned int blockDimY,
-                                unsigned int blockDimZ,
-                                unsigned int sharedMemBytes,
-                                CUstream hStream,
-                                void** kernelParams,
-                                void** extra);
-CUresult CUDAAPI CuStreamSynchronize(CUstream hStream);
-CUresult CUDAAPI CuCtxSynchronize(void);
 }
 
 namespace
 {
-
-constexpr GstMapFlags kGstMapReadCuda =
-    static_cast<GstMapFlags>(GST_MAP_READ | (GST_MAP_FLAG_LAST << 1));
 
 // Keep the NVIDIA path independent from libnvrtc: several distro nvcodec builds can
 // decode CUDA memory without shipping the runtime compiler.  The driver can JIT PTX
@@ -189,12 +157,6 @@ DONE:
 }
 )ptx";
 
-const char* CudaErrorName(CUresult result) {
-    const char* name = nullptr;
-    if (CuGetErrorName(result, &name) == CUDA_SUCCESS && name != nullptr) return name;
-    return "unknown";
-}
-
 bool SupportsVaDmabufImport(const Device& device) {
     return device.supportExt(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
            device.supportExt(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
@@ -283,17 +245,6 @@ std::optional<uint32_t> FindMemoryType(const vvk::PhysicalDevice& gpu,
         }
     }
     return std::nullopt;
-}
-
-struct GstCudaMemoryPrefix {
-    GstMemory mem;
-    GstCudaContext* context;
-    GstVideoInfo info;
-};
-
-GstCudaContext* GetCudaMemoryContext(GstMemory* memory) {
-    if (memory == nullptr || ! gst_is_cuda_memory(memory)) return nullptr;
-    return reinterpret_cast<GstCudaMemoryPrefix*>(memory)->context;
 }
 
 struct CudaExternalBuffer {
@@ -479,7 +430,7 @@ std::optional<CudaExternalBuffer> CreateCudaExternalTransferBuffer(const Device&
 
     if (cuda_result != CUDA_SUCCESS || result.cuda_ptr == 0) {
         LOG_ERROR("video texture: import Vulkan buffer into CUDA failed result=%s",
-                  CudaErrorName(cuda_result));
+                  video::CudaErrorName(cuda_result));
         return std::nullopt;
     }
     return result;
@@ -669,7 +620,6 @@ struct VideoTextureCache::Entry {
     bool     upload_pending { false };
     bool     warned_size_mismatch { false };
     bool     warned_unexpected_format { false };
-    bool     warned_cuda_interop_failed { false };
     bool     warned_va_dmabuf_import_failed { false };
     bool     pipeline_failed { false };
     video::DecodePlan plan;
@@ -693,8 +643,7 @@ struct VideoTextureCache::Entry {
     bool     eos_loop_waiting_for_sample { false };
     bool     eos_loop_rebuild_attempted { false };
     uint64_t uploaded_sample_count { 0 };
-    CUmodule cuda_module {};
-    CUfunction cuda_kernel {};
+    video::CudaKernel cuda_kernel { kYuv420ToRgbaCudaPtx, "HanabiYuv420ToRgba" };
     GstElement* pipeline { nullptr };
     GstElement* appsink_elem { nullptr };
     GstBus* bus { nullptr };
@@ -715,19 +664,6 @@ struct VideoTextureCache::Entry {
     }
 
     ~Entry() {
-        if (cuda_module != nullptr) {
-            bool pushed = false;
-            if (cuda_rgba_buffer.cuda_context != nullptr) {
-                pushed = gst_cuda_context_push(cuda_rgba_buffer.cuda_context);
-            }
-            (void)CuModuleUnload(cuda_module);
-            if (pushed) {
-                CUcontext popped {};
-                (void)gst_cuda_context_pop(&popped);
-            }
-            cuda_module = nullptr;
-            cuda_kernel = nullptr;
-        }
         if (staging_mapped) staging.handle.UnMapMemory();
         gst_clear_buffer(&va_source);
         stopPipeline();
@@ -1088,30 +1024,9 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
         return false;
     }
 
-    if ((GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_NV12 ||
-         GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_P010_10LE) &&
-        gst_buffer_n_memory(buffer) > 0 &&
-        gst_is_cuda_memory(gst_buffer_peek_memory(buffer, 0))) {
-        GstVideoFrame frame;
-        if (! gst_video_frame_map(&frame, &info, buffer, kGstMapReadCuda)) {
-            if (! entry.warned_cuda_interop_failed) {
-                LOG_ERROR("video texture '%s': CUDA frame map failed", entry.key.c_str());
-                entry.warned_cuda_interop_failed = true;
-            }
-            return false;
-        }
-
-        GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
-        auto* cuda_context = GetCudaMemoryContext(memory);
-        if (cuda_context == nullptr) {
-            gst_video_frame_unmap(&frame);
-            LOG_ERROR("video texture '%s': CUDA memory has no context", entry.key.c_str());
-            return false;
-        }
-        const auto* owner = entry.cuda_rgba_buffer.cuda_context;
-        if (owner ? owner != cuda_context
-                  : !video::MatchesCudaDevice(G_OBJECT(cuda_context), decoder.cuda_device)) {
-            gst_video_frame_unmap(&frame);
+    video::CudaFrame source(info, buffer);
+    if (source) {
+        if (!source.matches(entry.cuda_rgba_buffer.cuda_context, decoder.cuda_device)) {
             LOG_ERROR("video texture '%s': CUDA context does not match renderer", entry.key.c_str());
             entry.pipeline_failed = true;
             return false;
@@ -1124,101 +1039,39 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
         const VkDeviceSize rgba_size = static_cast<VkDeviceSize>(entry.width) * entry.height * 4u;
         if (! entry.cuda_rgba_buffer) {
             if (auto cuda_buffer =
-                    CreateCudaExternalTransferBuffer(m_device, rgba_size, cuda_context);
+                    CreateCudaExternalTransferBuffer(m_device, rgba_size, source.context);
                 cuda_buffer.has_value()) {
                 entry.cuda_rgba_buffer = std::move(cuda_buffer.value());
                 LOG_INFO("video texture '%s': created NVIDIA CUDA/Vulkan shared RGBA buffer bytes=%llu",
                          entry.key.c_str(),
                          static_cast<unsigned long long>(rgba_size));
             } else {
-                gst_video_frame_unmap(&frame);
-                entry.warned_cuda_interop_failed = true;
                 return false;
             }
         }
 
-        if (entry.cuda_kernel == nullptr) {
-            bool pushed = gst_cuda_context_push(cuda_context);
-            CUresult cuda_result = pushed
-                ? CuModuleLoadData(&entry.cuda_module, kYuv420ToRgbaCudaPtx)
-                : CUDA_ERROR_UNKNOWN;
-            if (cuda_result == CUDA_SUCCESS) {
-                cuda_result = CuModuleGetFunction(&entry.cuda_kernel,
-                                                  entry.cuda_module,
-                                                  "HanabiYuv420ToRgba");
-            }
-            if (pushed) {
-                CUcontext popped {};
-                (void)gst_cuda_context_pop(&popped);
-            }
-
-            if (cuda_result != CUDA_SUCCESS || entry.cuda_kernel == nullptr) {
-                gst_video_frame_unmap(&frame);
-                LOG_ERROR("video texture '%s': load embedded CUDA YUV420 converter failed result=%s",
-                          entry.key.c_str(),
-                          CudaErrorName(cuda_result));
-                return false;
-            }
-        }
-
-        auto* cuda_memory = reinterpret_cast<GstCudaMemory*>(memory);
-        GstCudaStream* gst_stream = gst_cuda_memory_get_stream(cuda_memory);
-        CUstream stream = gst_stream != nullptr ? gst_cuda_stream_get_handle(gst_stream) : nullptr;
-        CUdeviceptr y_ptr =
-            reinterpret_cast<CUdeviceptr>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 0));
-        CUdeviceptr uv_ptr =
-            reinterpret_cast<CUdeviceptr>(GST_VIDEO_FRAME_PLANE_DATA(&frame, 1));
-        // P010 stores each component in the high bits of a little-endian word.
-        // Sample its high byte for the existing 8-bit RGBA conversion. Row pitches
-        // already count bytes, so only horizontal offsets need the component stride.
-        unsigned int sample_bytes = GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_P010_10LE ? 2u : 1u;
-        y_ptr += sample_bytes - 1u;
-        uv_ptr += sample_bytes - 1u;
         CUdeviceptr rgba_ptr = entry.cuda_rgba_buffer.cuda_ptr;
         int width = static_cast<int>(copy_width);
         int height = static_cast<int>(copy_height);
-        int y_pitch = GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 0);
-        int uv_pitch = GST_VIDEO_FRAME_PLANE_STRIDE(&frame, 1);
         int rgba_pitch = static_cast<int>(entry.width) * 4;
         void* params[] {
-            &y_ptr,
-            &uv_ptr,
+            &source.y,
+            &source.uv,
             &rgba_ptr,
             &width,
             &height,
-            &y_pitch,
-            &uv_pitch,
+            &source.y_pitch,
+            &source.uv_pitch,
             &rgba_pitch,
-            &sample_bytes,
+            &source.sample_bytes,
         };
 
-        bool pushed = gst_cuda_context_push(cuda_context);
-        CUresult cuda_result = pushed
-            ? CuLaunchKernel(entry.cuda_kernel,
-                             (copy_width + 15u) / 16u,
-                             (copy_height + 15u) / 16u,
-                             1,
-                             16,
-                             16,
-                             1,
-                             0,
-                             stream,
-                             params,
-                             nullptr)
-            : CUDA_ERROR_UNKNOWN;
-        if (cuda_result == CUDA_SUCCESS) {
-            cuda_result = stream != nullptr ? CuStreamSynchronize(stream) : CuCtxSynchronize();
-        }
-        if (pushed) {
-            CUcontext popped {};
-            (void)gst_cuda_context_pop(&popped);
-        }
-        gst_video_frame_unmap(&frame);
-
+        CUresult cuda_result = entry.cuda_kernel.launch(source, copy_width, copy_height, params);
+        if (cuda_result == CUDA_SUCCESS) cuda_result = source.synchronize();
         if (cuda_result != CUDA_SUCCESS) {
             LOG_ERROR("video texture '%s': CUDA YUV420->RGBA launch failed result=%s",
                       entry.key.c_str(),
-                      CudaErrorName(cuda_result));
+                      video::CudaErrorName(cuda_result));
             return false;
         }
 
