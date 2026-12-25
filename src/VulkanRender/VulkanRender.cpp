@@ -357,10 +357,6 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
                 .renderer_device = m_device.get(),
             };
             m_ex_swapchain = info.ex_swapchain_factory(handles);
-            if (!m_ex_swapchain) {
-                LOG_ERROR("external offscreen swapchain factory returned null");
-                return false;
-            }
         } else {
             m_ex_swapchain = CreateExSwapchain(*m_device,
                                                extent.width,
@@ -373,13 +369,14 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
                                                info.export_drm_modifiers,
                                                info.export_memory_preference);
         }
+        if (!m_ex_swapchain) {
+            LOG_ERROR("failed to create offscreen swapchain");
+            return false;
+        }
         m_with_surface = false;
     }
 
-    if (! initRes()) return false;
-    ;
-
-    m_inited = true;
+    m_inited = initRes();
     return m_inited;
 }
 

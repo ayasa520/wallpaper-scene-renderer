@@ -50,6 +50,7 @@ public:
     bool inited() const;
 
     void initVulkan(const RenderInitInfo&);
+    bool vulkanInitFailed() const;
     void setOffscreenFrameReleaseCallback(
         vulkan::OffscreenFrameReleaseCallback callback);
     void setOffscreenFrameReadyCallback(

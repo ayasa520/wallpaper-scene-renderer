@@ -348,7 +348,16 @@ public:
         }
     }
 
-    ExSwapchain* exSwapchain() const { return m_render->exSwapchain(); }
+    // Initialization runs on the render thread. A consumer polling for the
+    // first export must never observe a partially constructed swapchain.
+    enum class InitState { Pending, Ready, Failed };
+    bool vulkanInitFailed() const {
+        return m_init_state.load(std::memory_order_acquire) == InitState::Failed;
+    }
+    ExSwapchain* exSwapchain() const {
+        return m_init_state.load(std::memory_order_acquire) == InitState::Ready
+            ? m_render->exSwapchain() : nullptr;
+    }
 
     bool renderInited() const { return m_render->inited(); }
 
@@ -841,9 +850,9 @@ private:
             m_render_scale  = std::max(1.0, info->render_scale);
             m_output_width  = info->width;
             m_output_height = info->height;
-            m_render->init(*info);
-            if (m_render->inited())
-                main_handler.sendRenderReady();
+            const bool ready = m_render->init(*info);
+            m_init_state.store(ready ? InitState::Ready : InitState::Failed, std::memory_order_release);
+            if (ready) main_handler.sendRenderReady();
         }
     }
 
@@ -865,6 +874,7 @@ private:
     // Draws since the current scene was installed; only maintained in lockstep mode.
     uint64_t                                 m_lockstep_draw_count { 0 };
 
+    std::atomic<InitState> m_init_state { InitState::Pending };
     std::unique_ptr<vulkan::VulkanRender> m_render;
     std::unique_ptr<rg::RenderGraph>      m_rg { nullptr };
 
@@ -888,6 +898,10 @@ void SceneWallpaper::initVulkan(const RenderInitInfo& info) {
         CreateMsgWithCmd(m_main_handler->renderHandler(), RenderHandler::CMD::CMD_INIT_VULKAN);
     msg->setObject("info", sp_info);
     msg->post();
+}
+
+bool SceneWallpaper::vulkanInitFailed() const {
+    return m_main_handler->renderHandler()->vulkanInitFailed();
 }
 
 void SceneWallpaper::setOffscreenFrameReleaseCallback(
