@@ -62,6 +62,7 @@ constexpr std::array base_inst_exts {
 constexpr std::array base_device_exts {
     Extension { false, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME },
     Extension { false, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME },
+    Extension { false, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME },
     // This renderer requests Vulkan 1.1, where image-format lists are not core.
     // VK_EXT_image_drm_format_modifier therefore requires the KHR dependency to
     // be enabled explicitly (VUID-vkCreateDevice-ppEnabledExtensionNames-01387).

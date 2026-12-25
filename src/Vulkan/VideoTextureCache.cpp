@@ -11,6 +11,7 @@
 #endif
 #include "Video/Decode.hpp"
 #include "Video/DmaBufFrame.hpp"
+#include "Video/DmaBufTransfer.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1414,32 +1415,6 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                                 cuda_to_transfer);
         }
 #endif
-        if (use_va_dmabuf) {
-            VkImageMemoryBarrier va_to_transfer {
-                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .pNext = nullptr,
-                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .image = entry.va_imported_image.image,
-                .subresourceRange =
-                    VkImageSubresourceRange {
-                        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                        .baseMipLevel = 0,
-                        .levelCount = 1,
-                        .baseArrayLayer = 0,
-                        .layerCount = 1,
-                    },
-            };
-            cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                VK_DEPENDENCY_BY_REGION_BIT,
-                                va_to_transfer);
-        }
-
         VkImageMemoryBarrier to_transfer {
             .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .pNext            = nullptr,
@@ -1469,6 +1444,13 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
             cmd.ClearColorImage(*entry.image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                 &transparent, to_transfer.subresourceRange);
         } else if (use_va_dmabuf) {
+            const video::DmaBufTransfer source {
+                entry.va_imported_image.image, m_device.graphics_queue().family_index,
+                m_device.supportExt(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)
+                    ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL,
+            };
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, source.acquire());
             VkImageCopy copy {
                 .srcSubresource =
                     VkImageSubresourceLayers {
@@ -1499,6 +1481,8 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                           *entry.image.handle,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                           copy_regions);
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, source.release());
         } else {
             VkBufferImageCopy copy {
                 .bufferOffset = 0,
