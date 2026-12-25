@@ -17,6 +17,10 @@ void EnumateDeviceExts(const vvk::PhysicalDevice& gpu, wallpaper::Set<std::strin
     for (auto& ext : properties) {
         set.insert(ext.extensionName);
     }
+    // Vulkan 1.1 needs the image-format-list dependency to enable DRM
+    // modifiers. Linear exports remain usable without either extension.
+    if (!set.contains(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME))
+        set.erase(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
     if (!set.contains(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME))
         set.erase(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
 }
