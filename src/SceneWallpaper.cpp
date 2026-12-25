@@ -281,6 +281,7 @@ public:
         CMD_APPLY_USER_PROPERTIES,
         CMD_APPLY_MEDIA_STATE,
         CMD_APPLY_AUDIO_SAMPLES,
+        CMD_SET_FPS,
         CMD_SET_FILLMODE,
         CMD_SET_REFLECTIONS,
         CMD_SET_VOLUMETRICS,
@@ -324,6 +325,7 @@ public:
                 CASE_CMD(STOP);
                 CASE_CMD(MOUSE_INPUT);
                 CASE_CMD(MOUSE_LEFT_BUTTON);
+                CASE_CMD(SET_FPS);
                 CASE_CMD(SET_FILLMODE);
                 CASE_CMD(SET_REFLECTIONS);
                 CASE_CMD(SET_VOLUMETRICS);
@@ -618,6 +620,10 @@ private:
         // requested (pointer input, scene install) has been handled.
         std::shared_ptr<std::promise<void>> barrier;
         if (msg->findObject("barrier", &barrier) && barrier) barrier->set_value();
+    }
+    MHANDLER_CMD(SET_FPS) {
+        int32_t fps;
+        if (msg->findInt32("value", &fps)) frame_timer.SetRequiredFps(static_cast<u16>(fps));
     }
     MHANDLER_CMD(SET_FILLMODE) {
         int32_t value;
@@ -1060,10 +1066,13 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
             // trigger so a project switch cannot parse old source with new assets.
             msg->findString("value", &m_assets);
         } else if (property == PROPERTY_FPS) {
-            int32_t fps { 15 };
-            msg->findInt32("value", &fps);
-            if (fps >= 5) {
-                m_render_handler->frame_timer.SetRequiredFps((uint8_t)fps);
+            int32_t fps;
+            if (msg->findInt32("value", &fps) && fps >= 5 && std::in_range<u16>(fps)) {
+                // Changing the rate resets frame timing history. Serialize it
+                // with FrameEnd on the render looper, just like draw settings.
+                auto nmsg = CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_SET_FPS);
+                nmsg->setInt32("value", fps);
+                nmsg->post();
             }
         } else if (property == PROPERTY_REFLECTIONS) {
             bool enabled { true };
