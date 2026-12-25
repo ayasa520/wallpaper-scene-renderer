@@ -51,6 +51,7 @@ CUresult CUDAAPI CuGetErrorName(CUresult error, const char** pStr);
 CUresult CUDAAPI CuGetErrorString(CUresult error, const char** pStr);
 CUresult CUDAAPI CuImportExternalMemory(CUexternalMemory* extMem_out,
                                         const CUDA_EXTERNAL_MEMORY_HANDLE_DESC* memHandleDesc);
+CUresult CUDAAPI CuMemFree(CUdeviceptr ptr);
 CUresult CUDAAPI CuDestroyExternalMemory(CUexternalMemory extMem);
 CUresult CUDAAPI CuExternalMemoryGetMappedBuffer(CUdeviceptr* devPtr,
                                                  CUexternalMemory extMem,
@@ -341,6 +342,7 @@ struct CudaExternalBuffer {
         if (cuda_memory != nullptr) {
             bool pushed = false;
             if (cuda_context != nullptr) pushed = gst_cuda_context_push(cuda_context);
+            if (cuda_ptr) (void)CuMemFree(cuda_ptr);
             (void)CuDestroyExternalMemory(cuda_memory);
             if (pushed) {
                 CUcontext popped {};
