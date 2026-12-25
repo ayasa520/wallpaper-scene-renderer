@@ -57,12 +57,9 @@ struct ExImageParameters : NoCopy {
     vvk::DeviceMemory    mem {};
     VkMemoryRequirements mem_reqs {};
 
-    vvk::Image     handle;
-    vvk::ImageView view;
-    vvk::Sampler   sampler;
-    VkExtent3D     extent;
-    uint           mipmap_level { 1 };
-    int            fd { -1 };
+    vvk::Image handle;
+    VkExtent3D extent;
+    int        fd { -1 };
     ExternalFrameHandleType          handle_type { ExternalFrameHandleType::NONE };
     uint32_t                         drm_fourcc { 0 };
     uint64_t                         drm_modifier { ExHandle::INVALID_DRM_MODIFIER };
@@ -106,11 +103,7 @@ struct ImageParameters {
           mipmap_level(o.mipmap_level),
           samples(o.samples) {}
     ImageParameters(const ExImageParameters& o) noexcept
-        : handle(*o.handle),
-          view(*o.view),
-          sampler(*o.sampler),
-          extent(o.extent),
-          mipmap_level(o.mipmap_level) {}
+        : handle(*o.handle), view {}, sampler {}, extent(o.extent) {}
     explicit ImageParameters(std::shared_ptr<const VmaImageParameters> image) noexcept
         : ImageParameters(*image) {
         allocation_owner = std::move(image);

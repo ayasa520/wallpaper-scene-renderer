@@ -97,10 +97,6 @@ void TraceRenderTargetAllocation(const char* action, std::string_view key,
 }
 
 constexpr uint32_t kDefaultDmabufFourcc = DRM_FORMAT_ABGR8888;
-constexpr VkFormatFeatureFlags kRequiredDmabufFeatures =
-    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-
 std::vector<uint64_t> FilterSupportedDrmModifiers(const vvk::PhysicalDevice& gpu,
                                                   VkFormat                   format,
                                                   std::span<const uint64_t>  preferred_modifiers) {
@@ -117,8 +113,9 @@ std::vector<uint64_t> FilterSupportedDrmModifiers(const vvk::PhysicalDevice& gpu
                          supported_modifiers.end(),
                          [preferred_modifier](const VkDrmFormatModifierPropertiesEXT& candidate) {
                              return candidate.drmFormatModifier == preferred_modifier &&
+                                 candidate.drmFormatModifierPlaneCount == 1 &&
                                  (candidate.drmFormatModifierTilingFeatures &
-                                  kRequiredDmabufFeatures) == kRequiredDmabufFeatures;
+                                  VK_FORMAT_FEATURE_TRANSFER_DST_BIT) != 0;
                          });
         if (it != supported_modifiers.end())
             usable_modifiers.push_back(preferred_modifier);
@@ -267,8 +264,7 @@ std::optional<vvk::DeviceMemory> AllocateMemory(const vvk::Device& device, vvk::
 
 std::optional<ExImageParameters> CreateExImage(uint32_t width, uint32_t height, VkFormat format,
                                                VkImageTiling       tiling,
-                                               VkSamplerCreateInfo sampler_info,
-                                               VkImageUsageFlags usage, const vvk::Device& device,
+                                               const vvk::Device& device,
                                                const vvk::PhysicalDevice& gpu,
                                                ExternalFrameExportMode export_mode,
                                                uint32_t export_drm_fourcc,
@@ -320,7 +316,7 @@ std::optional<ExImageParameters> CreateExImage(uint32_t width, uint32_t height, 
                      .tiling      = use_modifier_tiling
                         ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
                         : tiling,
-                     .usage       = usage,
+                     .usage       = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
                      .queueFamilyIndexCount = 0,
                      .initialLayout         = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -382,25 +378,6 @@ std::optional<ExImageParameters> CreateExImage(uint32_t width, uint32_t height, 
             break;
 
         VVK_CHECK_ACT(break, image.handle.BindMemory(*image.mem, 0));
-        {
-            VkImageViewCreateInfo createinfo {
-                .sType    = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                .pNext    = nullptr,
-                .image    = *image.handle,
-                .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                .format   = format,
-                .subresourceRange =
-                    VkImageSubresourceRange {
-                        .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                        .baseMipLevel   = 0,
-                        .levelCount     = 1,
-                        .baseArrayLayer = 0,
-                        .layerCount     = 1,
-                    },
-            };
-            VVK_CHECK_ACT(break, device.CreateImageView(createinfo, image.view));
-        }
-        VVK_CHECK_ACT(break, device.CreateSampler(sampler_info, image.sampler));
         VVK_CHECK_ACT(break, image.mem.GetMemoryFdKHR(handle_type, &image.fd));
 
         if (dmabuf_export) {
@@ -726,30 +703,9 @@ std::optional<ExImageParameters> TextureCache::CreateExTex(uint32_t width, uint3
         return std::nullopt;
     }
 
-    VkSamplerCreateInfo sampler_info {
-        .sType                   = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .pNext                   = nullptr,
-        .magFilter               = VK_FILTER_NEAREST,
-        .minFilter               = VK_FILTER_NEAREST,
-        .mipmapMode              = VK_SAMPLER_MIPMAP_MODE_LINEAR,
-        .addressModeU            = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
-        .addressModeV            = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
-        .addressModeW            = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
-        .anisotropyEnable        = false,
-        .maxAnisotropy           = 1.0f,
-        .compareEnable           = false,
-        .compareOp               = VK_COMPARE_OP_NEVER,
-        .minLod                  = 0.0f,
-        .maxLod                  = 1.0f,
-        .borderColor             = VK_BORDER_COLOR_INT_OPAQUE_BLACK,
-        .unnormalizedCoordinates = false,
-    };
-
-    // FinPass discards every pixel and transitions the slot from UNDEFINED
-    // to TRANSFER_DST on first use. No initial queue work is needed here.
-    return CreateExImage(width, height, format, tiling, sampler_info,
-                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                             VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    // FinPass overwrites the whole slot with a copy or blit. The producer
+    // never samples it or binds it as a render target.
+    return CreateExImage(width, height, format, tiling,
                          m_device.device(), m_device.gpu(), export_mode, export_drm_fourcc,
                          m_device.supportExt(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)
                              ? export_drm_modifiers

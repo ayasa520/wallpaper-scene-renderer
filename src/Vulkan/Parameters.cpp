@@ -110,10 +110,7 @@ ExImageParameters::ExImageParameters(ExImageParameters&& o) noexcept
     : mem(std::move(o.mem)),
       mem_reqs(o.mem_reqs),
       handle(std::move(o.handle)),
-      view(std::move(o.view)),
-      sampler(std::move(o.sampler)),
       extent(o.extent),
-      mipmap_level(o.mipmap_level),
       fd(std::exchange(o.fd, -1)),
       handle_type(o.handle_type),
       drm_fourcc(o.drm_fourcc),
@@ -130,10 +127,7 @@ ExImageParameters& ExImageParameters::operator=(ExImageParameters&& o) noexcept 
     mem           = std::move(o.mem);
     mem_reqs      = o.mem_reqs;
     handle        = std::move(o.handle);
-    view          = std::move(o.view);
-    sampler       = std::move(o.sampler);
     extent        = o.extent;
-    mipmap_level  = o.mipmap_level;
     fd            = std::exchange(o.fd, -1);
     handle_type   = o.handle_type;
     drm_fourcc    = o.drm_fourcc;
