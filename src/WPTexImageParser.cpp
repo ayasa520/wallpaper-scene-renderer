@@ -10,13 +10,13 @@
 #include "Utils/Sha.hpp"
 #include "Fs/VFS.h"
 #include "Utils/BitFlags.hpp"
-#include "WPCommon.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <span>
 using namespace wallpaper;
 
@@ -42,22 +42,14 @@ constexpr std::string_view TEX_HEADER_DIR { "tex-headers01" };
 // differently. A version mismatch is a miss; do not rewrite stale records in place.
 constexpr int kTextureHeaderCacheVersion = 6;
 
-char* Lz4Decompress(const char* src, int size, int decompressed_size) {
-    char* dst       = new char[(usize)decompressed_size];
-    int   load_size = LZ4_decompress_safe(src, dst, size, decompressed_size);
-    if (load_size < decompressed_size) {
-        LOG_ERROR("lz4 decompress failed");
-        delete[] dst;
-        return nullptr;
-    }
-    return dst;
+ImageDataPtr AllocatePayload(size_t bytes) {
+    return ImageDataPtr(new uint8_t[bytes], std::default_delete<uint8_t[]> {});
 }
 
-bool DecodeImageContainerBytes(const char* src, int size, int& width, int& height,
+bool DecodeImageContainerBytes(const uint8_t* src, int size, int& width, int& height,
                                ImageDataPtr& data) {
     int   channels = 0;
-    auto* decoded  = stbi_load_from_memory(
-        reinterpret_cast<const unsigned char*>(src), size, &width, &height, &channels, 4);
+    auto* decoded = stbi_load_from_memory(src, size, &width, &height, &channels, 4);
     if (decoded == nullptr || width <= 0 || height <= 0) return false;
 
     data = ImageDataPtr(reinterpret_cast<uint8_t*>(decoded), [](uint8_t* ptr) {
@@ -70,7 +62,7 @@ bool IsVideoImageContainer(const ImageHeader& header) {
     return header.isVideoTexture;
 }
 
-bool LooksLikeMp4Payload(const char* data, size_t size) {
+bool LooksLikeMp4Payload(const uint8_t* data, size_t size) {
     if (data == nullptr || size < 12) return false;
     return std::memcmp(data + 4, "ftyp", 4) == 0;
 }
@@ -441,7 +433,7 @@ ImageHeader ParseHeaderUncached(fs::IBinaryStream& file) {
 
             constexpr usize probe_size = 16;
             const auto      to_read = static_cast<usize>(std::min<i32>(src_size, probe_size));
-            char            probe[probe_size] {};
+            uint8_t         probe[probe_size] {};
             const auto      read = file.Read(probe, to_read);
             if (i_mipmap == 0 && !LZ4_compressed && header.type == ImageType::UNKNOWN &&
                 LooksLikeMp4Payload(probe, read)) {
@@ -462,11 +454,9 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
     std::shared_ptr<Image> img_ptr = std::make_shared<Image>();
     auto&                  img     = *img_ptr;
     img.key                        = name;
-    // std::ifstream file = fs::GetFileFstream(vfs, path);
     auto pfile = m_vfs->Open(path);
     if (! pfile) return nullptr;
-    auto& file     = *pfile;
-    auto  startpos = file.Tell();
+    auto& file = *pfile;
     LoadHeader(file, img.header);
 
     // image
@@ -505,62 +495,46 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
             if (src_size <= 0 || mipmap.width <= 0 || mipmap.height <= 0 || decompressed_size < 0)
                 return nullptr;
 
-            char* result;
-            result = new char[(usize)src_size];
-            file.Read(result, (usize)src_size);
-
-            // is LZ4 compress
+            // Raw mip levels and embedded video keep the buffer we read or
+            // decompress. Only image containers need a separate pixel buffer.
+            const auto stored_size = static_cast<size_t>(src_size);
+            auto payload = AllocatePayload(stored_size);
+            if (file.Read(payload.get(), stored_size) != stored_size) return nullptr;
             if (LZ4_compressed) {
-                char* decompressed_char = Lz4Decompress(result, src_size, decompressed_size);
-                src_size                = decompressed_size;
-                if (decompressed_char != nullptr) {
-                    delete[] result;
-                    result = decompressed_char;
-                } else {
+                auto decoded = AllocatePayload(static_cast<size_t>(decompressed_size));
+                const int written = LZ4_decompress_safe(
+                    reinterpret_cast<const char*>(payload.get()),
+                    reinterpret_cast<char*>(decoded.get()), src_size, decompressed_size);
+                if (written != decompressed_size) {
                     LOG_ERROR("lz4 decompress failed");
-                    delete[] result;
                     return nullptr;
                 }
+                payload = std::move(decoded);
+                src_size = decompressed_size;
             }
             if (i_image == 0 && i_mipmap == 0 && img.header.type == ImageType::UNKNOWN &&
-                LooksLikeMp4Payload(result, static_cast<size_t>(src_size))) {
+                LooksLikeMp4Payload(payload.get(), static_cast<size_t>(src_size))) {
                 img.header.isVideoTexture = true;
                 img.header.sample.anisotropic = false;
                 img.header.extraHeader["texb_is_video_mp4"].val = 1;
             }
-            // TEXB0003/TEXB0004 textures may store an image container payload instead of raw RGBA
-            // bytes.
-            if (HasEmbeddedImagePayload(img.header)) {
-                int          decoded_width  = 0;
-                int          decoded_height = 0;
-                ImageDataPtr decoded_data {};
-                const bool   decoded_from_tex = DecodeImageContainerBytes(
-                    result, src_size, decoded_width, decoded_height, decoded_data);
-
-                if (! decoded_from_tex) {
-                    delete[] result;
-                    return nullptr;
-                }
-
-                mipmap.width      = decoded_width;
-                mipmap.height     = decoded_height;
-                mipmap.data       = std::move(decoded_data);
-                src_size          = decoded_width * decoded_height * 4;
-                img.header.format = TextureFormat::RGBA8;
-
-                if (i_mipmap == 0) {
-                    img_slot.width  = decoded_width;
-                    img_slot.height = decoded_height;
-                    SetHeaderPow2(img.header, decoded_width, decoded_height);
-                }
-            } else {
-                mipmap.data = ImageDataPtr(new uint8_t[(usize)src_size], [](uint8_t* data) {
-                    delete[] data;
-                });
-                std::copy(result, result + src_size, mipmap.data.get());
+            if (!HasEmbeddedImagePayload(img.header)) {
+                mipmap.data = std::move(payload);
+                mipmap.size = src_size;
+                continue;
             }
-            mipmap.size = src_size * (i32)sizeof(uint8_t);
-            delete[] result;
+
+            if (!DecodeImageContainerBytes(payload.get(), src_size, mipmap.width, mipmap.height,
+                                           mipmap.data)) {
+                return nullptr;
+            }
+            mipmap.size = static_cast<isize>(mipmap.width) * mipmap.height * 4;
+            img.header.format = TextureFormat::RGBA8;
+            if (i_mipmap == 0) {
+                img_slot.width = mipmap.width;
+                img_slot.height = mipmap.height;
+                SetHeaderPow2(img.header, mipmap.width, mipmap.height);
+            }
         }
     }
     return img_ptr;
