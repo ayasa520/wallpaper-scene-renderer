@@ -177,14 +177,12 @@ constexpr char kYuv420ToRgbaCudaPtx[] = R"ptx(
     mad.lo.u32 %r51, %r21, %r5, %r50;
     cvt.u64.u32 %rd13, %r51;
     add.u64 %rd13, %rd3, %rd13;
-    st.global.u8 [%rd13], %r41;
-    add.u64 %rd14, %rd13, 1;
-    st.global.u8 [%rd14], %r42;
-    add.u64 %rd14, %rd13, 2;
-    st.global.u8 [%rd14], %r44;
-    add.u64 %rd14, %rd13, 3;
-    mov.u32 %r52, 255;
-    st.global.u8 [%rd14], %r52;
+    // Each row starts on a four-byte boundary. Pack the low byte of
+    // each channel so adjacent threads write adjacent RGBA words.
+    prmt.b32 %r52, %r41, %r42, 0x4040;
+    prmt.b32 %r53, %r44, 255, 0x4040;
+    prmt.b32 %r54, %r52, %r53, 0x5410;
+    st.global.u32 [%rd13], %r54;
 
 DONE:
     ret;
