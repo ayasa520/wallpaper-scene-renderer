@@ -94,7 +94,11 @@ void TraceRenderTargetAllocation(const char* action, std::string_view key,
              image.extent.width, image.extent.height, persistent ? "true" : "false");
 }
 
-VkSamplerCreateInfo GenSamplerInfo(const TextureSample& sam, uint32_t mipmap_levels, bool compare) {
+VkSamplerCreateInfo GenSamplerInfo(const Device& device, const TextureSample& sam,
+                                   uint32_t mipmap_levels, bool compare) {
+    const float anisotropy = sam.anisotropic && device.features().samplerAnisotropy
+        ? std::min(8.0f, device.limits().maxSamplerAnisotropy)
+        : 1.0f;
     const float max_lod = mipmap_levels > 0
         ? static_cast<float>(mipmap_levels - 1)
         : 0.0f;
@@ -109,9 +113,8 @@ VkSamplerCreateInfo GenSamplerInfo(const TextureSample& sam, uint32_t mipmap_lev
                                        .addressModeU     = (ToVkType(sam.wrapS)),
                                        .addressModeV     = (ToVkType(sam.wrapT)),
                                        .addressModeW     = (ToVkType(sam.wrapT)),
-                                       .anisotropyEnable = sam.anisotropic ? VK_TRUE : VK_FALSE,
-                                       .maxAnisotropy    = sam.anisotropic
-                                           ? kFileTextureAnisotropy : 1.0f,
+                                       .anisotropyEnable = anisotropy > 1.0f,
+                                       .maxAnisotropy    = anisotropy,
                                        // Shadow atlases hold reversed depth (near = 1): a receiver
                                        // is lit when its light-space depth is GREATER than the
                                        // stored caster depth.
@@ -402,7 +405,7 @@ bool CreateImageSlotForTexture(const Device& device, const Image& image, usize s
     if (image_slot.width <= 0 || image_slot.height <= 0 || image_slot.mipmaps.empty()) {
         return false;
     }
-    const auto sampler_info = GenSamplerInfo(sam, static_cast<uint32_t>(mipmap_levels), false);
+    const auto sampler_info = GenSamplerInfo(device, sam, static_cast<uint32_t>(mipmap_levels), false);
     VkFormat   format = ToVkType(image.header.format);
     VkExtent3D ext { (u32)image_slot.width, (u32)image_slot.height, 1 };
 
@@ -526,7 +529,7 @@ std::optional<ImageSlotsRef> TextureCache::FindTex(std::string_view key) const {
 std::optional<VmaImageParameters> TextureCache::CreateTex(TextureKey tex_key) {
     VmaImageParameters image_paras;
     do {
-        VkSamplerCreateInfo sam_info = GenSamplerInfo(tex_key.sample, tex_key.mipmap_level,
+        VkSamplerCreateInfo sam_info = GenSamplerInfo(m_device, tex_key.sample, tex_key.mipmap_level,
                                                      tex_key.usage == TexUsage::DEPTH);
         VkExtent3D          ext { (u32)tex_key.width, (u32)tex_key.height, 1 };
         const auto samples = static_cast<VkSampleCountFlagBits>(

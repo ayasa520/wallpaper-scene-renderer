@@ -31,6 +31,7 @@ public:
     const auto& device() const { return m_device; }
     const auto& handle() const { return m_device; }
     const auto& gpu() const { return m_gpu; }
+    const auto& features() const { return m_features; }
     const auto& limits() const { return m_limits; }
     const auto& vma_allocator() const { return *m_allocator; }
     const auto& cmd_pool() const { return m_command_pool; }
@@ -53,7 +54,8 @@ private:
     vvk::PhysicalDevice     m_gpu;
     vvk::VmaAllocatorHandle m_allocator;
 
-    VkPhysicalDeviceLimits m_limits;
+    VkPhysicalDeviceFeatures m_features {};
+    VkPhysicalDeviceLimits   m_limits;
     Set<std::string>       m_extensions;
 
     Swapchain m_swapchain;
