@@ -13,16 +13,27 @@ using namespace Eigen;
 WPNodeTransformResolver::WPNodeTransformResolver(
     Scene& scene, const WPCameraParallax& parallax,
     Map<void*, WPShaderValueData>& node_data_map,
-    Map<void*, Matrix4d>& model_transform_cache,
-    Map<void*, Vector3f>& parallax_offset_cache,
+    WPTransformCache* cache,
     const std::array<float, 2>& mouse_pos, uint64_t puppet_frame_serial)
     : m_scene(scene),
       m_parallax(parallax),
       m_node_data_map(node_data_map),
-      m_model_transform_cache(model_transform_cache),
-      m_parallax_offset_cache(parallax_offset_cache),
+      m_cache(cache),
       m_mouse_pos(mouse_pos),
       m_puppet_frame_serial(puppet_frame_serial) {}
+
+WPFrameTransform* WPNodeTransformResolver::FrameTransform(const void* key) {
+    // Only active-camera draws and their lights share results. One-off
+    // projections observe current script writes and private camera state.
+    if (!m_cache) return nullptr;
+    auto& entry = (*m_cache)[key];
+    if (entry.frame_serial != m_puppet_frame_serial) {
+        entry.frame_serial = m_puppet_frame_serial;
+        entry.model.reset();
+        entry.parallax.reset();
+    }
+    return &entry;
+}
 
 Matrix4d WPNodeTransformResolver::ResolveParallaxedModelTransform(const SceneDraw& draw,
                                                                 const SceneCamera* camera,
@@ -56,10 +67,8 @@ Matrix4d WPNodeTransformResolver::ResolveObjectTransform(const SceneObject& obje
     // must not decompose its result back into the owner's origin/angles/scale or freeze a copy of
     // those properties at attachment time. Repeated script/projection/draw queries read the same
     // authored record.
-    auto* key = const_cast<SceneObject*>(&object);
-    if (const auto it = m_model_transform_cache.find(key); it != m_model_transform_cache.end()) {
-        return it->second;
-    }
+    auto* entry = FrameTransform(&object);
+    if (entry && entry->model) return *entry->model;
     const auto& transform = object.RuntimeTransform();
     if (transform == nullptr) return Matrix4d::Identity();
     Matrix4d local = transform->LocalMatrix();
@@ -88,7 +97,7 @@ Matrix4d WPNodeTransformResolver::ResolveObjectTransform(const SceneObject& obje
             parent_world, parent->RuntimeTransform()->AlignmentOffset());
         model = parent_model * local;
     }
-    m_model_transform_cache[key] = model;
+    if (entry) entry->model = model;
     return model;
 }
 
@@ -108,9 +117,8 @@ Matrix4d WPNodeTransformResolver::ResolveModelTransform(const SceneDraw& draw,
         owner != nullptr && owner->LayerNode() == node) {
         return ResolveObjectTransform(*owner);
     }
-    if (const auto it = m_model_transform_cache.find(node); it != m_model_transform_cache.end()) {
-        return it->second;
-    }
+    auto* entry = FrameTransform(node);
+    if (entry && entry->model) return *entry->model;
 
     // Internal model/particle resources still carry local geometry transforms. Their parent can
     // be an authored object, so resolve it through the same query instead of depending on a
@@ -124,7 +132,7 @@ Matrix4d WPNodeTransformResolver::ResolveModelTransform(const SceneDraw& draw,
     } else if (auto* parent = node->Parent(); parent != nullptr) {
         model = ResolveRawModelTransform(parent) * model;
     }
-    m_model_transform_cache[node] = model;
+    if (entry) entry->model = model;
     return model;
 }
 
@@ -141,10 +149,8 @@ Vector3f WPNodeTransformResolver::ComputeParallaxOffset(const SceneDraw& draw,
                                                        const WPShaderValueData& data,
                                                        const SceneCamera* camera) {
     if (!draw.Valid() || camera == nullptr || !m_parallax.enable) return Vector3f::Zero();
-    const auto key = draw.DataKey();
-    if (const auto it = m_parallax_offset_cache.find(key); it != m_parallax_offset_cache.end()) {
-        return it->second;
-    }
+    auto* entry = FrameTransform(draw.DataKey());
+    if (entry && entry->parallax) return *entry->parallax;
 
     // Destination displacement uses the authored origin and depth of the object's root. Every
     // descendant receives the same displacement, including nested bone attachments. Neither a
@@ -170,6 +176,6 @@ Vector3f WPNodeTransformResolver::ComputeParallaxOffset(const SceneDraw& draw,
         (position - camera->GetPosition().head<2>().cast<float>() + mouse)
             .cwiseProduct(depth) * m_parallax.amount;
     const Vector3f result(offset.x(), offset.y(), 0.0f);
-    m_parallax_offset_cache[key] = result;
+    if (entry) entry->parallax = result;
     return result;
 }

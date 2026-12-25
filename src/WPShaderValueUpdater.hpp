@@ -200,6 +200,14 @@ struct WPCameraParallax {
     float mouseinfluence;
 };
 
+struct WPFrameTransform {
+    uint64_t frame_serial { 0 };
+    std::optional<Eigen::Matrix4d> model;
+    std::optional<Eigen::Vector3f> parallax;
+};
+
+using WPTransformCache = std::unordered_map<const void*, WPFrameTransform>;
+
 class WPShaderValueUpdater : public IShaderValueUpdater {
 public:
     WPShaderValueUpdater(Scene* scene): m_scene(scene) {}
@@ -228,8 +236,7 @@ public:
         // Camera parallax changes alter the derived model transforms even when the authored layer
         // transform data is unchanged. Clear the per-frame caches immediately so a runtime toggle
         // cannot leave puppet/model layers using offsets computed with the previous global state.
-        m_modelTransformCache.clear();
-        m_parallaxOffsetCache.clear();
+        m_frameTransforms.clear();
     }
     void     AdvanceAllPuppets();
     uint64_t NextPuppetFrameSerial() const noexcept { return m_puppet_frame_serial + 1; }
@@ -245,6 +252,7 @@ private:
     };
     EffectProjectionSnapshot ResolveEffectProjectionSnapshot(const SceneImageEffectLayer& layer,
         std::string_view camera_name, bool reflected);
+    WPNodeTransformResolver CreateTransformResolver(WPTransformCache* cache = nullptr);
     void UpdatePointerState();
 
     Scene*               m_scene;
@@ -264,8 +272,7 @@ private:
     std::array<float, 2> m_screen_size { 1920, 1080 };
 
     uint64_t                     m_puppet_frame_serial { 0 };
-    Map<void*, Eigen::Matrix4d>  m_modelTransformCache;
-    Map<void*, Eigen::Vector3f>  m_parallaxOffsetCache;
+    WPTransformCache              m_frameTransforms;
     Map<void*, WPShaderValueData> m_nodeDataMap;
     Map<void*, WPUniformInfo>     m_nodeUniformInfoMap;
 };

@@ -251,10 +251,15 @@ std::string_view ResolveEffectiveDrawCameraName(const SceneDraw& draw) {
 
 } // namespace
 
+WPNodeTransformResolver WPShaderValueUpdater::CreateTransformResolver(WPTransformCache* cache) {
+    return { *m_scene, m_parallax, m_nodeDataMap, cache, m_parallaxPointerPos,
+             m_puppet_frame_serial };
+}
+
 void WPShaderValueUpdater::PrepareFrame() {
+    // Reuse the lookup table across frames. Each entry is invalidated on
+    // first use, and structural removal drops all retained node identities.
     m_puppet_frame_serial++;
-    m_modelTransformCache.clear();
-    m_parallaxOffsetCache.clear();
     // 3D model camera paths are sampled before uniforms so the model-only camera projection,
     // g_EyePosition, and view-basis uniforms all describe the same frame. Scenes without model
     // camera paths return immediately inside Scene and keep the legacy 2D path untouched.
@@ -266,13 +271,7 @@ void WPShaderValueUpdater::PrepareFrame() {
     // shadow, and volumetric consumers all read the same placement that the authored parent
     // chain (including script-driven group transforms) produces.
     if (m_scene != nullptr) {
-        WPNodeTransformResolver light_resolver(*m_scene,
-                                               m_parallax,
-                                               m_nodeDataMap,
-                                               m_modelTransformCache,
-                                               m_parallaxOffsetCache,
-                                               m_parallaxPointerPos,
-                                               m_puppet_frame_serial);
+        auto light_resolver = CreateTransformResolver(&m_frameTransforms);
         for (auto& light : m_scene->lights) {
             if (! light || light->node() == nullptr) continue;
             // Publish for every parented light, not only transform-binding inheritors: a light
@@ -354,29 +353,13 @@ Matrix4d WPShaderValueUpdater::ResolveModelTransformForProjection(
     const SceneDraw& draw, const SceneCamera* camera, bool apply_parallax) {
     if (m_scene == nullptr || !draw.Valid()) return Matrix4d::Identity();
 
-    // Projection can run before render-graph refresh while ordinary uniform updates happen during
-    // draw. Isolated caches make this query observe the current node graph without consuming a
-    // matrix cached before a script changed an origin, scale, parent, or attachment in this frame.
-    Map<void*, Matrix4d> local_model_cache;
-    Map<void*, Vector3f> local_parallax_cache;
-    WPNodeTransformResolver transform_resolver(*m_scene,
-                                               m_parallax,
-                                               m_nodeDataMap,
-                                               local_model_cache,
-                                               local_parallax_cache,
-                                               m_parallaxPointerPos,
-                                               m_puppet_frame_serial);
-
-
+    auto transform_resolver = CreateTransformResolver();
     return transform_resolver.ResolveParallaxedModelTransform(draw, camera, apply_parallax);
 }
 
 Matrix4d WPShaderValueUpdater::ResolveModelViewProjectionForInput(const SceneDraw& draw) {
     const auto& camera = *m_scene->activeCamera;
-    Map<void*, Matrix4d> model_cache;
-    Map<void*, Vector3f> parallax_cache;
-    WPNodeTransformResolver resolver(*m_scene, m_parallax, m_nodeDataMap, model_cache,
-                                      parallax_cache, m_parallaxPointerPos, m_puppet_frame_serial);
+    auto resolver = CreateTransformResolver();
     Matrix4d destination = camera.GetViewMatrix();
     if (const auto* data = GetNodeData(draw.DataKey());
         data != nullptr && data->AppliesModelParallax()) {
@@ -385,9 +368,8 @@ Matrix4d WPShaderValueUpdater::ResolveModelViewProjectionForInput(const SceneDra
     }
     const auto& owner = *m_scene->FindSceneObject(draw.LayerId(*m_scene));
     // Hit tests address the main scene destination, not its reflected copy. Reuse the draw's
-    // auxiliary projection calculation, including live FOV/zoom and destination displacement;
-    // projecting a model with the particle camera or a world-plane shortcut would diverge as
-    // soon as a vertex leaves Z=0. Local caches observe preceding script transform writes.
+    // auxiliary projection calculation, including live FOV/zoom and destination displacement.
+    // Re-evaluate the owner after any preceding script transform writes.
     if (owner.ModelPerspective()) {
         return ModelPerspectiveViewProjection(*m_scene, camera.GetProjectionMatrix(), destination, false,
                                                 owner.Id(), m_puppet_frame_serial, false, false);
@@ -413,12 +395,8 @@ WPShaderValueUpdater::ResolveEffectProjectionSnapshot(const SceneImageEffectLaye
 
     // Snapshot I is replaced by the raw owner matrix before private raster state is installed.
     // Resolve the authored owner even when the final draw uses an identity fullscreen quad. Use
-    // separate query caches because a preceding source draw or diagnostic may have evaluated
-    // parallax with a private camera.
-    Map<void*, Matrix4d> model_cache;
-    Map<void*, Vector3f> parallax_cache;
-    WPNodeTransformResolver resolver(*m_scene, m_parallax, m_nodeDataMap, model_cache,
-                                      parallax_cache, m_parallaxPointerPos, m_puppet_frame_serial);
+    // a fresh projection because a preceding pass may have used a private camera.
+    auto resolver = CreateTransformResolver();
     const SceneDraw owner_draw(layer.Owner().LayerNode());
     EffectProjectionSnapshot snapshot;
     snapshot.layer_model = resolver.ResolveRawModelTransform(owner_draw);
@@ -580,24 +558,8 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         m_scene->activeCamera != nullptr;
     const SceneCamera* model_parallax_camera =
         use_active_parallax_camera ? m_scene->activeCamera : camera;
-    const bool use_camera_local_transform_caches =
-        has_camera_override && model_parallax_camera != m_scene->activeCamera;
-
-    Map<void*, Matrix4d> localModelTransformCache;
-    Map<void*, Vector3f> localParallaxOffsetCache;
-    auto& modelTransformCache =
-        use_camera_local_transform_caches ? localModelTransformCache : m_modelTransformCache;
-    auto& parallaxOffsetCache =
-        use_camera_local_transform_caches ? localParallaxOffsetCache : m_parallaxOffsetCache;
-
-    WPNodeTransformResolver transformResolver(*m_scene,
-                                              m_parallax,
-                                              m_nodeDataMap,
-                                              modelTransformCache,
-                                              parallaxOffsetCache,
-                                              m_parallaxPointerPos,
-                                              m_puppet_frame_serial);
-
+    const bool private_camera = has_camera_override && model_parallax_camera != m_scene->activeCamera;
+    auto transformResolver = CreateTransformResolver(private_camera ? nullptr : &m_frameTransforms);
 
     // Text is now allowed to be a first-class renderable without a backing SceneMesh material.
     // The old updater returned early here, which made transform uniforms unavailable to any
@@ -1522,8 +1484,7 @@ void WPShaderValueUpdater::RemoveDrawData(const SceneDraw& draw) {
     m_nodeUniformInfoMap.erase(key);
     // Surviving children have just lost an ancestor. Their derived placement must be evaluated
     // from the new hierarchy even if it was queried earlier in this frame's script work.
-    m_modelTransformCache.clear();
-    m_parallaxOffsetCache.clear();
+    m_frameTransforms.clear();
 }
 
 
