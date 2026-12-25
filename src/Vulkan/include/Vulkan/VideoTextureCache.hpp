@@ -16,7 +16,7 @@ typedef struct _GstSample GstSample;
 namespace wallpaper
 {
 
-class Image;
+class IImageParser;
 struct SceneTexture;
 
 namespace vulkan
@@ -40,9 +40,9 @@ public:
     VideoTextureCache(const Device&, VideoTextureDecoderSettings settings = {});
     ~VideoTextureCache();
 
-    ImageSlotsRef Acquire(std::string_view key,
+    ImageSlotsRef Acquire(const std::string& key,
                           const SceneTexture&,
-                          const Image&,
+                          IImageParser*,
                           VideoTexturePlaybackState initial_state =
                               VideoTexturePlaybackState::Playing);
     void          ApplyPlaybackStates(const std::unordered_map<std::string, bool>& paused_by_key,

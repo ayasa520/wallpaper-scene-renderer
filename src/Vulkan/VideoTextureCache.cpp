@@ -1,7 +1,7 @@
 #include "VideoTextureCache.hpp"
 
 #include "Device.hpp"
-#include "Image.hpp"
+#include "Interface/IImageParser.h"
 #include "Scene/SceneTexture.h"
 #include "TextureCache.hpp"
 #include "Util.hpp"
@@ -612,7 +612,7 @@ std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(const Device& d
 
 struct VideoTextureCache::Entry {
     std::string key;
-    std::vector<uint8_t> encoded;
+    std::shared_ptr<const Image> source;
     VmaImageParameters image;
 #ifdef WP_VIDEO_HAS_CUDA
     CudaExternalBuffer cuda_rgba_buffer;
@@ -651,6 +651,13 @@ struct VideoTextureCache::Entry {
     GstElement* pipeline { nullptr };
     GstElement* appsink_elem { nullptr };
     GstBus* bus { nullptr };
+
+    // GMemoryInputStream borrows these bytes. Retain the parsed texture
+    // across seeks, decoder fallback and stop/play pipeline recreation.
+    std::span<const uint8_t> encoded() const {
+        const auto& payload = source->slots.front().mipmaps.front();
+        return { payload.data.get(), static_cast<size_t>(payload.size) };
+    }
 
     void stopPipeline() {
         if (pipeline) gst_element_set_state(pipeline, GST_STATE_NULL);
@@ -715,7 +722,7 @@ bool VideoTextureCache::startPipeline(Entry& entry) {
 }
 
 bool VideoTextureCache::preroll(Entry& entry) {
-    entry.pipeline = video::CreatePipeline(std::span<const uint8_t>(entry.encoded), entry.plan);
+    entry.pipeline = video::CreatePipeline(entry.encoded(), entry.plan);
     if (!entry.pipeline) return false;
     entry.appsink_elem = gst_bin_get_by_name(GST_BIN(entry.pipeline), "sink");
     entry.bus = gst_element_get_bus(entry.pipeline);
@@ -1094,9 +1101,9 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
     return false;
 }
 
-ImageSlotsRef VideoTextureCache::Acquire(std::string_view key,
+ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
                                          const SceneTexture& texture,
-                                         const Image& image,
+                                         IImageParser* parser,
                                          VideoTexturePlaybackState initial_state) {
     if (auto* entry = find(key)) {
         if (initial_state == VideoTexturePlaybackState::Stopped)
@@ -1108,29 +1115,28 @@ ImageSlotsRef VideoTextureCache::Acquire(std::string_view key,
         return ref;
     }
 
-    if (image.slots.empty() || image.slots[0].mipmaps.empty() || image.slots[0].mipmaps[0].data == nullptr) {
-        LOG_ERROR("video texture '%.*s' is missing embedded payload",
-                  static_cast<int>(key.size()),
-                  key.data());
+    auto source = parser ? parser->Parse(key) : nullptr;
+    if (!source || source->slots.empty() || source->slots.front().mipmaps.empty() ||
+        !source->slots.front().mipmaps.front().data) {
+        LOG_ERROR("video texture '%s' is missing embedded payload", key.c_str());
         return {};
     }
 
     auto entry = std::make_unique<Entry>();
-    entry->key.assign(key);
-    entry->encoded.assign(image.slots[0].mipmaps[0].data.get(),
-                          image.slots[0].mipmaps[0].data.get() + image.slots[0].mipmaps[0].size);
-
+    entry->key = key;
+    entry->source = std::move(source);
+    const auto& slot = entry->source->slots.front();
     entry->width = static_cast<uint32_t>(std::max(
         1, texture.mapWidth > 0 ? texture.mapWidth
-                                : (texture.width > 0 ? texture.width : image.slots[0].width)));
+                                : (texture.width > 0 ? texture.width : slot.width)));
     entry->height = static_cast<uint32_t>(std::max(
         1, texture.mapHeight > 0 ? texture.mapHeight
-                                 : (texture.height > 0 ? texture.height : image.slots[0].height)));
+                                 : (texture.height > 0 ? texture.height : slot.height)));
     const bool cuda = m_settings.decoder_route == VideoTextureDecoderRoute::Nvidia &&
                       m_device.supportsMemoryFdExport();
     const video::Device device { m_settings.render_node.c_str(), m_device.uuid(), cuda,
                                  SupportsVaDmabufImport(m_device) };
-    entry->plan = video::PlanPlayback(std::span<const uint8_t>(entry->encoded), device);
+    entry->plan = video::PlanPlayback(entry->encoded(), device);
     if (!entry->plan) {
         LOG_ERROR("video texture '%s': no decoder for %s on %s", entry->key.c_str(),
                   entry->plan.codec.c_str(), device.render_node);

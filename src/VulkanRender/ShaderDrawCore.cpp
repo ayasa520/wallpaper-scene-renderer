@@ -874,43 +874,37 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
             }
 
             const auto texture_it = scene.textures.find(tex_name);
-            const bool static_scene_texture =
-                texture_it != scene.textures.end() && ! texture_it->second.isVideo;
-            auto image = static_scene_texture ? scene.GetParsedImageIfReady(tex_name) : nullptr;
-            if (image == nullptr) {
-                image = static_scene_texture
-                            ? scene.ParseImageBlockingCached(tex_name)
-                            : (scene.imageParser != nullptr ? scene.imageParser->Parse(tex_name)
-                                                            : nullptr);
-            }
-            if (image) {
-                if (texture_it != scene.textures.end() && texture_it->second.isVideo) {
-                    const auto paused_it = scene.videoTexturePaused.find(tex_name);
-                    const bool stopped   = scene.videoTextureStopped.count(tex_name) != 0;
-                    // Hidden video passes are kept prepared so visibility flips are cheap, but the
-                    // backing decoder should still start paused unless a scene script explicitly
-                    // requested playback for this texture.
-                    const bool initially_paused =
-                        paused_it != scene.videoTexturePaused.end()
-                            ? paused_it->second
-                            : (desc.draw.Valid() && ! desc.draw.Visible(scene));
-                    const auto initial_state =
-                        stopped
-                            ? wallpaper::VideoTexturePlaybackState::Stopped
-                            : (initially_paused ? wallpaper::VideoTexturePlaybackState::Paused
-                                                : wallpaper::VideoTexturePlaybackState::Playing);
-                    img_slots = device.video_tex_cache().Acquire(
-                        tex_name, texture_it->second, *image, initial_state);
-                } else {
-                    img_slots = device.tex_cache().CreateTex(*image);
-                    if (static_scene_texture) {
-                        scene.DropParsedImageCache(tex_name);
-                    }
-                }
+            if (texture_it != scene.textures.end() && texture_it->second.isVideo) {
+                const auto paused_it = scene.videoTexturePaused.find(tex_name);
+                const bool stopped   = scene.videoTextureStopped.count(tex_name) != 0;
+                // Hidden video passes are kept prepared so visibility flips are cheap, but the
+                // backing decoder should still start paused unless a scene script explicitly
+                // requested playback for this texture.
+                const bool initially_paused =
+                    paused_it != scene.videoTexturePaused.end()
+                        ? paused_it->second
+                        : (desc.draw.Valid() && ! desc.draw.Visible(scene));
+                const auto initial_state =
+                    stopped
+                        ? wallpaper::VideoTexturePlaybackState::Stopped
+                        : (initially_paused ? wallpaper::VideoTexturePlaybackState::Paused
+                                            : wallpaper::VideoTexturePlaybackState::Playing);
+                img_slots = device.video_tex_cache().Acquire(
+                    tex_name, texture_it->second, scene.imageParser.get(), initial_state);
             } else {
-                LOG_ERROR("parse tex \"%s\" failed", tex_name.c_str());
-                desc.vk_textures[i] = {};
-                continue;
+                const bool tracked = texture_it != scene.textures.end();
+                auto image = tracked ? scene.GetParsedImageIfReady(tex_name) : nullptr;
+                if (!image) {
+                    if (tracked) image = scene.ParseImageBlockingCached(tex_name);
+                    else if (scene.imageParser) image = scene.imageParser->Parse(tex_name);
+                }
+                if (!image) {
+                    LOG_ERROR("parse tex '%s' failed", tex_name.c_str());
+                    desc.vk_textures[i] = {};
+                    continue;
+                }
+                img_slots = device.tex_cache().CreateTex(*image);
+                if (tracked) scene.DropParsedImageCache(tex_name);
             }
         }
         desc.vk_textures[i] = std::move(img_slots);
