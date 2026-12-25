@@ -975,7 +975,7 @@ static void ToGraphPass(SceneNode* node, std::string_view inherited_output, i32 
         const bool keep_final_output_private =
             final_output_capability != FinalOutputCapability::SceneAuthoredWriter;
         const auto private_target_it = scene.renderTargets.find(imgeff->SourceTarget());
-        const auto final_target_it = scene.renderTargets.find(std::string(inherited_output));
+        const auto final_target_it = scene.renderTargets.find(inherited_output);
         const SceneRenderTarget* private_target =
             private_target_it != scene.renderTargets.end() ? &private_target_it->second : nullptr;
         const SceneRenderTarget* final_target =

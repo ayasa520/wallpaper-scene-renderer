@@ -22,15 +22,15 @@ bool ResolveComposeMsaaIfNeeded(Scene& scene, const Device& device, RenderingRes
         return false;
     }
 
-    const auto ms_name  = std::string(SpecTex_DefaultMS);
-    const auto def_name = std::string(SpecTex_Default);
-    const auto ms_it    = scene.renderTargets.find(ms_name);
-    const auto def_it   = scene.renderTargets.find(def_name);
+    const auto ms_it  = scene.renderTargets.find(SpecTex_DefaultMS);
+    const auto def_it = scene.renderTargets.find(SpecTex_Default);
     if (ms_it == scene.renderTargets.end() || def_it == scene.renderTargets.end()) {
         rr.msaa_compose_dirty = false;
         return false;
     }
 
+    const auto& ms_name  = ms_it->first;
+    const auto& def_name = def_it->first;
     auto ms = device.tex_cache().Query(ms_name, ToTexKey(ms_it->second), ! ms_it->second.allowReuse);
     auto resolved =
         device.tex_cache().Query(def_name, ToTexKey(def_it->second), ! def_it->second.allowReuse);
@@ -253,7 +253,7 @@ bool CreateModelDepthResolve(const Device& device, const VmaImageParameters& sou
 }
 
 bool ResolveModelDepthIfNeeded(RenderingResources& rr, std::string_view output) {
-    const auto it = rr.model_depth_images.find(std::string(output));
+    const auto it = rr.model_depth_images.find(output);
     if (it == rr.model_depth_images.end()) return false;
     auto& attachment = it->second;
     if (!attachment.resolve_dirty || !attachment.resolve.has_value()) return false;

@@ -219,11 +219,10 @@ bool BindTextPassOutput(wallpaper::Scene& scene, const Device& device, TextPass:
     // target as CustomShaderPass. A 1x write into the resolved image is overwritten
     // by the later compose resolve of `_rt_FullFrameBufferMultiSampled`.
     if (ComposeOutputUsesMsaa(scene, desc.output)) {
-        const auto ms_name = std::string(wallpaper::SpecTex_DefaultMS);
-        const auto ms_it   = scene.renderTargets.find(ms_name);
+        const auto ms_it = scene.renderTargets.find(wallpaper::SpecTex_DefaultMS);
         if (ms_it != scene.renderTargets.end()) {
             if (auto ms_opt = device.tex_cache().Query(
-                    ms_name, ToTexKey(ms_it->second), ! ms_it->second.allowReuse);
+                    ms_it->first, ToTexKey(ms_it->second), ! ms_it->second.allowReuse);
                 ms_opt.has_value()) {
                 desc.vk_output    = ms_opt.value();
                 desc.sample_count = static_cast<VkSampleCountFlagBits>(
@@ -883,7 +882,6 @@ void TextPass::updateBeforeUpload() {
             // pass state, leaving live alignment, attachment and script transforms untouched.
             const ShaderUniformOverrides overrides {
                 .camera_name = m_desc.camera_override,
-                .use_camera_override = !m_desc.camera_override.empty(),
                 .use_active_camera_for_parallax = m_desc.use_active_camera_for_parallax,
                 .model_space = m_desc.model_space,
                 .reflection_pass = m_desc.reflection_pass,

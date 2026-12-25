@@ -927,11 +927,10 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
     desc.alpha_to_coverage = false;
     desc.vk_resolve        = {};
     if (ShaderDrawCanUseMsaa(scene, tex_name, desc.resolved_scene_color)) {
-        const auto ms_name = std::string(wallpaper::SpecTex_DefaultMS);
-        const auto ms_it   = scene.renderTargets.find(ms_name);
+        const auto ms_it = scene.renderTargets.find(wallpaper::SpecTex_DefaultMS);
         if (ms_it != scene.renderTargets.end()) {
             if (auto ms_opt = device.tex_cache().Query(
-                    ms_name, wallpaper::vulkan::ToTexKey(ms_it->second), ! ms_it->second.allowReuse);
+                    ms_it->first, wallpaper::vulkan::ToTexKey(ms_it->second), ! ms_it->second.allowReuse);
                 ms_opt.has_value()) {
                 desc.vk_output    = ms_opt.value();
                 desc.sample_count = static_cast<VkSampleCountFlagBits>(
@@ -1512,7 +1511,6 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
                 }
                 const ShaderUniformOverrides overrides {
                     .camera_name = camera_override,
-                    .use_camera_override = !camera_override.empty(),
                     .use_active_camera_for_uniforms = use_active_camera_for_uniforms,
                     .use_active_camera_for_parallax = use_active_camera_for_parallax,
                     .suppress_destination_parallax = suppress_destination_parallax,

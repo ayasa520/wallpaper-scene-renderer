@@ -1,4 +1,5 @@
 #pragma once
+#include "Core/MapSet.hpp"
 #include "Core/NoCopyMove.hpp"
 #include "FrameTraceDump.hpp"
 #include "MaskedDrawAttachmentCache.hpp"
@@ -11,7 +12,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 
 namespace wallpaper
 {
@@ -88,7 +88,7 @@ struct RenderingResources {
     // Main/reflection shader draws, model chunks and glyphs share one depth buffer per output target.
     // Depth storage belongs to that destination, not to a particular material or visible owner.
     // Ordinary effect FBOs remain color-only; masked meshes own separate stencil attachments.
-    std::unordered_map<std::string, ModelDepthAttachment> model_depth_images;
+    StringMap<ModelDepthAttachment> model_depth_images;
 
     MaskedDrawAttachmentCache masked_draw_attachments;
 };

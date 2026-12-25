@@ -161,7 +161,7 @@ void ClearRenderTargetColor(vvk::CommandBuffer& cmd, const ImageParameters& imag
 
 SceneDepthAction PrepareSceneModelDepth(RenderingResources& rr, std::string_view target,
                                         bool clear) {
-    const auto it = rr.model_depth_images.find(std::string(target));
+    const auto it = rr.model_depth_images.find(target);
     if (it == rr.model_depth_images.end() || !it->second.image.handle)
         return SceneDepthAction::Unused;
     auto& attachment = it->second;

@@ -24,6 +24,7 @@
 #include "WPTextLayer.hpp"
 #include "WPUserProperties.hpp"
 
+#include "Core/MapSet.hpp"
 #include "Core/NoCopyMove.hpp"
 
 namespace wallpaper
@@ -311,9 +312,9 @@ public:
     void RegisterTextureFromHeader(const std::string& name, const ImageHeader& header);
 
     std::unordered_map<std::string, SceneTexture>      textures;
-    std::unordered_map<std::string, SceneRenderTarget> renderTargets;
+    StringMap<SceneRenderTarget> renderTargets;
 
-    std::unordered_map<std::string, std::shared_ptr<SceneCamera>> cameras;
+    StringMap<std::shared_ptr<SceneCamera>> cameras;
     std::unordered_map<std::string, std::vector<std::string>>     linkedCameras;
 
     std::vector<std::unique_ptr<SceneLight>> lights;

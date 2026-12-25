@@ -22,7 +22,7 @@ inline void ConfigureSceneMsaa(Scene& scene) {
         return;
     }
 
-    const auto def_it = scene.renderTargets.find(std::string(SpecTex_Default));
+    const auto def_it = scene.renderTargets.find(SpecTex_Default);
     if (def_it == scene.renderTargets.end()) return;
     const auto& def = def_it->second;
     scene.renderTargets[ms_name] = SceneRenderTarget {

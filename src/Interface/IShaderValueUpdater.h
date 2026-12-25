@@ -36,7 +36,6 @@ enum class ShaderModelSpace { Object, Geometry, LayerSnapshot };
 
 struct ShaderUniformOverrides {
     std::string_view camera_name;
-    bool             use_camera_override { false };
     // Some source-seed passes still write into an offscreen effect target owned by the node's
     // camera, but their shader samples screen-space data. Those passes need uniforms evaluated
     // against the live active camera without permanently changing the node's authored camera.

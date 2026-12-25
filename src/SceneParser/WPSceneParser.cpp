@@ -2255,7 +2255,7 @@ void LoadModelCameraPaths(ParseContext& context, const wpscene::WPSceneCamera& a
         // shared pose and zoom together, while leaving the independent cursor at zero.
         scene.cameraPathPose = { .eye = first.eye, .center = first.center, .up = first.up };
         scene.cameraPathZoom = first.zoom;
-        auto        camera_it = scene.cameras.find(std::string(kSceneModelPerspectiveCameraName));
+        auto        camera_it = scene.cameras.find(kSceneModelPerspectiveCameraName);
         if (camera_it != scene.cameras.end() && camera_it->second) {
             // Seed the world-unit perspective view as well as the retained sample. The canvas
             // frame selects its own view below; its auxiliary particle projection has a separate

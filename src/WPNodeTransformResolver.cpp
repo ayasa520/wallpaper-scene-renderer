@@ -69,12 +69,12 @@ Matrix4d WPNodeTransformResolver::ResolveObjectTransform(const SceneObject& obje
         const Matrix4d parent_world = ResolveObjectTransform(*parent);
         const auto* data = FindNodeData(object.LayerNode());
         if (data != nullptr && data->IsBoneAttached()) {
-            auto* parent_data = m_node_data_map.contains(parent->LayerNode())
-                ? &m_node_data_map.at(parent->LayerNode()) : nullptr;
-            if (parent_data != nullptr && parent_data->puppet_layer.hasPuppet()) {
-                parent_data->puppet_layer.AdvanceIfNeeded(
+            const auto it = m_node_data_map.find(parent->LayerNode());
+            if (it != m_node_data_map.end() && it->second.puppet_layer.hasPuppet()) {
+                auto& parent_pose = it->second.puppet_layer;
+                parent_pose.AdvanceIfNeeded(
                     m_scene.frameTime, m_puppet_frame_serial, Affine3f(parent_world.cast<float>()));
-                const auto* puppet = parent_data->puppet_layer.Puppet();
+                const auto* puppet = parent_pose.Puppet();
                 const auto attachment =
                     puppet->BoneModelTransform(data->transform_binding.bone_index) *
                     data->transform_binding.bind_transform;

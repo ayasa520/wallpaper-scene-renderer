@@ -25,7 +25,7 @@ void FinPass::prepare(Scene& scene, const Device& device, RenderingResources&) {
     // Presentation only transfers the graph result. A resource refresh
     // needs the current allocation of that target and no drawing resources.
     m_result = {};
-    const auto it = scene.renderTargets.find(std::string(SpecTex_Default));
+    const auto it = scene.renderTargets.find(SpecTex_Default);
     if (it != scene.renderTargets.end()) {
         const auto& rt = it->second;
         if (auto image = device.tex_cache().Query(it->first, ToTexKey(rt), !rt.allowReuse))

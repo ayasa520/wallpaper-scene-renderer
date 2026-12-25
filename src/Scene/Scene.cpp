@@ -1135,7 +1135,7 @@ Eigen::Vector3d ComputeSceneCameraShakeOffset(bool enabled, bool orthographic, f
 
 void ApplyCameraShakeOffset(Scene& scene, std::string_view camera_name,
                             const Eigen::Vector3d& offset) {
-    auto camera_it = scene.cameras.find(std::string(camera_name));
+    auto camera_it = scene.cameras.find(camera_name);
     if (camera_it == scene.cameras.end() || !camera_it->second) return;
     camera_it->second->SetShakeOffset(offset);
     camera_it->second->Update();

@@ -449,8 +449,8 @@ void WPShaderValueUpdater::MouseInput(double x, double y) {
 }
 
 void WPShaderValueUpdater::InitUniforms(const SceneDraw& draw, const ExistsUniformOp& existsOp) {
-    m_nodeUniformInfoMap[draw.DataKey()] = WPUniformInfo();
     auto& info                  = m_nodeUniformInfoMap[draw.DataKey()];
+    info                        = WPUniformInfo {};
     info.has_ALPHA              = existsOp("g_Alpha");
     info.has_COLOR              = existsOp("g_Color");
     info.has_COLOR4             = existsOp("g_Color4");
@@ -539,20 +539,20 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         ? std::string(overrides->effect_snapshot_camera) : std::string();
     const bool reflection_snapshot = overrides != nullptr && overrides->reflection_snapshot;
     auto* pNode = draw.Node();
-    const auto node_cam_name = ResolveEffectiveDrawCameraName(draw);
     const bool use_active_camera_for_uniforms =
         overrides != nullptr && overrides->use_active_camera_for_uniforms;
     const bool has_named_camera_override =
-        overrides != nullptr && overrides->use_camera_override && !overrides->camera_name.empty();
+        overrides != nullptr && !overrides->camera_name.empty();
     const bool has_camera_override = use_active_camera_for_uniforms || has_named_camera_override;
     const std::string_view uniform_cam_name =
         use_active_camera_for_uniforms
             ? std::string_view {}
-            : (has_named_camera_override ? overrides->camera_name : node_cam_name);
+            : (has_named_camera_override ? overrides->camera_name
+                                         : ResolveEffectiveDrawCameraName(draw));
 
     const SceneCamera* camera;
     if (! uniform_cam_name.empty()) {
-        auto camera_it = m_scene->cameras.find(std::string(uniform_cam_name));
+        auto camera_it = m_scene->cameras.find(uniform_cam_name);
         if (camera_it != m_scene->cameras.end()) {
             camera = camera_it->second.get();
         } else {
@@ -611,10 +611,10 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
     assert(exists(m_nodeUniformInfoMap, draw.DataKey()));
     const auto& info = m_nodeUniformInfoMap[draw.DataKey()];
 
-    const auto* color_data = GetNodeData(draw.DataKey());
-    if (color_data != nullptr && color_data->text_color_owner != nullptr &&
+    const auto* node_data = GetNodeData(draw.DataKey());
+    if (node_data != nullptr && node_data->text_color_owner != nullptr &&
         (info.has_ALPHA || info.has_COLOR || info.has_COLOR4)) {
-        const auto& primitive = *color_data->text_color_owner->Text();
+        const auto& primitive = *node_data->text_color_owner->Text();
         const auto color = primitive.ForegroundColor(m_scene->UsesHdrMaterials());
         // These engine uniforms carry the current glyph source state through every authored
         // material command. Write them after material controls have been populated, so an absent
@@ -637,9 +637,7 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         }
     }
 
-    bool hasNodeData = exists(m_nodeDataMap, draw.DataKey());
-    const auto* layer = hasNodeData
-        ? m_nodeDataMap.at(draw.DataKey()).effect_layer_projection.layer : nullptr;
+    const auto* layer = node_data != nullptr ? node_data->effect_layer_projection.layer : nullptr;
     const bool image_prelighting_source = layer != nullptr &&
         layer->Owner().LayerNode() == pNode && layer->UsesPrelightingSource();
     if (info.has_BONES || info.has_BONES_ALPHA || info.has_MORPH) {
@@ -647,9 +645,8 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         // owner's canonical node, while keeping the phase's projection/material data separate.
         // Registering a second pose consumer in the animation-advance map would allow a phase
         // address to enter SceneNode notification paths and duplicate animation ownership.
-        const void* pose_key = draw.Phase() != nullptr
-            ? draw.Phase()->Owner().LayerNode() : draw.DataKey();
-        const auto* pose_data = GetNodeData(pose_key);
+        const auto* pose_data = draw.Phase() != nullptr
+            ? GetNodeData(draw.Phase()->Owner().LayerNode()) : node_data;
         if (pose_data != nullptr && pose_data->puppet_layer.hasPuppet()) {
             const auto pose = pose_data->puppet_layer.PoseSnapshot();
             // PrepareFrame() is the sole pose-advance boundary. Uniform consumers only publish the
@@ -788,10 +785,8 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
             // retaining the incoming destination/camera. Reuse the same snapshot factors
             // as effect projection rather than rebasing this sample into the private source
             // or multiplying the composition's inverse-owner raster transform a second time.
-            const auto& source_layer =
-                *m_nodeDataMap.at(draw.DataKey()).effect_layer_projection.layer;
             layer_snapshot = ResolveEffectProjectionSnapshot(
-                source_layer, effect_snapshot_camera, reflection_snapshot);
+                *layer, effect_snapshot_camera, reflection_snapshot);
         }
         Matrix4d modelTrans = geometry_space
             ? Matrix4d::Identity()
@@ -809,9 +804,9 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         // destination state for the entire child walk. A source's nonzero owner depth must never
         // move its pixels inside a private target.
         if (!geometry_space && !layer_snapshot && !composition_draw &&
-            !suppress_destination_parallax && hasNodeData &&
+            !suppress_destination_parallax && node_data != nullptr &&
             (camera == m_scene->activeCamera || use_active_parallax_camera) &&
-            m_nodeDataMap.at(draw.DataKey()).AppliesModelParallax()) {
+            node_data->AppliesModelParallax()) {
             destinationOffset =
                 transformResolver.ResolveParallaxOffset(draw, model_parallax_camera).cast<double>();
         }
@@ -869,8 +864,6 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
             const auto raw_model = transformResolver.ResolveRawModelTransform(draw);
             const auto offset = transformResolver.ResolveParallaxOffset(draw, model_parallax_camera);
             const Vector4d clip_origin = viewProTrans * modelTrans.col(3);
-            const auto* data = GetNodeData(draw.DataKey());
-            const auto* effect_layer = data != nullptr ? data->effect_layer_projection.layer : nullptr;
             const Matrix4d local_model = pNode != nullptr ? pNode->GetLocalTrans() : Matrix4d::Identity();
             const auto* owner = m_scene->FindSceneObject(layer_id);
             const auto* owner_transform = owner != nullptr ? owner->RuntimeTransform().get() : nullptr;
@@ -885,12 +878,12 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                      draw.Name().c_str(), material != nullptr ? material->name.c_str() : "",
                      reflection_pass ? "true" : "false",
                      static_cast<int>(uniform_cam_name.size()), uniform_cam_name.data(),
-                     data != nullptr && data->suppress_model_parallax ? "true" : "false",
+                     node_data != nullptr && node_data->suppress_model_parallax ? "true" : "false",
                      transformResolver.ParallaxRoot(draw) != nullptr
                          ? transformResolver.ParallaxRoot(draw)->Id() : 0,
                      ((draw.Phase() != nullptr &&
                        draw.Phase()->PlacementSpace() == SceneDrawPhase::Space::Layer) ||
-                      (effect_layer != nullptr && effect_layer->UsesOwnerTransform(pNode)))
+                      (layer != nullptr && layer->UsesOwnerTransform(pNode)))
                          ? "true" : "false",
                      static_cast<unsigned long long>(
                          owner_transform != nullptr ? owner_transform->Revision() : 0),
@@ -959,9 +952,6 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
             if (reqMVPI) updateOp(G_MVPI, ToDxcCBufferMatrixUniform(mvpTrans.inverse()));
         }
         if (reqLMM || reqEM || reqEMVP || reqEMVPI || reqETVP || reqETVPI) {
-            const WPShaderValueData* nodeDataPtr = hasNodeData ? &m_nodeDataMap.at(draw.DataKey()) : nullptr;
-            const auto* layer = nodeDataPtr != nullptr
-                ? nodeDataPtr->effect_layer_projection.layer : nullptr;
             Matrix4d layerModel = modelTrans;
             Matrix4d effectModel = modelTrans;
             Matrix4d effectMvp = viewProTrans * modelTrans;
@@ -1123,8 +1113,8 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         }
     }
 
-    if (hasNodeData) {
-        const auto& vol = m_nodeDataMap.at(draw.DataKey());
+    if (node_data != nullptr) {
+        const auto& vol = *node_data;
         if (vol.volumetric_pass && vol.volumetric_light != nullptr) {
             const SceneLight& light = *vol.volumetric_light;
             const Matrix4d    alt_vp = light.AltViewProjection().cast<double>();
