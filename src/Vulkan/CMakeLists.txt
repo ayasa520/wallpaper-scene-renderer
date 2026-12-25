@@ -15,6 +15,7 @@ GraphicsPipeline.cpp
 Shader.cpp
 StagingBuffer.cpp
 Swapchain.cpp
+VulkanExSwapchain.cpp
 TextureCache.cpp
 VideoTextureCache.cpp
 ImmutableMeshStore.cpp

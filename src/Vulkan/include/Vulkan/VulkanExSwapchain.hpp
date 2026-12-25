@@ -27,20 +27,10 @@ struct VulkanExHandle : NoCopy {
     }
 };
 
-inline std::optional<std::array<VulkanExHandle, 3>> CreateExHandles(
-    const Device& device, uint w, uint h, VkImageTiling tiling, ExternalFrameExportMode export_mode,
+std::optional<std::array<VulkanExHandle, 3>> CreateExHandles(
+    const Device& device, uint32_t w, uint32_t h, VkImageTiling tiling, ExternalFrameExportMode export_mode,
     uint32_t export_drm_fourcc, std::span<const uint64_t> export_drm_modifiers,
-    ExternalFrameMemoryPreference memory_preference) {
-    std::array<VulkanExHandle, 3> handles;
-    for (auto& handle : handles) {
-        auto image = device.tex_cache().CreateExTex(w, h, VK_FORMAT_R8G8B8A8_UNORM, tiling,
-                                                    export_mode, export_drm_fourcc,
-                                                    export_drm_modifiers, memory_preference);
-        if (!image) return std::nullopt;
-        handle.image = std::move(*image);
-    }
-    return handles;
-}
+    ExternalFrameMemoryPreference memory_preference);
 
 class VulkanExSwapchain : public ExSwapchain {
     using atomic_ = std::atomic<ExHandle*>;
@@ -52,11 +42,11 @@ public:
     }
     virtual ~VulkanExSwapchain() = default;
 
-    uint width() const override {
+    uint32_t width() const override {
         std::lock_guard<std::mutex> lk(m_generation_mutex);
         return m_active ? m_active->extent.width : 0;
     }
-    uint height() const override {
+    uint32_t height() const override {
         std::lock_guard<std::mutex> lk(m_generation_mutex);
         return m_active ? m_active->extent.height : 0;
     }
@@ -83,8 +73,8 @@ public:
     }
 
     bool Reconfigure(const Device& device,
-                     uint          w,
-                     uint          h,
+                     uint32_t          w,
+                     uint32_t          h,
                      VkImageTiling tiling,
                      ExternalFrameExportMode export_mode,
                      uint32_t export_drm_fourcc = 0,
@@ -170,8 +160,8 @@ private:
 };
 
 inline std::unique_ptr<VulkanExSwapchain> CreateExSwapchain(const Device& device,
-                                                            uint          w,
-                                                            uint          h,
+                                                            uint32_t          w,
+                                                            uint32_t          h,
                                                             VkImageTiling tiling,
                                                             ExternalFrameExportMode export_mode,
                                                             uint32_t export_drm_fourcc = 0,
