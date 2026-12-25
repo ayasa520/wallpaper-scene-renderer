@@ -47,6 +47,9 @@ if(HANABI_BUILD_VENDORED_DXC AND EXISTS "${HANABI_DXC_SOURCE_DIR}/CMakeLists.txt
             -DLLVM_INCLUDE_TESTS=OFF
             -DCLANG_INCLUDE_TESTS=OFF
             -DHLSL_INCLUDE_TESTS=OFF
+            # DXC ships its generated sources. Regenerating them would compare
+            # the host clang-format's output byte for byte with that checkout.
+            -DHLSL_DISABLE_SOURCE_GENERATION=ON
             -DSPIRV_BUILD_TESTS=OFF
             -DLLVM_INCLUDE_DOCS=OFF
             -DCLANG_INCLUDE_DOCS=OFF
