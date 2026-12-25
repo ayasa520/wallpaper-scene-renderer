@@ -197,18 +197,6 @@ std::size_t EstimateParsedImageBytes(const std::shared_ptr<Image>& image) {
     return total;
 }
 
-bool IsLayerVisibleImpl(const Scene& scene, int32_t layer_id, std::unordered_set<int32_t>& visiting) {
-    if (layer_id == 0) return true;
-    if (!visiting.insert(layer_id).second) return true;
-
-    const auto* object = scene.FindSceneObject(layer_id);
-    if (object == nullptr) return true;
-    if (!object->LocalVisible()) return false;
-    if (object->ParentId() == 0) return true;
-
-    return IsLayerVisibleImpl(scene, object->ParentId(), visiting);
-}
-
 Eigen::Vector3d ToVector3d(const std::array<float, 3>& value) {
     return Eigen::Vector3d(value[0], value[1], value[2]);
 }
@@ -285,8 +273,7 @@ void CollectLayerEffectNodes(const Scene& scene, int32_t layer_id, std::vector<S
 void ApplyLayerVisibilityRecursive(Scene& scene, int32_t layer_id, std::unordered_set<int32_t>& visited) {
     if (layer_id == 0 || !visited.insert(layer_id).second) return;
 
-    std::unordered_set<int32_t> visiting;
-    const bool effective_visible = IsLayerVisibleImpl(scene, layer_id, visiting);
+    const bool effective_visible = scene.IsLayerVisible(layer_id);
 
     for (auto* node : scene.GetLayerRuntimeNodes(layer_id)) {
         if (node != nullptr) {
@@ -987,8 +974,15 @@ bool Scene::GetLayerLocalVisibility(int32_t layer_id) const {
 }
 
 bool Scene::IsLayerVisible(int32_t layer_id) const {
-    std::unordered_set<int32_t> visiting;
-    return IsLayerVisibleImpl(*this, layer_id, visiting);
+    // Each layer has a single parent. After visiting as many layers as there
+    // are objects, any remaining parent repeats a layer already known to be visible.
+    for (auto remaining = sceneObjects.size(); layer_id != 0 && remaining > 0; --remaining) {
+        const auto* object = FindSceneObject(layer_id);
+        if (!object) break;
+        if (!object->LocalVisible()) return false;
+        layer_id = object->ParentId();
+    }
+    return true;
 }
 
 void Scene::ApplyLayerVisibility(int32_t layer_id) {

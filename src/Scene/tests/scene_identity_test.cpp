@@ -132,6 +132,25 @@ static void TestEffectBridgeOwnership() {
     assert(watch.expired());
 }
 
+static void TestLayerVisibility() {
+    Scene scene;
+    scene.SetLayerParentBinding(1, 2, "");
+    scene.SetLayerParentBinding(2, 3, "");
+    assert(scene.IsLayerVisible(1));
+
+    scene.SetLayerLocalVisibility(3, false);
+    assert(!scene.IsLayerVisible(1));
+    scene.SetLayerLocalVisibility(3, true);
+
+    // A cycle only hides its descendants when a member is locally hidden.
+    scene.SetLayerParentBinding(3, 2, "");
+    assert(scene.IsLayerVisible(1));
+    scene.SetLayerLocalVisibility(3, false);
+    assert(!scene.IsLayerVisible(1));
+    scene.ClearLayerParentBinding(2);
+    assert(scene.IsLayerVisible(1));
+}
+
 static void TestRenderOrderProxyDerivation() {
     Scene scene;
     auto parent_node = std::make_shared<SceneNode>();
@@ -178,6 +197,7 @@ int main() {
     TestRuntimeResourceLists();
     TestCameraLayerState();
     TestEffectBridgeOwnership();
+    TestLayerVisibility();
     TestRenderOrderProxyDerivation();
     std::printf("scene_identity_test: all checks passed\n");
     return 0;
