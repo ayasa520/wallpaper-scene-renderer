@@ -2,7 +2,6 @@
 
 #include "Swapchain/ExSwapchain.hpp"
 #include "Device.hpp"
-#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,16 +26,21 @@ struct VulkanExHandle : NoCopy {
         return *this;
     }
 };
-struct VulkanExHandleSemaphore {
-    ExHandle    handle;
-    VkSemaphore semaphore;
-};
 
-class VulkanExSwapchainRenderLock {
-public:
-    VulkanExSwapchainRenderLock() = default;
-    virtual ~VulkanExSwapchainRenderLock() = default;
-};
+inline std::optional<std::array<VulkanExHandle, 3>> CreateExHandles(
+    const Device& device, uint w, uint h, VkImageTiling tiling, ExternalFrameExportMode export_mode,
+    uint32_t export_drm_fourcc, std::span<const uint64_t> export_drm_modifiers,
+    ExternalFrameMemoryPreference memory_preference) {
+    std::array<VulkanExHandle, 3> handles;
+    for (auto& handle : handles) {
+        auto image = device.tex_cache().CreateExTex(w, h, VK_FORMAT_R8G8B8A8_UNORM, tiling,
+                                                    export_mode, export_drm_fourcc,
+                                                    export_drm_modifiers, memory_preference);
+        if (!image) return std::nullopt;
+        handle.image = std::move(*image);
+    }
+    return handles;
+}
 
 class VulkanExSwapchain : public ExSwapchain {
     using atomic_ = std::atomic<ExHandle*>;
@@ -69,8 +73,8 @@ public:
         return snapshot;
     }
 
-    std::unique_ptr<VulkanExSwapchainRenderLock> acquireRenderLock() {
-        return std::make_unique<ScopedRenderLock>(m_generation_mutex);
+    [[nodiscard]] std::lock_guard<std::mutex> acquireRenderLock() {
+        return std::lock_guard(m_generation_mutex);
     }
 
     ExImageParameters& GetInprogressImage() {
@@ -128,14 +132,6 @@ protected:
     atomic_& inprogress() override { return m_inprogress; };
 
 private:
-    class ScopedRenderLock : public VulkanExSwapchainRenderLock {
-    public:
-        explicit ScopedRenderLock(std::mutex& mutex): m_lock(mutex) {}
-
-    private:
-        std::unique_lock<std::mutex> m_lock;
-    };
-
     struct Generation {
         Generation(std::array<VulkanExHandle, 3> next_handles, VkExtent2D next_extent)
             : handles(std::move(next_handles)), extent(next_extent) {
@@ -160,34 +156,6 @@ private:
         VkExtent2D                    extent;
     };
 
-    static std::optional<std::array<VulkanExHandle, 3>>
-    CreateExHandles(const Device& device,
-                    uint          w,
-                    uint          h,
-                    VkImageTiling tiling,
-                    ExternalFrameExportMode export_mode,
-                    uint32_t export_drm_fourcc,
-                    std::span<const uint64_t> export_drm_modifiers,
-                    ExternalFrameMemoryPreference memory_preference) {
-        std::array<VulkanExHandle, 3> handles;
-        for (auto& handle : handles) {
-            if (auto rv = device.tex_cache().CreateExTex(
-                    w,
-                    h,
-                    VK_FORMAT_R8G8B8A8_UNORM,
-                    tiling,
-                    export_mode,
-                    export_drm_fourcc,
-                    export_drm_modifiers,
-                    memory_preference);
-                rv.has_value())
-                handle.image = std::move(rv.value());
-            else
-                return std::nullopt;
-        }
-        return handles;
-    }
-
     void activateGeneration(Generation& generation) {
         m_presented  = &generation.handles[0].handle;
         m_ready      = &generation.handles[1].handle;
@@ -210,35 +178,10 @@ inline std::unique_ptr<VulkanExSwapchain> CreateExSwapchain(const Device& device
                                                             std::span<const uint64_t> export_drm_modifiers = {},
                                                             ExternalFrameMemoryPreference memory_preference =
                                                                 ExternalFrameMemoryPreference::Default) {
-    std::array<VulkanExHandle, 3> handles;
-    for (auto& handle : handles) {
-        if (auto rv = device.tex_cache().CreateExTex(
-                w,
-                h,
-                VK_FORMAT_R8G8B8A8_UNORM,
-                tiling,
-                export_mode,
-                export_drm_fourcc,
-                export_drm_modifiers,
-                memory_preference);
-            rv.has_value())
-            handle.image = std::move(rv.value());
-        else
-            return nullptr;
-    }
-    /*
-    VulkanExHandleSemaphore handle_sem;
-    {
-        vk::SemaphoreCreateInfo info;
-        vk::ExportSemaphoreCreateInfo esci { vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueFd };
-        info.setPNext(&esci);
-        VK_CHECK_RESULT_ACT(return nullptr, device.handle().createSemaphore(&info, nullptr,
-    &handle_sem.semaphore)); vk::SemaphoreGetFdInfoKHR fd_info; fd_info.semaphore =
-    handle_sem.semaphore; fd_info.handleType = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueFd;
-        VK_CHECK_RESULT_ACT(return nullptr, device.handle().getSemaphoreFdKHR(&fd_info,
-    &handle_sem.handle.fd));
-    }*/
-    return std::make_unique<VulkanExSwapchain>(std::move(handles), VkExtent2D { w, h });
+    auto handles = CreateExHandles(device, w, h, tiling, export_mode, export_drm_fourcc,
+                                   export_drm_modifiers, memory_preference);
+    if (!handles) return nullptr;
+    return std::make_unique<VulkanExSwapchain>(std::move(*handles), VkExtent2D { w, h });
 }
 
 } // namespace vulkan
