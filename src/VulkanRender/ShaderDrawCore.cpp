@@ -1944,7 +1944,7 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
     if (m_desc.ubo_buf) {
         descriptors.uniform(0, rr.dyn_buf->gpuBuf(), m_desc.ubo_buf.offset, m_desc.ubo_buf.size);
     }
-    descriptors.bind(rr, m_desc.pipeline);
+    if (!descriptors.bind(rr, m_desc.pipeline)) return;
 
     if (!m_desc.input_barriers.empty()) {
         cmd.PipelineBarrier(m_desc.input_stages, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,

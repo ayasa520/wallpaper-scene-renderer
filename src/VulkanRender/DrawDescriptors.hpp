@@ -40,10 +40,15 @@ public:
         };
     }
 
-    void bind(RenderingResources& resources, const PipelineParameters& pipeline) const {
-        if (!m_count) return;
+    [[nodiscard]] bool bind(RenderingResources& resources, const PipelineParameters& pipeline) {
+        if (!m_count) return true;
+        if (auto& sets = pipeline.cached_state->descriptor_sets) {
+            return sets->bind(resources.draw_index, resources.command, *pipeline.layout,
+                              { m_writes.data(), m_count });
+        }
         resources.command.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                *pipeline.layout, 0, { m_writes.data(), m_count });
+        return true;
     }
 
 private:

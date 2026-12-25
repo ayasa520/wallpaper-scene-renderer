@@ -394,16 +394,16 @@ void VolumetricsSingleFillPass::execute(const Device& device, RenderingResources
 
     DrawDescriptors descriptors;
     descriptors.image(0, *m_point_sampler, *depth.view);
-    descriptors.bind(rr, m_pipeline);
-
-    VkBuffer     gpu = rr.vertex_buf->gpuBuf();
-    VkDeviceSize off = m_vertex_buf.offset;
-    rr.command.BindVertexBuffers(0, 1, &gpu, &off);
-    rr.command.Draw(4, 1, 0, 0);
+    if (descriptors.bind(rr, m_pipeline)) {
+        VkBuffer     gpu = rr.vertex_buf->gpuBuf();
+        VkDeviceSize off = m_vertex_buf.offset;
+        rr.command.BindVertexBuffers(0, 1, &gpu, &off);
+        rr.command.Draw(4, 1, 0, 0);
+        const auto command = TraceRenderCommand(rr, "depth-sample", "recorded", m_desc.dst,
+                                                m_desc.vk_dst, 0, false, 4);
+        TraceRenderCommandInput(rr, command, "scene-depth", m_desc.scene_output, depth, true);
+    }
     rr.command.EndRenderPass();
-    const auto command = TraceRenderCommand(rr, "depth-sample", "recorded", m_desc.dst,
-                                            m_desc.vk_dst, 0, false, 4);
-    TraceRenderCommandInput(rr, command, "scene-depth", m_desc.scene_output, depth, true);
 
     VkImageMemoryBarrier depth_restore {
         .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,

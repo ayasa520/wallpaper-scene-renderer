@@ -145,7 +145,7 @@ struct ShaderDrawRecordContext {
     const ShaderDrawData& data;
     const Device&         device;
     RenderingResources&   resources;
-    const DrawDescriptors& visible_descriptors;
+    DrawDescriptors&      visible_descriptors;
 };
 
 std::optional<vvk::RenderPass> CreateShaderDrawRenderPass(

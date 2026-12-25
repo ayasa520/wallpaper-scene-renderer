@@ -68,7 +68,7 @@ constexpr std::array base_device_exts {
     // Only multisampled model depth needs a separate resolve pass.
     Extension { false, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME },
     Extension { false, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME },
-    Extension { true, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME },
+    Extension { false, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME },
     Extension { true, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME },
     Extension { false, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME }
 };
@@ -158,6 +158,7 @@ struct VulkanRender::Impl {
     void UpdateCameraFillMode(Scene&, wallpaper::FillMode);
 
     bool initRes();
+    bool beginFrameCommands();
     void drawFrameSwapchain();
     void drawFrameOffscreen(Scene&);
     bool drainOffscreenFrame();
@@ -713,6 +714,18 @@ void VulkanRender::Impl::refreshImportedTextures(Scene& scene) {
     scene.dirtyImportedTextureKeys.clear();
 }
 
+bool VulkanRender::Impl::beginFrameCommands() {
+    auto& rr = m_rendering_resources;
+    const VkCommandBufferBeginInfo begin {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (!checkVkResult(rr.command.Begin(begin), "begin frame command buffer")) return false;
+    ++rr.draw_index;
+    BeginRenderCommandTrace(rr);
+    return true;
+}
+
 void VulkanRender::Impl::drawFrameSwapchain() {
     RenderingResources& rr = m_rendering_resources;
     uint32_t image_index = 0;
@@ -737,13 +750,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
         }
     }
 
-    if (!checkVkResult(rr.command.Begin(VkCommandBufferBeginInfo {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .pNext = nullptr,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    }), "begin swapchain frame command buffer"))
-        return;
-    BeginRenderCommandTrace(rr);
+    if (!beginFrameCommands()) return;
     // A topology change prepares all new passes before this command is recorded. Their static
     // vertex/index subranges still need uploading before any draw in the new graph consumes them;
     // record those writes here rather than submitting a separate compile-time upload and WaitIdle.
@@ -877,13 +884,7 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
     }
     if (trace_frame) LOG_INFO("OffscreenFirstFrameTrace: stage=pass-update-complete");
 
-    if (!checkVkResult(rr.command.Begin(VkCommandBufferBeginInfo {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .pNext = nullptr,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-    }), "begin offscreen frame command buffer"))
-        return;
-    BeginRenderCommandTrace(rr);
+    if (!beginFrameCommands()) return;
     if (trace_frame) LOG_INFO("OffscreenFirstFrameTrace: stage=command-begin-complete");
     m_gpu_profiler.beginFrame(*m_device, rr.command);
 

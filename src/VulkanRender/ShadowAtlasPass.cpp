@@ -744,7 +744,7 @@ void ShadowAtlasPass::execute(const Device& device, RenderingResources& rr) {
             DrawDescriptors descriptors;
             descriptors.uniform(0, m_dyn_buf->gpuBuf(), m_ubo_buf.offset + draw.ubo_offset,
                                 draw.ubo_size);
-            descriptors.bind(rr, pipeline);
+            if (!descriptors.bind(rr, pipeline)) continue;
         }
 
         rr.command.BindVertexBuffers(0, 1, &gpu, &vertex_offset);

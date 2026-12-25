@@ -96,7 +96,66 @@ void HashShaderSpv(std::size_t& seed, const ShaderSpv& spv) {
 
 } // namespace
 
+PipelineDescriptorSets::PipelineDescriptorSets(
+    const vvk::Device& device, VkDescriptorSetLayout layout,
+    std::span<const VkDescriptorSetLayoutBinding> bindings)
+    : m_device(device), m_layout(layout) {
+    m_sizes.reserve(bindings.size());
+    for (const auto& binding : bindings) {
+        m_sizes.push_back({ binding.descriptorType, binding.descriptorCount * batch_size });
+    }
+}
+
+bool PipelineDescriptorSets::grow() {
+    const auto& dispatch = m_device.Dispatch();
+    const VkDescriptorPoolCreateInfo info {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = batch_size,
+        .poolSizeCount = static_cast<uint32_t>(m_sizes.size()),
+        .pPoolSizes = m_sizes.data(),
+    };
+    VkDescriptorPool pool;
+    VVK_CHECK_BOOL_RE(dispatch.vkCreateDescriptorPool(*m_device, &info, nullptr, &pool));
+    Batch batch;
+    batch.pool = vvk::DescriptorPool(pool, *m_device, dispatch);
+    std::array<VkDescriptorSetLayout, batch_size> layouts;
+    layouts.fill(m_layout);
+    const VkDescriptorSetAllocateInfo alloc {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = pool,
+        .descriptorSetCount = batch_size,
+        .pSetLayouts = layouts.data(),
+    };
+    VVK_CHECK_BOOL_RE(dispatch.vkAllocateDescriptorSets(*m_device, &alloc, batch.sets.data()));
+    m_batches.push_back(std::move(batch));
+    return true;
+}
+
+bool PipelineDescriptorSets::bind(uint64_t frame, const vvk::CommandBuffer& command,
+                                  VkPipelineLayout layout, std::span<VkWriteDescriptorSet> writes) {
+    // Both render paths wait for the previous frame fence before reusing the
+    // command buffer. Within a frame, even consecutive draws sharing a pipeline
+    // need distinct sets because an update would invalidate earlier bindings.
+    if (frame != m_frame) {
+        m_frame = frame;
+        m_next = 0;
+    }
+    const auto batch = m_next / batch_size;
+    if (batch == m_batches.size() && !grow()) return false;
+    auto set = m_batches[batch].sets[m_next++ % batch_size];
+    for (auto& write : writes) write.dstSet = set;
+    m_device.Dispatch().vkUpdateDescriptorSets(*m_device, static_cast<uint32_t>(writes.size()),
+                                              writes.data(), 0, nullptr);
+    command.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, set, {});
+    return true;
+}
+
+void PipelineDescriptorSets::abandon() noexcept {
+    for (auto& batch : m_batches) batch.pool.abandon();
+}
+
 void CachedGraphicsPipelineState::abandon() noexcept {
+    if (descriptor_sets) descriptor_sets->abandon();
     handle.abandon();
     layout.abandon();
     pass.abandon();
@@ -321,15 +380,21 @@ bool GraphicsPipeline::create(const Device& device, vvk::RenderPass& pass,
     // All scene shaders share set zero. Cache its layout together with the pipeline
     // so a failed build cannot publish partially initialized handles to a draw.
     auto state = std::make_shared<CachedGraphicsPipelineState>();
-    LOG_INFO("GraphicsPipeline: create name=%s stageCount=%zu bindingCount=%zu",
-             debug_name, m_stage_spv_map.size(), descriptors.size());
-    const VkDescriptorSetLayoutCreateInfo set_info {
+    const bool push = device.supportExt(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) &&
+                      device.handle().Dispatch().vkCmdPushDescriptorSetKHR;
+    LOG_INFO("GraphicsPipeline: create name=%s stageCount=%zu bindingCount=%zu push=%s",
+             debug_name, m_stage_spv_map.size(), descriptors.size(), push ? "true" : "false");
+    VkDescriptorSetLayoutCreateInfo set_info {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
         .bindingCount = static_cast<uint32_t>(descriptors.size()),
         .pBindings = descriptors.data(),
     };
+    if (push) set_info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     VVK_CHECK_BOOL_RE(device.handle().CreateDescriptorSetLayout(set_info, state->descriptor_layout));
+    if (!push && !descriptors.empty()) {
+        state->descriptor_sets = std::make_unique<PipelineDescriptorSets>(
+            device.handle(), *state->descriptor_layout, descriptors);
+    }
     const VkPipelineLayoutCreateInfo layout_info {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,

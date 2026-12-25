@@ -63,8 +63,7 @@ struct RenderingResources {
     bool     trace_render_commands { false };
     uint64_t trace_render_frame { 0 };
     uint64_t trace_render_command { 0 };
-    // Draws recorded since renderer init, counted whether or not tracing is on. Selects the
-    // draws the structural trace dump writes; matches the embedding's lockstep draw count.
+    // One index per command buffer recording, shared by descriptor reuse and frame traces.
     uint64_t       draw_index { 0 };
     [[no_unique_address]] FrameTraceDump frame_trace_dump;
 

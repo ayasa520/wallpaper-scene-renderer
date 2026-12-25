@@ -1052,7 +1052,7 @@ void TextPass::execute(const Device&, RenderingResources& rr) {
             const auto& image = texture.getActive();
             descriptors.image(1, image.sampler, image.view);
         }
-        descriptors.bind(rr, pipeline);
+        if (!descriptors.bind(rr, pipeline)) return;
         auto gpu_buf = rr.dyn_buf->gpuBuf();
         for (usize binding_index = 0; binding_index < buffers.vertex_bufs.size(); binding_index++) {
             auto& subref = buffers.vertex_bufs[binding_index];

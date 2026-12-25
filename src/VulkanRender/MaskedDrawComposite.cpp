@@ -101,8 +101,7 @@ void MaskedDrawComposite::record(RenderingResources& resources, VkFramebuffer fr
     command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_pipeline.handle);
     DrawDescriptors descriptors;
     descriptors.image(0, VK_NULL_HANDLE, source.view, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
-    descriptors.bind(resources, m_pipeline);
-    command.Draw(3, 1, 0, 0);
+    if (descriptors.bind(resources, m_pipeline)) command.Draw(3, 1, 0, 0);
     command.EndRenderPass();
 }
 

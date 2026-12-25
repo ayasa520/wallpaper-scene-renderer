@@ -2,6 +2,7 @@
 #include "Instance.hpp"
 #include "Core/MapSet.hpp"
 #include "Spv.hpp"
+#include <array>
 #include <memory>
 #include <span>
 #include <string>
@@ -22,11 +23,38 @@ struct BorrowedPipelineHandle {
     void abandon() noexcept { handle = VK_NULL_HANDLE; }
 };
 
+// Only created for devices without push descriptors. A batch owns all its
+// sets through the pool and grows only when a frame exceeds the previous peak.
+class PipelineDescriptorSets {
+public:
+    PipelineDescriptorSets(const vvk::Device&, VkDescriptorSetLayout,
+                           std::span<const VkDescriptorSetLayoutBinding>);
+    bool bind(uint64_t frame, const vvk::CommandBuffer&, VkPipelineLayout,
+              std::span<VkWriteDescriptorSet>);
+    void abandon() noexcept;
+
+private:
+    static constexpr uint32_t batch_size = 8;
+    struct Batch {
+        vvk::DescriptorPool pool;
+        std::array<VkDescriptorSet, batch_size> sets;
+    };
+    bool grow();
+
+    const vvk::Device& m_device;
+    VkDescriptorSetLayout m_layout;
+    std::vector<VkDescriptorPoolSize> m_sizes;
+    std::vector<Batch> m_batches;
+    uint64_t m_frame { 0 };
+    size_t m_next { 0 };
+};
+
 struct CachedGraphicsPipelineState {
     vvk::Pipeline       handle;
     vvk::PipelineLayout layout;
     vvk::RenderPass     pass;
     vvk::DescriptorSetLayout descriptor_layout;
+    std::unique_ptr<PipelineDescriptorSets> descriptor_sets;
 
     void abandon() noexcept;
 };

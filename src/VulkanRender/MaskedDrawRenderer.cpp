@@ -407,7 +407,7 @@ void MaskedDrawRenderer::recordIndexed(const ShaderDrawRecordContext& context) {
             descriptors.uniform(program.contract.uniform_binding, context.resources.dyn_buf->gpuBuf(),
                                 uniform.offset, uniform.size);
         }
-        descriptors.bind(context.resources, program.pipelines[pipeline_index]);
+        return descriptors.bind(context.resources, program.pipelines[pipeline_index]);
     };
 
     enum class BoundPipeline { Visible, Mask, Clipped };
@@ -423,7 +423,7 @@ void MaskedDrawRenderer::recordIndexed(const ShaderDrawRecordContext& context) {
         if (ordered.groupIndex < 0) {
             if (bound != BoundPipeline::Visible) {
                 command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *data.pipeline.handle);
-                context.visible_descriptors.bind(context.resources, data.pipeline);
+                if (!context.visible_descriptors.bind(context.resources, data.pipeline)) return;
                 bound = BoundPipeline::Visible;
             }
             trace_range("visible", range, -1, data.draw.Mesh()->Material()->name.c_str(),
@@ -458,7 +458,7 @@ void MaskedDrawRenderer::recordIndexed(const ShaderDrawRecordContext& context) {
                 command.BeginRenderPass(mask_begin, VK_SUBPASS_CONTENTS_INLINE);
                 command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,
                                       *m_mask.pipelines.front().handle);
-                bind_descriptors(m_mask, 0, source_index, true);
+                if (!bind_descriptors(m_mask, 0, source_index, true)) return;
                 if (trace) {
                     LOG_INFO("MaskedDrawInputs: sequence=%llu layer=%d node='%s' group=%u "
                              "identity=%llu inverted=%s blend=%d albedo=%p mask=%p "
@@ -531,7 +531,7 @@ void MaskedDrawRenderer::recordIndexed(const ShaderDrawRecordContext& context) {
         if (bound != BoundPipeline::Clipped || bound_clipped != clipped_index) {
             command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,
                                   *m_clipped.pipelines[clipped_index].handle);
-            bind_descriptors(m_clipped, clipped_index, group_index, false);
+            if (!bind_descriptors(m_clipped, clipped_index, group_index, false)) return;
             bound = BoundPipeline::Clipped;
             bound_clipped = clipped_index;
         }

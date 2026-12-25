@@ -207,6 +207,10 @@ void Destroy(VkDevice device, VkRenderPass handle, const DeviceDispatch& dld) no
     dld.vkDestroyRenderPass(device, handle, nullptr);
 }
 
+void Destroy(VkDevice device, VkDescriptorPool handle, const DeviceDispatch& dld) noexcept {
+    dld.vkDestroyDescriptorPool(device, handle, nullptr);
+}
+
 void Destroy(VkDevice device, VkDescriptorSetLayout handle, const DeviceDispatch& dld) noexcept {
     dld.vkDestroyDescriptorSetLayout(device, handle, nullptr);
 }

@@ -34,7 +34,6 @@ inline void TraceRenderCommandFrame(const RenderingResources& rr, const char* ph
 
 inline void BeginRenderCommandTrace(RenderingResources& rr) {
     if constexpr (!wallpaper::diagnostics::Enabled) return;
-    ++rr.draw_index;
     rr.frame_trace_dump.beginFrame(rr.draw_index, rr.scene ? rr.scene->elapsingTime : 0.0);
     rr.trace_render_commands = wallpaper::diagnostics::Options().trace_render_commands;
     if (!RenderCommandTraceActive(rr)) return;
