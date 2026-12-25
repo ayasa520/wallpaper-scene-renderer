@@ -2,155 +2,89 @@
 
 #include "Device.hpp"
 
-using namespace wallpaper::vulkan;
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <limits>
 
-struct SwapChainSupportDetails {
-    VkSurfaceCapabilitiesKHR        capabilities;
-    std::vector<VkSurfaceFormatKHR> formats;
-    std::vector<VkPresentModeKHR>   presentModes;
-};
+using namespace wallpaper::vulkan;
 
 namespace
 {
 
-bool querySwapChainSupport(const vvk::PhysicalDevice& gpu, VkSurfaceKHR surface,
-                           SwapChainSupportDetails& details) {
-    VVK_CHECK_BOOL_RE(gpu.GetSurfaceCapabilitiesKHR(surface, details.capabilities));
-    VVK_CHECK_BOOL_RE(gpu.GetSurfaceFormatsKHR(surface, details.formats));
-    VVK_CHECK_BOOL_RE(gpu.GetSurfacePresentModesKHR(surface, details.presentModes));
-    return true;
-}
-
-VkSurfaceFormatKHR chooseSwapSurfaceFormat(std::span<const VkSurfaceFormatKHR> availableFormats) {
-    for (const auto& availableFormat : availableFormats) {
-        if (availableFormat.format == VK_FORMAT_B8G8R8A8_UNORM ||
-            availableFormat.format == VK_FORMAT_R8G8B8A8_UNORM) {
-            if (availableFormat.colorSpace == VK_COLORSPACE_SRGB_NONLINEAR_KHR)
-                return availableFormat;
-        }
+VkSurfaceFormatKHR ChooseFormat(std::span<const VkSurfaceFormatKHR> formats) {
+    for (const auto& format : formats) {
+        if (format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+            (format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_UNORM))
+            return format;
     }
-    auto& format = availableFormats[0];
-    LOG_INFO("swapchain format: %s, color space: %s",
-             vvk::ToString(format.format),
-             vvk::ToString(format.colorSpace));
-    return format;
+    return formats.front();
 }
 
-VkExtent2D GetSwapChainExtent(VkSurfaceCapabilitiesKHR& surface_capabilities, VkExtent2D ext) {
-    auto min = surface_capabilities.minImageExtent;
-    auto max = surface_capabilities.maxImageExtent;
-    auto currExt = surface_capabilities.currentExtent;
-
-    if( currExt.width == 0
-        || currExt.width < min.width || currExt.width > max.width
-        || currExt.height < min.height || currExt.height > max.height
-    ){
-        if (ext.width < min.width) {
-            ext.width = min.width;
-        }
-        if (ext.height < min.height) {
-            ext.height = min.height;
-        }
-        if (ext.width > max.width) {
-            ext.width = max.width;
-        }
-        if (ext.height > max.height) {
-            ext.height = max.height;
-        }
-        return ext;
-    }
-
-    // Most of the cases we define size of the swap_chain images equal to current window's size
-    return surface_capabilities.currentExtent;
-}
-
-std::optional<vvk::ImageView> CreateSwapImageView(const vvk::Device& device, VkFormat format,
-                                                  VkImage image) {
-    VkImageViewCreateInfo ci {
-        .sType    = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .pNext    = nullptr,
-        .image    = image,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format   = format,
-        .subresourceRange =
-            VkImageSubresourceRange {
-                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseMipLevel   = 0,
-                .levelCount     = 1,
-                .baseArrayLayer = 0,
-                .layerCount     = 1,
-            },
+VkExtent2D ChooseExtent(const VkSurfaceCapabilitiesKHR& caps, VkExtent2D requested) {
+    if (caps.currentExtent.width != std::numeric_limits<uint32_t>::max()) return caps.currentExtent;
+    return {
+        std::clamp(requested.width, caps.minImageExtent.width, caps.maxImageExtent.width),
+        std::clamp(requested.height, caps.minImageExtent.height, caps.maxImageExtent.height),
     };
-    vvk::ImageView view;
-    if (auto res = device.CreateImageView(ci, view); res == VK_SUCCESS) {
-        return view;
-    }
-    return std::nullopt;
 }
+
 } // namespace
 
-const vvk::SwapchainKHR& Swapchain::handle() const { return m_handle; }
-VkFormat                 Swapchain::format() const { return m_format.format; };
-VkExtent2D               Swapchain::extent() const { return m_extent; };
-
-std::span<const ImageParameters> Swapchain::images() const { return m_images; }
-
-VkPresentModeKHR Swapchain::presentMode() const { return m_present_mode; };
-
 bool Swapchain::Create(Device& device, VkSurfaceKHR surface, VkExtent2D extent, Swapchain& swap) {
-    SwapChainSupportDetails swap_details;
-    if (! querySwapChainSupport(device.gpu(), surface, swap_details)) return false;
+    VkSurfaceCapabilitiesKHR caps;
+    std::vector<VkSurfaceFormatKHR> formats;
+    VVK_CHECK_BOOL_RE(device.gpu().GetSurfaceCapabilitiesKHR(surface, caps));
+    VVK_CHECK_BOOL_RE(device.gpu().GetSurfaceFormatsKHR(surface, formats));
+    if (formats.empty() || !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        LOG_ERROR("Vulkan surface cannot accept the final image transfer");
+        return false;
+    }
 
-    swap.m_format = chooseSwapSurfaceFormat(swap_details.formats);
+    swap.m_format = ChooseFormat(formats);
+    swap.m_extent = ChooseExtent(caps, extent);
+    if (!swap.m_extent.width || !swap.m_extent.height) return false;
 
-    auto& surfaceCapabilities = swap_details.capabilities;
+    uint32_t image_count = caps.minImageCount + 1;
+    if (caps.maxImageCount) image_count = std::min(image_count, caps.maxImageCount);
 
-    // triple
-    uint32_t image_count = surfaceCapabilities.minImageCount + 1;
-    if (surfaceCapabilities.maxImageCount > 0 && image_count > surfaceCapabilities.maxImageCount)
-        image_count = surfaceCapabilities.maxImageCount;
-    surfaceCapabilities.currentExtent = swap.m_extent;
-    
-    swap.m_extent = GetSwapChainExtent(surfaceCapabilities, extent);
-
-    swap.m_present_mode                          = VK_PRESENT_MODE_FIFO_KHR;
-    VkSurfaceTransformFlagBitsKHR preTransform   = surfaceCapabilities.currentTransform;
-    VkCompositeAlphaFlagBitsKHR   compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-
-    VkSwapchainCreateInfoKHR sci {
-        .sType            = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-        .pNext            = nullptr,
-        .surface          = surface,
-        .minImageCount    = image_count,
-        .imageFormat      = swap.m_format.format,
-        .imageColorSpace  = swap.m_format.colorSpace,
-        .imageExtent      = swap.m_extent,
+    // The final pass transfers into the acquired image on the graphics queue.
+    // Sharing is only necessary when presentation uses a different family.
+    const std::array families { device.graphics_queue().family_index, device.present_queue().family_index };
+    const bool split = families[0] != families[1];
+    const auto alpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+        ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+        : static_cast<VkCompositeAlphaFlagBitsKHR>(std::bit_floor(caps.supportedCompositeAlpha));
+    const VkSwapchainCreateInfoKHR info {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .surface = surface,
+        .minImageCount = image_count,
+        .imageFormat = swap.m_format.format,
+        .imageColorSpace = swap.m_format.colorSpace,
+        .imageExtent = swap.m_extent,
         .imageArrayLayers = 1,
-        .imageUsage       = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-        .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .preTransform     = preTransform,
-        .compositeAlpha   = compositeAlpha,
-        .presentMode      = swap.m_present_mode,
-        .clipped          = true,
-        .oldSwapchain     = nullptr,
+        .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        .imageSharingMode = split ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = split ? 2u : 0u,
+        .pQueueFamilyIndices = split ? families.data() : nullptr,
+        .preTransform = caps.currentTransform,
+        .compositeAlpha = alpha,
+        .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+        .clipped = VK_TRUE,
     };
+    VVK_CHECK_BOOL_RE(device.device().CreateSwapchainKHR(info, swap.m_handle));
 
-    VVK_CHECK_BOOL_RE(device.device().CreateSwapchainKHR(sci, swap.m_handle));
-    {
-        std::vector<VkImage> images;
-        VVK_CHECK_BOOL_RE(swap.m_handle.GetImages(images));
-        std::transform(
-            images.begin(), images.end(), std::back_inserter(swap.m_images), [&](auto image) {
-                ImageParameters image_paras {};
-                image_paras.handle = image;
-                image_paras.extent = { swap.m_extent.width, swap.m_extent.height, 1 };
-                if (auto opt = CreateSwapImageView(device.device(), swap.m_format.format, image);
-                    opt.has_value()) {
-                    swap.m_imageviews.emplace_back(std::move(opt.value()));
-                    image_paras.view = *swap.m_imageviews.back();
-                }
-                return image_paras;
-            });
+    // The frame fence covers graphics submission, not presentation. Reacquiring
+    // an image lets the next submission safely reuse its present semaphore.
+    std::vector<VkImage> images;
+    VVK_CHECK_BOOL_RE(swap.m_handle.GetImages(images));
+    swap.m_slots.resize(images.size());
+    const VkSemaphoreCreateInfo ci { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    for (size_t i = 0; i < images.size(); ++i) {
+        auto& slot = swap.m_slots[i];
+        slot.image.handle = images[i];
+        slot.image.extent = { swap.m_extent.width, swap.m_extent.height, 1 };
+        VVK_CHECK_BOOL_RE(device.device().CreateSemaphore(ci, slot.ready));
     }
     return true;
 }

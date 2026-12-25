@@ -410,8 +410,7 @@ bool VulkanRender::Impl::checkVkResult(VkResult result, const char* operation) {
 
 bool VulkanRender::Impl::initRes() {
     m_finpass = m_with_surface
-        ? std::make_unique<FinPass>(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                                    m_device->present_queue().family_index)
+        ? std::make_unique<FinPass>(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_QUEUE_FAMILY_IGNORED)
         : std::make_unique<FinPass>(VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_EXTERNAL);
 
     m_vertex_buf = std::make_unique<StagingBuffer>(*m_device,
@@ -445,7 +444,6 @@ void VulkanRender::Impl::abandonDeviceOwnedResourcesAfterFault() {
     // functions with a broken device.  The leaked objects are bounded to this renderer instance and
     // are preferable to a SIGSEGV while switching away from the failed scene.
     m_rendering_resources.sem_swap_wait_image.abandon();
-    m_rendering_resources.sem_swap_finish.abandon();
     for (auto& semaphore : m_rendering_resources.sem_offscreen_acquire) semaphore.abandon();
     m_rendering_resources.fence_frame.abandon();
     m_rendering_resources.command.abandon();
@@ -525,7 +523,6 @@ void VulkanRender::Impl::destroy() {
         m_device->Destroy();
     }
     m_rendering_resources.sem_swap_wait_image.reset();
-    m_rendering_resources.sem_swap_finish.reset();
     for (auto& semaphore : m_rendering_resources.sem_offscreen_acquire) semaphore.reset();
     m_offscreen_fence_pending = false;
     m_offscreen_acquire_export_ok = false;
@@ -559,7 +556,6 @@ bool VulkanRender::Impl::CreateRenderingResource(RenderingResources& rr) {
     if (m_with_surface) {
         VkSemaphoreCreateInfo ci { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
                                    .pNext = nullptr };
-        VVK_CHECK_BOOL_RE(m_device->handle().CreateSemaphore(ci, rr.sem_swap_finish));
         VVK_CHECK_BOOL_RE(m_device->handle().CreateSemaphore(ci, rr.sem_swap_wait_image));
     } else {
         /*
@@ -718,11 +714,8 @@ void VulkanRender::Impl::refreshImportedTextures(Scene& scene) {
 }
 
 void VulkanRender::Impl::drawFrameSwapchain() {
-    static size_t resource_index = 0;
-
     RenderingResources& rr = m_rendering_resources;
-    resource_index         = (resource_index + 1) % 3;
-    uint32_t image_index   = 0;
+    uint32_t image_index = 0;
     {
         if (!checkVkResult(m_device->handle().AcquireNextImageKHR(*m_device->swapchain().handle(),
                                                                   vk_wait_time,
@@ -732,9 +725,8 @@ void VulkanRender::Impl::drawFrameSwapchain() {
                            "acquire swapchain image"))
             return;
     }
-    const auto& image = m_device->swapchain().images()[image_index];
-
-    m_finpass->setPresent(image, m_device->swapchain().format());
+    const auto& slot = m_device->swapchain().slot(image_index);
+    m_finpass->setPresent(slot.image, m_device->swapchain().format());
 
     for (auto* p : m_passes) {
         if (p->prepared()) {
@@ -768,7 +760,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
     if (!checkVkResult(rr.command.End(), "end swapchain frame command buffer"))
         return;
 
-    VkPipelineStageFlags wait_dst_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkPipelineStageFlags wait_dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo         sub_info {
                 .sType                = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 .pNext                = nullptr,
@@ -778,10 +770,10 @@ void VulkanRender::Impl::drawFrameSwapchain() {
                 .commandBufferCount   = 1,
                 .pCommandBuffers      = rr.command.address(),
                 .signalSemaphoreCount = 1,
-                .pSignalSemaphores    = rr.sem_swap_finish.address(),
+                .pSignalSemaphores    = slot.ready.address(),
     };
 
-    if (!checkVkResult(m_device->present_queue().handle.Submit(sub_info, *rr.fence_frame),
+    if (!checkVkResult(m_device->graphics_queue().handle.Submit(sub_info, *rr.fence_frame),
                        "submit swapchain frame"))
         return;
     if (RenderCommandTraceActive(rr)) {
@@ -793,7 +785,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
         .sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .pNext              = nullptr,
         .waitSemaphoreCount = 1,
-        .pWaitSemaphores    = rr.sem_swap_finish.address(),
+        .pWaitSemaphores    = slot.ready.address(),
         .swapchainCount     = 1,
         .pSwapchains        = m_device->swapchain().handle().address(),
         .pImageIndices      = &image_index,

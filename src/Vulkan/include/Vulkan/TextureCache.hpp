@@ -18,6 +18,8 @@ class Image;
 namespace vulkan
 {
 
+class Device;
+
 VkFormat             ToVkType(TextureFormat);
 VkSamplerAddressMode ToVkType(TextureWrap);
 VkFilter             ToVkType(TextureFilter);

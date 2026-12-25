@@ -71,7 +71,6 @@ struct RenderingResources {
     vvk::CommandBuffer command;
 
     vvk::Semaphore sem_swap_wait_image;
-    vvk::Semaphore sem_swap_finish;
     vvk::Fence     fence_frame;
     /*
      * Offscreen export: one SYNC_FD-exportable binary semaphore per ring slot.

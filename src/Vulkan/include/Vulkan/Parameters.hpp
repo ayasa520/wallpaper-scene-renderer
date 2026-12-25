@@ -1,7 +1,6 @@
 #pragma once
 
 #include "Instance.hpp"
-#include "Swapchain.hpp"
 #include "Swapchain/ExSwapchain.hpp"
 #include "Core/NoCopyMove.hpp"
 #include "vk_mem_alloc.h"

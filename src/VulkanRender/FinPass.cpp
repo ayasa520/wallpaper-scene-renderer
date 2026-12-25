@@ -61,7 +61,7 @@ void FinPass::executeImage(const Device& device, RenderingResources& rr,
     }
 
     const uint32_t gfx_family = device.graphics_queue().family_index;
-    const bool     qf_release = m_present_queue_index != gfx_family;
+    const bool     qf_release = m_present_queue_index != VK_QUEUE_FAMILY_IGNORED;
     const uint32_t src_w      = src.extent.width;
     const uint32_t src_h      = src.extent.height;
     const uint32_t dst_w      = dst.extent.width;

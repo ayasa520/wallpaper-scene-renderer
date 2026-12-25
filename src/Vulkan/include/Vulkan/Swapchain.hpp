@@ -1,31 +1,30 @@
 #pragma once
-#include "Instance.hpp"
-#include <span>
 
-namespace wallpaper
+#include "Parameters.hpp"
+
+namespace wallpaper::vulkan
 {
-namespace vulkan
-{
-struct ImageParameters;
-struct VmaImageParameters;
 
 class Device;
 class Swapchain {
 public:
-    static bool                      Create(Device&, VkSurfaceKHR, VkExtent2D, Swapchain&);
-    const vvk::SwapchainKHR&         handle() const;
-    VkFormat                         format() const;
-    VkExtent2D                       extent() const;
-    VkPresentModeKHR                 presentMode() const;
-    std::span<const ImageParameters> images() const;
+    struct Slot {
+        ImageParameters image {};
+        vvk::Semaphore ready;
+    };
+
+    static bool Create(Device&, VkSurfaceKHR, VkExtent2D, Swapchain&);
+
+    const vvk::SwapchainKHR& handle() const { return m_handle; }
+    VkFormat format() const { return m_format.format; }
+    VkExtent2D extent() const { return m_extent; }
+    const Slot& slot(uint32_t index) const { return m_slots[index]; }
 
 private:
-    vvk::SwapchainKHR            m_handle;
-    VkSurfaceFormatKHR           m_format;
-    VkExtent2D                   m_extent;
-    VkPresentModeKHR             m_present_mode;
-    std::vector<ImageParameters> m_images;
-    std::vector<vvk::ImageView>  m_imageviews;
+    vvk::SwapchainKHR m_handle;
+    VkSurfaceFormatKHR m_format {};
+    VkExtent2D m_extent {};
+    std::vector<Slot> m_slots;
 };
-} // namespace vulkan
-} // namespace wallpaper
+
+} // namespace wallpaper::vulkan
