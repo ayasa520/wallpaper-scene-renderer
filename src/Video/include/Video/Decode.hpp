@@ -82,6 +82,9 @@ public:
     bool convert(GstBuffer* buffer, void* mapped, const Target& target);
 
 private:
+    friend class DmaBufFrame;
+    uint32_t drm_fourcc_ {};
+    uint64_t drm_modifier_ {};
     GstCaps* caps_ {};
     GstVideoInfo input_ {};
     GstVideoInfo output_ {};

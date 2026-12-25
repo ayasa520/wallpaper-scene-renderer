@@ -1,11 +1,6 @@
 set(LIB_NAME wpVulkan)
 
 find_package(Vulkan REQUIRED)
-pkg_check_modules(GSTREAMER REQUIRED
-    gstreamer-allocators-1.0
-    gstreamer-va-1.0
-    libdrm
-    libva)
 
 add_library(${LIB_NAME}
 STATIC
@@ -31,7 +26,6 @@ PUBLIC
     wpScene
 PRIVATE
     wpVideo
-    ${GSTREAMER_LIBRARIES}
 )
 if(HANABI_HAS_DXC)
     target_compile_definitions(${LIB_NAME} PRIVATE HANABI_HAS_DXC=1)
@@ -40,7 +34,7 @@ if(HANABI_HAS_DXC)
         add_dependencies(${LIB_NAME} HanabiVendoredDxc)
     endif()
 endif()
-target_include_directories(${LIB_NAME} PUBLIC include PRIVATE include/Vulkan include/vkk ${GSTREAMER_INCLUDE_DIRS})
+target_include_directories(${LIB_NAME} PUBLIC include PRIVATE include/Vulkan include/vkk)
 target_compile_definitions(${LIB_NAME} PRIVATE GST_USE_UNSTABLE_API)
-target_compile_options(${LIB_NAME} PRIVATE ${warn_opts} -Wno-missing-field-initializers ${GSTREAMER_CFLAGS_OTHER})
+target_compile_options(${LIB_NAME} PRIVATE ${warn_opts} -Wno-missing-field-initializers)
 set_property(TARGET ${LIB_NAME} PROPERTY POSITION_INDEPENDENT_CODE ON)

@@ -2,6 +2,9 @@
 
 #include <ffnvcodec/dynlink_cuda.h>
 #include <gio/gio.h>
+#if GST_CHECK_VERSION(1, 24, 0)
+#include <gst/video/video-info-dma.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -89,6 +92,7 @@ int CudaDevice(const Device& device) {
     return -1;
 }
 
+#ifdef WP_VIDEO_HAS_VA
 bool MatchesVaDevice(GstElement* element, const char* node) {
     if (!element || !g_object_class_find_property(G_OBJECT_GET_CLASS(element), "device-path"))
         return false;
@@ -96,6 +100,7 @@ bool MatchesVaDevice(GstElement* element, const char* node) {
     g_object_get(element, "device-path", &path, nullptr);
     return g_strcmp0(node, path) == 0;
 }
+#endif
 
 bool Decodes(GstElementFactory* factory, const GstCaps* input, const GstCaps* output) {
     return gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_DECODER) &&
@@ -117,6 +122,7 @@ void AppendCuda(DecodePlan& plan, const GstCaps* input, int ordinal) {
     }
 }
 
+#ifdef WP_VIDEO_HAS_VA
 void AppendVa(DecodePlan& plan, const GstCaps* input, const char* node) {
     if (!node || !*node) return;
     const auto features = PluginFactories("va");
@@ -145,6 +151,7 @@ void AppendVa(DecodePlan& plan, const GstCaps* input, const char* node) {
             plan.decoders.push_back({ GST_OBJECT_NAME(factory), Transfer::VaBgra, postprocessor });
     }
 }
+#endif
 
 GstElement* MakePipeline(const Source& source, const std::string& branch) {
     const auto* path = std::get_if<const char*>(&source);
@@ -226,7 +233,9 @@ DecodePlan SelectDecoders(const GstCaps* input, const Device& device) {
     }
 
     if (device.prefer_cuda) AppendCuda(plan, stream, CudaDevice(device));
+#ifdef WP_VIDEO_HAS_VA
     if (device.va_import && plan.decoders.empty()) AppendVa(plan, stream, device.render_node);
+#endif
 
     // Keep software last and never let an unrelated hardware decoder choose
     // another GPU. Hardware factories are ranked locally, without changing
@@ -281,7 +290,21 @@ bool FrameFormat::update(GstCaps* caps) {
     if (!caps) return false;
     if (caps == caps_) return true;
     GstVideoInfo input;
+    uint32_t fourcc = 0;
+    uint64_t modifier = 0;
+#if GST_CHECK_VERSION(1, 24, 0)
+    if (gst_video_is_dma_drm_caps(caps)) {
+        GstVideoInfoDmaDrm drm;
+        gst_video_info_dma_drm_init(&drm);
+        if (!gst_video_info_dma_drm_from_caps(&drm, caps)) return false;
+        input = drm.vinfo;
+        fourcc = drm.drm_fourcc;
+        modifier = drm.drm_modifier;
+    } else
+#endif
     if (!gst_video_info_from_caps(&input, caps)) return false;
+    drm_fourcc_ = fourcc;
+    drm_modifier_ = modifier;
     gst_caps_replace(&caps_, caps);
     input_ = input;
     g_clear_pointer(&converter_, gst_video_converter_free);

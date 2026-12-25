@@ -7,6 +7,7 @@
 #include "Util.hpp"
 #include "Utils/Logging.h"
 #include "Video/Decode.hpp"
+#include "Video/DmaBufFrame.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -24,13 +25,8 @@
 #include <drm_fourcc.h>
 #include <ffnvcodec/dynlink_cuda.h>
 #include <gst/app/gstappsink.h>
-#include <gst/allocators/gstdmabuf.h>
 #include <gst/gst.h>
-#include <gst/va/gstvaallocator.h>
-#include <gst/va/gstvadisplay.h>
-#include <gst/video/video-info-dma.h>
 #include <gst/video/video.h>
-#include <va/va_drmcommon.h>
 #include <unistd.h>
 
 using namespace wallpaper;
@@ -544,62 +540,13 @@ struct DmabufImportedImage {
     }
 };
 
-std::optional<off_t> QueryFdSize(int fd) {
-    if (fd < 0) return std::nullopt;
-    const off_t current = ::lseek(fd, 0, SEEK_CUR);
-    const off_t end = ::lseek(fd, 0, SEEK_END);
-    if (current >= 0) (void)::lseek(fd, current, SEEK_SET);
-    if (end <= 0) return std::nullopt;
-    return end;
-}
-
-bool ParseVaRgbaDmabufCaps(GstCaps* caps,
-                           GstVideoInfoDmaDrm& drm_info,
-                           VkFormat& vk_format,
-                           uint64_t& drm_modifier) {
-    if (caps == nullptr || ! gst_video_is_dma_drm_caps(caps)) return false;
-    gst_video_info_dma_drm_init(&drm_info);
-    if (! gst_video_info_dma_drm_from_caps(&drm_info, caps)) return false;
-
-    const GstVideoFormat gst_format = gst_video_dma_drm_fourcc_to_format(drm_info.drm_fourcc);
-    if (gst_format != GST_VIDEO_FORMAT_RGBA) return false;
-
-    // GStreamer's DMA_DRM "ABGR8888" fourcc describes little-endian RGBA byte order.
-    // Import only that layout so the Vulkan image copy preserves channel order without
-    // a CPU swizzle or an extra shader pass.
-    if (drm_info.drm_fourcc != DRM_FORMAT_ABGR8888) return false;
-
-    vk_format = VK_FORMAT_R8G8B8A8_UNORM;
-    drm_modifier = drm_info.drm_modifier == DRM_FORMAT_MOD_INVALID
-        ? static_cast<uint64_t>(DRM_FORMAT_MOD_LINEAR)
-        : drm_info.drm_modifier;
-    return true;
-}
-
-std::string DrmFourccToString(uint32_t fourcc) {
-    char text[5] {
-        static_cast<char>(fourcc & 0xff),
-        static_cast<char>((fourcc >> 8) & 0xff),
-        static_cast<char>((fourcc >> 16) & 0xff),
-        static_cast<char>((fourcc >> 24) & 0xff),
-        0,
-    };
-    return text;
-}
-
-std::optional<VkFormat> VkFormatForRgbaDrmFourcc(uint32_t drm_format) {
-    if (drm_format == DRM_FORMAT_ABGR8888) return VK_FORMAT_R8G8B8A8_UNORM;
-    if (drm_format == DRM_FORMAT_ARGB8888) return VK_FORMAT_B8G8R8A8_UNORM;
-    return std::nullopt;
-}
-
 std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(const Device& device,
                                                                  uint32_t width,
                                                                  uint32_t height,
                                                                  VkFormat vk_format,
                                                                  uint64_t drm_modifier,
                                                                  int fd,
-                                                                 uint32_t object_size,
+                                                                 uint64_t object_size,
                                                                  uint32_t plane_offset,
                                                                  uint32_t plane_stride) {
     if (width == 0 || height == 0 || fd < 0 || plane_stride == 0) return std::nullopt;
@@ -707,134 +654,6 @@ std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(const Device& d
     }
 
     return result;
-}
-
-std::optional<DmabufImportedImage> ImportVaDmabufRgbaImage(const Device& device,
-                                                           GstCaps* caps,
-                                                           GstBuffer* buffer) {
-    if (caps == nullptr || buffer == nullptr || gst_buffer_n_memory(buffer) != 1) {
-        return std::nullopt;
-    }
-    GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
-    if (memory == nullptr || ! gst_is_dmabuf_memory(memory)) {
-        return std::nullopt;
-    }
-
-    GstVideoInfoDmaDrm drm_info;
-    VkFormat vk_format = VK_FORMAT_UNDEFINED;
-    uint64_t drm_modifier = DRM_FORMAT_MOD_INVALID;
-    if (! ParseVaRgbaDmabufCaps(caps, drm_info, vk_format, drm_modifier)) {
-        return std::nullopt;
-    }
-
-    gsize memory_offset = 0;
-    gsize memory_size = 0;
-    gsize max_memory_size = gst_memory_get_sizes(memory, &memory_offset, &memory_size);
-    const int fd = gst_dmabuf_memory_get_fd(memory);
-    if (fd < 0 || max_memory_size == 0) return std::nullopt;
-
-    GstVideoMeta* meta = gst_buffer_get_video_meta(buffer);
-    const gsize plane_offset = meta != nullptr && meta->n_planes > 0
-        ? static_cast<gsize>(meta->offset[0])
-        : static_cast<gsize>(GST_VIDEO_INFO_PLANE_OFFSET(&drm_info.vinfo, 0));
-    const gint plane_stride = meta != nullptr && meta->n_planes > 0
-        ? meta->stride[0]
-        : GST_VIDEO_INFO_PLANE_STRIDE(&drm_info.vinfo, 0);
-    if (plane_stride <= 0) return std::nullopt;
-    const gint width = GST_VIDEO_INFO_WIDTH(&drm_info.vinfo);
-    const gint height = GST_VIDEO_INFO_HEIGHT(&drm_info.vinfo);
-    if (width <= 0 || height <= 0) return std::nullopt;
-
-    return ImportSinglePlaneDrmRgbaImage(device,
-                                         static_cast<uint32_t>(width),
-                                         static_cast<uint32_t>(height),
-                                         vk_format,
-                                         drm_modifier,
-                                         fd,
-                                         static_cast<uint32_t>(
-                                             QueryFdSize(fd).value_or(static_cast<off_t>(max_memory_size))),
-                                         static_cast<uint32_t>(memory_offset + plane_offset),
-                                         static_cast<uint32_t>(plane_stride));
-}
-
-void CloseVaDescriptorFds(VADRMPRIMESurfaceDescriptor& descriptor) {
-    for (uint32_t i = 0; i < descriptor.num_objects && i < 4; ++i) {
-        if (descriptor.objects[i].fd >= 0) {
-            ::close(descriptor.objects[i].fd);
-            descriptor.objects[i].fd = -1;
-        }
-    }
-}
-
-std::optional<DmabufImportedImage> ExportVaMemoryRgbaImage(const Device& device,
-                                                           GstBuffer* buffer) {
-    if (gst_buffer_n_memory(buffer) == 0) return std::nullopt;
-    GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
-    if (!gst_memory_is_type(memory, GST_ALLOCATOR_VASURFACE)) return std::nullopt;
-
-    GstVaDisplay* display = gst_va_memory_peek_display(memory);
-    VASurfaceID surface = gst_va_memory_get_surface(memory);
-    if (display == nullptr) display = gst_va_buffer_peek_display(buffer);
-    if (surface == VA_INVALID_SURFACE) surface = gst_va_buffer_get_surface(buffer);
-    if (display == nullptr || surface == VA_INVALID_SURFACE) return std::nullopt;
-
-    auto* va_display = reinterpret_cast<VADisplay>(gst_va_display_get_va_dpy(display));
-    if (va_display == nullptr) return std::nullopt;
-
-    VAStatus status = vaSyncSurface(va_display, surface);
-    if (status != VA_STATUS_SUCCESS) {
-        LOG_ERROR("video texture: vaSyncSurface failed status=%s", vaErrorStr(status));
-        return std::nullopt;
-    }
-
-    VADRMPRIMESurfaceDescriptor descriptor {};
-    for (auto& object : descriptor.objects) object.fd = -1;
-    // GStreamer can decode and post-process into VAMemory on drivers where
-    // directly negotiating memory:DMABuf fails. Exporting the ready VA surface
-    // here keeps the frame on the GPU while giving Vulkan the dma-buf metadata
-    // it needs for the existing image-copy path.
-    status = vaExportSurfaceHandle(va_display,
-                                   surface,
-                                   VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                                   VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS,
-                                   &descriptor);
-    if (status != VA_STATUS_SUCCESS) {
-        LOG_ERROR("video texture: vaExportSurfaceHandle failed status=%s", vaErrorStr(status));
-        return std::nullopt;
-    }
-
-    std::optional<DmabufImportedImage> imported;
-    if (descriptor.num_layers == 1 && descriptor.layers[0].num_planes == 1 &&
-        descriptor.num_objects > 0 && descriptor.layers[0].object_index[0] < descriptor.num_objects) {
-        const auto& layer = descriptor.layers[0];
-        const auto& object = descriptor.objects[layer.object_index[0]];
-        if (auto vk_format = VkFormatForRgbaDrmFourcc(layer.drm_format); vk_format.has_value()) {
-            imported = ImportSinglePlaneDrmRgbaImage(device,
-                                                     descriptor.width,
-                                                     descriptor.height,
-                                                     vk_format.value(),
-                                                     object.drm_format_modifier,
-                                                     object.fd,
-                                                     object.size,
-                                                     layer.offset[0],
-                                                     layer.pitch[0]);
-        }
-    }
-
-    if (! imported.has_value()) {
-        LOG_ERROR("video texture: unsupported VA exported surface fourcc=%s layers=%u objects=%u "
-                  "layer0-format=%s layer0-planes=%u",
-                  DrmFourccToString(descriptor.fourcc).c_str(),
-                  descriptor.num_layers,
-                  descriptor.num_objects,
-                  descriptor.num_layers > 0
-                      ? DrmFourccToString(descriptor.layers[0].drm_format).c_str()
-                      : "none",
-                  descriptor.num_layers > 0 ? descriptor.layers[0].num_planes : 0);
-    }
-
-    CloseVaDescriptorFds(descriptor);
-    return imported;
 }
 
 } // namespace
@@ -1227,9 +1046,17 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
     }
 
     if (decoder.transfer == video::Transfer::VaBgra) {
-        auto imported = ImportVaDmabufRgbaImage(m_device, caps, buffer);
-        if (!imported && GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_BGRA)
-            imported = ExportVaMemoryRgbaImage(m_device, buffer);
+        video::DmaBufFrame source(entry.format, buffer);
+        std::optional<DmabufImportedImage> imported;
+        // vkCmdCopyImage preserves bytes. The decoded layout must match the
+        // texture's channel order, including after decoder fallback.
+        const bool bgra = entry.pixel_format == GST_VIDEO_FORMAT_BGRA;
+        if (source && source.fourcc == (bgra ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_ABGR8888)) {
+            imported = ImportSinglePlaneDrmRgbaImage(
+                m_device, source.width, source.height,
+                bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM,
+                source.modifier, source.fd, source.size, source.offset, source.stride);
+        }
         if (imported.has_value()) {
             const auto copy_width = std::min<uint32_t>(entry.width, imported->width);
             const auto copy_height = std::min<uint32_t>(entry.height, imported->height);
