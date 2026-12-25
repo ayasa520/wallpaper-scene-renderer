@@ -177,8 +177,6 @@ struct VulkanRender::Impl {
     std::unique_ptr<Device> m_device;
 
     std::unique_ptr<FinPass> m_finpass { nullptr };
-
-    std::unique_ptr<FinPass> m_testpass { nullptr };
     ReDrawCB                 m_redraw_cb;
 
     std::unique_ptr<StagingBuffer> m_vertex_buf { nullptr };
@@ -424,22 +422,10 @@ bool VulkanRender::Impl::checkVkResult(VkResult result, const char* operation) {
 }
 
 bool VulkanRender::Impl::initRes() {
-    m_finpass = std::make_unique<FinPass>(FinPass::Desc {});
-    if (m_with_surface) {
-        m_finpass->setPresentFormat(m_device->swapchain().format());
-        m_finpass->setPresentQueueIndex(m_device->present_queue().family_index);
-        m_finpass->setPresentLayout(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    } else {
-        m_finpass->setPresentFormat(m_ex_swapchain->format());
-        m_finpass->setPresentLayout(VK_IMAGE_LAYOUT_GENERAL);
-        m_finpass->setPresentQueueIndex(VK_QUEUE_FAMILY_EXTERNAL);
-    }
-    /*
-    m_testpass = std::make_unique<FinPass>(FinPass::Desc{});
-    m_testpass->setPresentFormat(m_ex_swapchain->format());
-    m_testpass->setPresentQueueIndex(m_device->graphics_queue().family_index);
-    m_testpass->setPresentLayout(vk::ImageLayout::ePresentSrcKHR);
-    */
+    m_finpass = m_with_surface
+        ? std::make_unique<FinPass>(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                    m_device->present_queue().family_index)
+        : std::make_unique<FinPass>(VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_EXTERNAL);
 
     m_vertex_buf = std::make_unique<StagingBuffer>(*m_device,
                                                    2 * 1024 * 1024,
@@ -505,7 +491,6 @@ void VulkanRender::Impl::abandonDeviceOwnedResourcesAfterFault() {
     m_passes.clear();
     m_frame_submitted_callbacks.clear();
     (void)m_finpass.release();
-    (void)m_testpass.release();
     (void)m_vertex_buf.release();
     (void)m_dyn_buf.release();
     (void)m_ex_swapchain.release();
@@ -561,7 +546,6 @@ void VulkanRender::Impl::destroy() {
     m_rendering_resources.vertex_buf = nullptr;
     m_rendering_resources.dyn_buf = nullptr;
     m_finpass.reset();
-    m_testpass.reset();
     m_vertex_buf.reset();
     m_dyn_buf.reset();
     m_ex_swapchain.reset();
