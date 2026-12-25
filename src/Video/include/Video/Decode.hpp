@@ -17,7 +17,8 @@ using Source = std::variant<const char*, std::span<const uint8_t>>;
 struct Device {
     const char* render_node;
     std::span<const uint8_t> uuid;
-    bool prefer_cuda;
+    uint32_t vendor_id;
+    bool export_memory_fd;
     bool va_import;
 };
 

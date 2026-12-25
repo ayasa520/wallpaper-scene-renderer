@@ -680,8 +680,8 @@ struct VideoTextureCache::Entry {
     }
 };
 
-VideoTextureCache::VideoTextureCache(const Device& device, VideoTextureDecoderSettings settings)
-    : m_device(device), m_settings(std::move(settings)) {}
+VideoTextureCache::VideoTextureCache(const Device& device, std::string_view render_node)
+    : m_device(device), m_render_node(render_node) {}
 
 VideoTextureCache::~VideoTextureCache() = default;
 
@@ -1132,10 +1132,13 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
     entry->height = static_cast<uint32_t>(std::max(
         1, texture.mapHeight > 0 ? texture.mapHeight
                                  : (texture.height > 0 ? texture.height : slot.height)));
-    const bool cuda = m_settings.decoder_route == VideoTextureDecoderRoute::Nvidia &&
-                      m_device.supportsMemoryFdExport();
-    const video::Device device { m_settings.render_node.c_str(), m_device.uuid(), cuda,
-                                 SupportsVaDmabufImport(m_device) };
+    const video::Device device {
+        .render_node = m_render_node.c_str(),
+        .uuid = m_device.uuid(),
+        .vendor_id = m_device.properties().vendorID,
+        .export_memory_fd = m_device.supportsMemoryFdExport(),
+        .va_import = SupportsVaDmabufImport(m_device),
+    };
     entry->plan = video::PlanPlayback(entry->encoded(), device);
     if (!entry->plan) {
         LOG_ERROR("video texture '%s': no decoder for %s on %s", entry->key.c_str(),

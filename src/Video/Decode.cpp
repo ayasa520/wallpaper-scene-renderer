@@ -171,7 +171,7 @@ DecodePlan SelectDecoders(const GstCaps* input, [[maybe_unused]] const Device& d
     }
 
 #ifdef WP_VIDEO_HAS_CUDA
-    if (device.prefer_cuda) AppendCuda(plan, stream, CudaDevice(device));
+    if (device.export_memory_fd) AppendCuda(plan, stream, CudaDevice(device));
 #endif
 #ifdef WP_VIDEO_HAS_VA
     if (device.va_import && plan.decoders.empty()) AppendVa(plan, stream, device.render_node);

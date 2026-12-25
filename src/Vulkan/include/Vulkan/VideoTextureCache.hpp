@@ -24,20 +24,9 @@ namespace vulkan
 
 class Device;
 
-enum class VideoTextureDecoderRoute {
-    Nvidia,
-    Va,
-};
-
-struct VideoTextureDecoderSettings {
-    VideoTextureDecoderRoute decoder_route { VideoTextureDecoderRoute::Nvidia };
-    /* DRM render node backing the renderer device; selects per-device VA factories. */
-    std::string              render_node;
-};
-
 class VideoTextureCache : NoCopy, NoMove {
 public:
-    VideoTextureCache(const Device&, VideoTextureDecoderSettings settings = {});
+    VideoTextureCache(const Device&, std::string_view render_node);
     ~VideoTextureCache();
 
     ImageSlotsRef Acquire(const std::string& key,
@@ -80,7 +69,7 @@ private:
     bool         uploadSample(Entry&, ::GstSample*);
 
     const Device& m_device;
-    VideoTextureDecoderSettings m_settings;
+    std::string m_render_node;
     std::vector<std::unique_ptr<Entry>> m_entries;
     bool m_globally_paused { false };
     // Keep completion identities unique across decoder retirement and recreation within this

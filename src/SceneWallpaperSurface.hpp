@@ -26,11 +26,6 @@ enum class VulkanDevicePreference {
     PreferDiscrete,
 };
 
-enum class VideoTextureDecoderRoute {
-    Nvidia,
-    Va,
-};
-
 struct VulkanSurfaceInfo {
     std::function<VkResult(VkInstance, VkSurfaceKHR*)> createSurfaceOp;
     std::vector<std::string>                           instanceExts;
@@ -44,7 +39,6 @@ struct RenderInitInfo {
     std::span<const std::uint8_t> uuid;
     std::span<const std::uint8_t> driver_uuid;
     VulkanDevicePreference   device_preference { VulkanDevicePreference::Default };
-    VideoTextureDecoderRoute video_texture_decoder_route { VideoTextureDecoderRoute::Nvidia };
     /*
      * DRM render node of the device selected via `uuid` (e.g.
      * "/dev/dri/renderD129"). Scene video textures use this as a runtime proof:

@@ -106,8 +106,7 @@ bool Device::SelectPhysicalDevice(const Instance& inst, const DeviceRequest& req
 bool Device::Create(Instance& inst,
                     const DeviceRequest& request,
                     VkExtent2D extent,
-                    Device& device,
-                    VideoTextureDecoderSettings video_texture_settings) {
+                    Device& device) {
     if (!device.SelectPhysicalDevice(inst, request)) return false;
     device.dld = vvk::DeviceDispatch { inst.inst().Dispatch() };
     device.set_out_extent(extent);
@@ -166,7 +165,7 @@ bool Device::Create(Instance& inst,
         VVK_CHECK_BOOL_RE(vvk::CreateVmaAllocator(allocatorInfo, device.m_allocator));
     }
     device.m_tex_cache       = std::make_unique<TextureCache>(device);
-    device.m_video_tex_cache = std::make_unique<VideoTextureCache>(device, video_texture_settings);
+    device.m_video_tex_cache = std::make_unique<VideoTextureCache>(device, request.render_node);
     return true;
 }
 

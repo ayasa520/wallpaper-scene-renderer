@@ -37,6 +37,10 @@ CUresult CUDAAPI CuCtxSynchronize(void);
 namespace wallpaper::video {
 
 int CudaDevice(const Device& device) {
+    // Avoid initializing CUDA for another vendor's Vulkan device. The UUID
+    // or PCI match below still decides which adapter can share the memory.
+    constexpr uint32_t NvidiaVendorId = 0x10de;
+    if (device.vendor_id != NvidiaVendorId) return -1;
     if (!gst_cuda_load_library() || CuInit(0) != CUDA_SUCCESS) return -1;
     int count = 0;
     if (CuDeviceGetCount(&count) != CUDA_SUCCESS) return -1;

@@ -13,7 +13,7 @@ using namespace wallpaper::video;
 namespace {
 
 void SelectSoftware() {
-    const Device device { "", {}, false, false };
+    const Device device {};
     g_autoptr(GstCaps) input = gst_caps_from_string(
         "video/x-vp9,width=320,height=180,profile=(string)0,alignment=super-frame");
     g_autoptr(GstCaps) original = gst_caps_copy(input);

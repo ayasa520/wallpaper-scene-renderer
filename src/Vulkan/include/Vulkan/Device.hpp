@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <optional>
+#include <string_view>
 
 #include "Instance.hpp"
 #include "Swapchain.hpp"
@@ -18,6 +19,7 @@ struct DeviceRequest {
     std::span<const Extension> extensions;
     std::span<const std::uint8_t> uuid;
     std::span<const std::uint8_t> driver_uuid;
+    std::string_view render_node;
     std::optional<VkPhysicalDeviceType> preferred {};
 };
 
@@ -26,11 +28,7 @@ public:
     Device();
     ~Device();
 
-    static bool Create(Instance&,
-                       const DeviceRequest& request,
-                       VkExtent2D extent,
-                       Device&,
-                       VideoTextureDecoderSettings video_texture_settings = {});
+    static bool Create(Instance&, const DeviceRequest&, VkExtent2D extent, Device&);
 
     const auto& graphics_queue() const { return m_graphics_queue; }
     const auto& present_queue() const { return m_present_queue; }

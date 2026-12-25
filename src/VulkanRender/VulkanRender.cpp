@@ -329,6 +329,7 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
             .extensions = device_exts,
             .uuid = info.uuid,
             .driver_uuid = info.driver_uuid,
+            .render_node = info.render_node,
         };
         if (info.device_preference == wallpaper::VulkanDevicePreference::PreferIntegrated)
             request.preferred = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
@@ -336,14 +337,7 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
             request.preferred = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 
         m_device = std::make_unique<Device>();
-        const VideoTextureDecoderSettings video_texture_settings {
-            .decoder_route =
-                info.video_texture_decoder_route == wallpaper::VideoTextureDecoderRoute::Va
-                    ? VideoTextureDecoderRoute::Va
-                    : VideoTextureDecoderRoute::Nvidia,
-            .render_node = info.render_node,
-        };
-        if (! Device::Create(m_instance, request, extent, *m_device, video_texture_settings)) {
+        if (! Device::Create(m_instance, request, extent, *m_device)) {
             LOG_ERROR("init vulkan device failed");
             return false;
         }
