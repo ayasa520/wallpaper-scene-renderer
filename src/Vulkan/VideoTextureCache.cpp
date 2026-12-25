@@ -1143,7 +1143,7 @@ ImageSlotsRef VideoTextureCache::Acquire(std::string_view key,
     VkPhysicalDeviceProperties2 props {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ids
     };
-    m_device.gpu().GetProperties2KHR(props);
+    m_device.gpu().GetProperties2(props);
     const video::Device device { m_settings.render_node.c_str(), ids.deviceUUID,
                                  m_settings.decoder_route == VideoTextureDecoderRoute::Nvidia,
                                  SupportsVaDmabufImport(m_device) };

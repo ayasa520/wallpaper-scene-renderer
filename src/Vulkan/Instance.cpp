@@ -149,7 +149,7 @@ bool Instance::ChoosePhysicalDevice(const CheckGpuOp&             checkgpu,
         VkPhysicalDeviceProperties2 props2 { .sType =
                                                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
                                              .pNext = &device_id_props };
-        d.GetProperties2KHR(props2);
+        d.GetProperties2(props2);
         auto& props = props2.properties;
         if (uuid.size() > 0) {
             decltype(uuid) device_uuid { device_id_props.deviceUUID };
@@ -272,7 +272,10 @@ bool Instance::Create(Instance& inst, std::span<const Extension> instExts,
         layers_vec { layers.begin(), layers.end() };
 
     VVK_CHECK_BOOL_RE(CreatInstance(&inst.m_vinst, exts_vec, layers_vec, inst.m_dld));
-    vvk::Load(*inst.m_vinst, inst.m_dld);
+    if (!vvk::Load(*inst.m_vinst, inst.m_dld)) {
+        LOG_ERROR("Vulkan 1.1 instance entry points are unavailable");
+        return false;
+    }
 
 #if WESCENE_ENABLE_DIAGNOSTICS
     inst.m_debug_utils = SetupDebugCallback(inst.m_vinst);

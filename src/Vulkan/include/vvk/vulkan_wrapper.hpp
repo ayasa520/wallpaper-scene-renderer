@@ -63,13 +63,14 @@ struct InstanceDispatch {
     PFN_vkEnumerateDeviceExtensionProperties      vkEnumerateDeviceExtensionProperties {};
     PFN_vkEnumeratePhysicalDevices                vkEnumeratePhysicalDevices {};
     PFN_vkGetDeviceProcAddr                       vkGetDeviceProcAddr {};
-    PFN_vkGetPhysicalDeviceFeatures2KHR           vkGetPhysicalDeviceFeatures2KHR {};
+    PFN_vkGetPhysicalDeviceFeatures              vkGetPhysicalDeviceFeatures {};
+    PFN_vkGetPhysicalDeviceExternalSemaphoreProperties vkGetPhysicalDeviceExternalSemaphoreProperties {};
     PFN_vkGetPhysicalDeviceFormatProperties2      vkGetPhysicalDeviceFormatProperties2 {};
     PFN_vkGetPhysicalDeviceFormatProperties       vkGetPhysicalDeviceFormatProperties {};
     PFN_vkGetPhysicalDeviceMemoryProperties       vkGetPhysicalDeviceMemoryProperties {};
     PFN_vkGetPhysicalDeviceMemoryProperties2      vkGetPhysicalDeviceMemoryProperties2 {};
     PFN_vkGetPhysicalDeviceProperties             vkGetPhysicalDeviceProperties {};
-    PFN_vkGetPhysicalDeviceProperties2KHR         vkGetPhysicalDeviceProperties2KHR {};
+    PFN_vkGetPhysicalDeviceProperties2            vkGetPhysicalDeviceProperties2 {};
     PFN_vkGetPhysicalDeviceQueueFamilyProperties  vkGetPhysicalDeviceQueueFamilyProperties {};
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR vkGetPhysicalDeviceSurfaceCapabilitiesKHR {};
     PFN_vkGetPhysicalDeviceSurfaceFormatsKHR      vkGetPhysicalDeviceSurfaceFormatsKHR {};
@@ -407,11 +408,11 @@ class PhysicalDevice : public Handle<VkPhysicalDevice, NoOwnerLife, InstanceDisp
 public:
     VkPhysicalDeviceProperties GetProperties() const noexcept;
 
-    void GetProperties2KHR(VkPhysicalDeviceProperties2KHR&) const noexcept;
+    void GetProperties2(VkPhysicalDeviceProperties2&) const noexcept;
 
     VkPhysicalDeviceFeatures GetFeatures() const noexcept;
 
-    void GetFeatures2KHR(VkPhysicalDeviceFeatures2KHR&) const noexcept;
+    bool SupportsSyncFdExport() const noexcept;
 
     VkFormatProperties GetFormatProperties(VkFormat) const noexcept;
     void GetFormatProperties2(VkFormat, VkFormatProperties2&) const noexcept;

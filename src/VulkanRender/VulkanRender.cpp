@@ -56,9 +56,6 @@ using namespace wallpaper::vulkan;
 constexpr uint64_t vk_wait_time { 10u * 1000u * 1000000u };
 constexpr uint32_t vk_command_num { 1 };
 
-constexpr std::array base_inst_exts {
-    Extension { false, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME },
-};
 constexpr std::array base_device_exts {
     Extension { false, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME },
     Extension { false, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME },
@@ -72,10 +69,8 @@ constexpr std::array base_device_exts {
     Extension { false, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME },
     Extension { false, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME },
     Extension { true, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME },
-    Extension { true, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME },
-    Extension { true, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME },
     Extension { true, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME },
-    Extension { true, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME }
+    Extension { false, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME }
 };
 
 namespace
@@ -291,7 +286,7 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
     VkExtent2D extent { info.width, info.height };
     LOG_INFO("set swapchain image size: %ux%u", extent.width, extent.height);
 
-    std::vector<Extension> inst_exts { base_inst_exts.begin(), base_inst_exts.end() };
+    std::vector<Extension> inst_exts;
     std::vector<Extension> device_exts { base_device_exts.begin(), base_device_exts.end() };
 
     if (! info.offscreen) {
@@ -587,7 +582,9 @@ bool VulkanRender::Impl::CreateRenderingResource(RenderingResources& rr) {
         VkSemaphoreCreateInfo ci { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
                                    .pNext = &export_ci };
         m_offscreen_acquire_export_ok =
-            m_device->handle().Dispatch().vkGetSemaphoreFdKHR != nullptr;
+            m_device->supportExt(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) &&
+            m_device->handle().Dispatch().vkGetSemaphoreFdKHR &&
+            m_device->gpu().SupportsSyncFdExport();
         for (auto& semaphore : rr.sem_offscreen_acquire) {
             if (!m_offscreen_acquire_export_ok) break;
             if (m_device->handle().CreateSemaphore(ci, semaphore) != VK_SUCCESS)

@@ -42,9 +42,6 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
     X(vkCreateDebugUtilsMessengerEXT);
     X(vkDestroyDebugUtilsMessengerEXT);
     X(vkDestroySurfaceKHR);
-    X(vkGetPhysicalDeviceFeatures2KHR);
-    X(vkGetPhysicalDeviceFormatProperties2);
-    X(vkGetPhysicalDeviceProperties2KHR);
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
     X(vkGetPhysicalDeviceSurfaceFormatsKHR);
     X(vkGetPhysicalDeviceSurfacePresentModesKHR);
@@ -52,7 +49,9 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
     X(vkGetSwapchainImagesKHR);
     X(vkQueuePresentKHR);
 
-    return X(vkDestroyInstance) && X(vkCreateDevice) && X(vkDestroyDevice) && X(vkDestroyDevice) &&
+    return X(vkDestroyInstance) && X(vkCreateDevice) && X(vkDestroyDevice) &&
+           X(vkGetPhysicalDeviceFeatures) && X(vkGetPhysicalDeviceProperties2) &&
+           X(vkGetPhysicalDeviceFormatProperties2) && X(vkGetPhysicalDeviceExternalSemaphoreProperties) &&
            X(vkEnumerateDeviceExtensionProperties) && X(vkEnumeratePhysicalDevices) &&
            X(vkGetDeviceProcAddr) && X(vkGetPhysicalDeviceFormatProperties) &&
            X(vkGetPhysicalDeviceMemoryProperties) && X(vkGetPhysicalDeviceMemoryProperties2) &&
@@ -508,19 +507,25 @@ VkPhysicalDeviceProperties PhysicalDevice::GetProperties() const noexcept {
 }
 
 VkPhysicalDeviceFeatures PhysicalDevice::GetFeatures() const noexcept {
-    VkPhysicalDeviceFeatures2KHR features2 {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2_KHR,
+    VkPhysicalDeviceFeatures features {};
+    dld->vkGetPhysicalDeviceFeatures(handle, &features);
+    return features;
+}
+
+void PhysicalDevice::GetProperties2(VkPhysicalDeviceProperties2& props) const noexcept {
+    dld->vkGetPhysicalDeviceProperties2(handle, &props);
+}
+
+bool PhysicalDevice::SupportsSyncFdExport() const noexcept {
+    const VkPhysicalDeviceExternalSemaphoreInfo info {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+        .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
     };
-    GetFeatures2KHR(features2);
-    return features2.features;
-}
-
-void PhysicalDevice::GetProperties2KHR(VkPhysicalDeviceProperties2KHR& props) const noexcept {
-    dld->vkGetPhysicalDeviceProperties2KHR(handle, &props);
-}
-
-void PhysicalDevice::GetFeatures2KHR(VkPhysicalDeviceFeatures2KHR& features) const noexcept {
-    dld->vkGetPhysicalDeviceFeatures2KHR(handle, &features);
+    VkExternalSemaphoreProperties properties {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
+    };
+    dld->vkGetPhysicalDeviceExternalSemaphoreProperties(handle, &info, &properties);
+    return properties.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT;
 }
 
 VkFormatProperties PhysicalDevice::GetFormatProperties(VkFormat format) const noexcept {
