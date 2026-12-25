@@ -109,6 +109,7 @@ struct ImageParameters {
 };
 
 struct ImageSlots {
+    VkFormat                        format { VK_FORMAT_UNDEFINED };
     std::vector<VmaImageParameters> slots;
 
     ImageSlots() = default;

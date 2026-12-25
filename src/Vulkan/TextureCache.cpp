@@ -2,6 +2,7 @@
 #include "Shader.hpp"
 #include "Swapchain.hpp"
 #include "TextureCache.hpp"
+#include "TexturePixels.hpp"
 #include "Device.hpp"
 #include "Util.hpp"
 
@@ -331,7 +332,8 @@ BuildImageUploadJob(const Device& device, std::string_view key, const Image& ima
     // All mip levels share one staging allocation and one copy command. Keep
     // offsets aligned to both four bytes and a whole texel block, including
     // three-byte RGB pixels and the 8/16-byte BC blocks.
-    const size_t alignment = image.header.format == TextureFormat::RGB8 ? 12 : 16;
+    const bool expand = slots.format != ToVkType(image.header.format);
+    const size_t alignment = slots.format == VK_FORMAT_R8G8B8_UNORM ? 12 : 16;
     size_t bytes = 0;
     upload.regions.reserve(image_slot.mipmaps.size());
     for (const auto& mip : image_slot.mipmaps) {
@@ -345,15 +347,27 @@ BuildImageUploadJob(const Device& device, std::string_view key, const Image& ima
             },
             .imageExtent = { static_cast<uint32_t>(mip.width), static_cast<uint32_t>(mip.height), 1 },
         });
-        bytes += static_cast<size_t>(mip.size);
+        bytes += expand ? size_t(mip.width) * size_t(mip.height) * 4
+                        : static_cast<size_t>(mip.size);
     }
 
     if (!CreateStagingBuffer(device.vma_allocator(), bytes, upload.staging)) return std::nullopt;
     auto* dst = upload.staging.mappedData();
     for (size_t level = 0; level < image_slot.mipmaps.size(); ++level) {
         const auto& mip = image_slot.mipmaps[level];
-        std::memcpy(dst + upload.regions[level].bufferOffset, mip.data.get(),
-                    static_cast<size_t>(mip.size));
+        auto* pixels = dst + upload.regions[level].bufferOffset;
+        const auto size = static_cast<size_t>(mip.size);
+        if (!expand) {
+            std::memcpy(pixels, mip.data.get(), size);
+            continue;
+        }
+        const auto& extent = upload.regions[level].imageExtent;
+        if (!ExpandTextureRgba8(image.header.format, extent.width, extent.height,
+                                { mip.data.get(), size },
+                                { pixels, size_t(extent.width) * extent.height * 4 })) {
+            LOG_ERROR("Invalid texture payload for '%s' at level %zu", image.key.c_str(), level);
+            return std::nullopt;
+        }
     }
 
     return upload;
@@ -375,49 +389,52 @@ bool QueueImageDataUploads(const Device& device, std::string_view key, const Ima
     return true;
 }
 
-bool CreateImageSlotForTexture(const Device& device, const Image& image, usize slot_index,
-                               VmaImageParameters& image_paras) {
-    if (slot_index >= image.slots.size()) return false;
-
-    const auto& sam = image.header.sample;
-    const auto& image_slot = image.slots[slot_index];
-    const auto  mipmap_levels = image_slot.mipmaps.size();
-
-    if (image_slot.width <= 0 || image_slot.height <= 0 || image_slot.mipmaps.empty()) {
-        return false;
-    }
-    const auto sampler_info = GenSamplerInfo(device, sam, static_cast<uint32_t>(mipmap_levels), false);
-    VkFormat   format = ToVkType(image.header.format);
-    VkExtent3D ext { (u32)image_slot.width, (u32)image_slot.height, 1 };
-
-    if (auto opt = CreateImage(device,
-                               ext,
-                               (u32)mipmap_levels,
-                               format,
-                               sampler_info,
-                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-        opt.has_value()) {
-        image_paras = std::move(opt.value());
-        LOG_INFO("TextureSampler: key='%s' slot=%zu min=%s mag=%s wrap=%s/%s "
-                 "anisotropy=%.0f mip-levels=%zu",
-                 image.key.c_str(), slot_index,
-                 TextureFilterName(sam.minFilter).data(), TextureFilterName(sam.magFilter).data(),
-                 TextureWrapName(sam.wrapS).data(), TextureWrapName(sam.wrapT).data(),
-                 sampler_info.maxAnisotropy, mipmap_levels);
-        return true;
+VkFormat SampledTextureFormat(const Device& device, const ImageHeader& header) {
+    const auto native = ToVkType(header.format);
+    switch (header.format) {
+    case TextureFormat::BC1:
+    case TextureFormat::BC2:
+    case TextureFormat::BC3:
+        // Full BC support guarantees sampling and linear filtering. Devices
+        // without the full family may still expose individual usable formats.
+        if (device.features().textureCompressionBC) return native;
+        break;
+    case TextureFormat::RGB8: break;
+    default: return native;
     }
 
-    return false;
+    VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (header.sample.magFilter == TextureFilter::LINEAR ||
+        header.sample.minFilter == TextureFilter::LINEAR) {
+        required |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    }
+    const auto features = device.gpu().GetFormatProperties(native).optimalTilingFeatures;
+    return (features & required) == required ? native : VK_FORMAT_R8G8B8A8_UNORM;
 }
 
-bool CreateImageSlotsForTexture(const Device& device, const Image& image, ImageSlots& img_slots) {
-    ImageSlots next_slots;
-    next_slots.slots.resize(image.slots.size());
+bool CreateImageSlotsForTexture(const Device& device, const Image& image, ImageSlots& slots) {
+    const auto& sam = image.header.sample;
+    slots.format = SampledTextureFormat(device, image.header);
+    slots.slots.reserve(image.slots.size());
+    for (const auto& slot : image.slots) {
+        if (slot.width <= 0 || slot.height <= 0 || slot.mipmaps.empty()) return false;
+        const auto levels = static_cast<uint32_t>(slot.mipmaps.size());
+        const auto sampler = GenSamplerInfo(device, sam, levels, false);
+        const VkExtent3D extent { static_cast<uint32_t>(slot.width),
+                                  static_cast<uint32_t>(slot.height), 1 };
+        auto gpu = CreateImage(device, extent, levels, slots.format, sampler,
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (!gpu) return false;
 
-    for (usize i = 0; i < image.slots.size(); i++) {
-        if (!CreateImageSlotForTexture(device, image, i, next_slots.slots[i])) return false;
+        LOG_INFO("TextureSampler: key='%s' slot=%zu min=%s mag=%s wrap=%s/%s "
+                 "anisotropy=%.0f mip-levels=%u",
+                 image.key.c_str(), slots.slots.size(),
+                 TextureFilterName(sam.minFilter).data(), TextureFilterName(sam.magFilter).data(),
+                 TextureWrapName(sam.wrapS).data(), TextureWrapName(sam.wrapT).data(),
+                 sampler.maxAnisotropy, levels);
+        slots.slots.emplace_back(std::move(*gpu));
     }
-    img_slots = std::move(next_slots);
     return true;
 }
 } // namespace

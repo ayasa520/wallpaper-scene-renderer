@@ -130,6 +130,7 @@ bool Device::Create(Instance& inst,
 
     const auto supported_features = device.m_gpu.GetFeatures();
     device.m_features.geometryShader = supported_features.geometryShader;
+    device.m_features.textureCompressionBC = supported_features.textureCompressionBC;
     device.m_features.samplerAnisotropy = supported_features.samplerAnisotropy;
     VVK_CHECK_BOOL_RE(vvk::Device::Create(device.m_device,
                                           *device.m_gpu,
