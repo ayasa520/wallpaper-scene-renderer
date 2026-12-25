@@ -35,10 +35,7 @@ private:
     std::mutex              m_cond_mutex;
     std::condition_variable m_condition;
 
-    // init
-    std::atomic<std::chrono::microseconds> m_interval {
-        std::chrono::microseconds::zero()
-    };
+    std::chrono::microseconds m_interval {};
     std::atomic<bool> m_running { false };
 };
 
