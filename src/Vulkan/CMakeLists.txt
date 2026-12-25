@@ -2,15 +2,10 @@ set(LIB_NAME wpVulkan)
 
 find_package(Vulkan REQUIRED)
 pkg_check_modules(GSTREAMER REQUIRED
-    gstreamer-1.0
-    gstreamer-app-1.0
     gstreamer-allocators-1.0
-    gstreamer-video-1.0
     gstreamer-va-1.0
-    gstreamer-cuda-1.0
     libdrm
-    libva
-    gio-2.0)
+    libva)
 
 add_library(${LIB_NAME}
 STATIC
@@ -34,6 +29,7 @@ PUBLIC
 	${Vulkan_LIBRARIES}
     wpScene
 PRIVATE
+    wpVideo
     ${GSTREAMER_LIBRARIES}
 )
 if(HANABI_HAS_DXC)

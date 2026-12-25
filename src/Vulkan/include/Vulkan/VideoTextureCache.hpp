@@ -68,7 +68,7 @@ private:
     Entry*       find(std::string_view key);
     const Entry* find(std::string_view key) const;
     bool         startPipeline(Entry&);
-    void         stopPipeline(Entry&);
+    bool         preroll(Entry&);
     bool         restartPipeline(Entry&);
     bool         loopPipeline(Entry&);
     bool         applyPipelinePlaybackState(Entry&);

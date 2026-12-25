@@ -1,0 +1,92 @@
+#pragma once
+
+#include <gst/gst.h>
+#include <gst/video/video.h>
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace wallpaper::video {
+
+// The owner keeps the path or embedded media alive through pipeline shutdown.
+using Source = std::variant<const char*, std::span<const uint8_t>>;
+
+struct Device {
+    const char* render_node;
+    std::span<const uint8_t> uuid;
+    bool prefer_cuda;
+    bool va_import;
+};
+
+enum class Transfer { CudaYuv420, VaBgra, System };
+
+struct Decoder {
+    std::string factory;
+    Transfer transfer;
+    std::string postprocessor;
+    int cuda_device { -1 };
+
+    const char* name() const;
+};
+
+struct DecodePlan {
+    std::string codec;
+    std::string parser;
+    std::vector<Decoder> decoders;
+    size_t index { 0 };
+
+    explicit operator bool() const { return index < decoders.size(); }
+    const Decoder& current() const { return decoders[index]; }
+    bool advance();
+};
+
+// Probing and playback use the same track. Only parser framing fields may
+// change between demux and decode. Profile, bit depth and size still matter.
+DecodePlan PlanPlayback(const Source& source, const Device& device);
+DecodePlan SelectDecoders(const GstCaps* input, const Device& device);
+
+// Returns a new pipeline in NULL state. The caller can attach optional audio
+// to "demux" and install callbacks on "sink" before preroll.
+GstElement* CreatePipeline(const Source& source, const DecodePlan& plan);
+bool MatchesCudaDevice(GObject* object, int expected);
+
+// A decoder may renegotiate mid-stream. Holding the current caps makes
+// identity comparison safe and avoids parsing caps for every GPU frame.
+class FrameFormat {
+public:
+    FrameFormat() = default;
+    ~FrameFormat();
+    FrameFormat(const FrameFormat&) = delete;
+    FrameFormat& operator=(const FrameFormat&) = delete;
+
+    bool update(GstCaps* caps);
+    const GstVideoInfo& info() const { return input_; }
+
+    struct Rect {
+        int x, y, width, height;
+        bool operator==(const Rect&) const = default;
+    };
+    struct Target {
+        GstVideoFormat format;
+        int width, height;
+        Rect source {};
+        Rect destination {};
+        bool operator==(const Target&) const = default;
+    };
+
+    // Write packed pixels directly into the mapped Vulkan transfer buffer.
+    // Empty rectangles select the full source and destination.
+    bool convert(GstBuffer* buffer, void* mapped, const Target& target);
+
+private:
+    GstCaps* caps_ {};
+    GstVideoInfo input_ {};
+    GstVideoInfo output_ {};
+    GstVideoConverter* converter_ {};
+    Target target_ {};
+};
+
+} // namespace wallpaper::video

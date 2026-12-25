@@ -48,9 +48,8 @@ struct RenderInitInfo {
      * DRM render node of the device selected via `uuid` (e.g.
      * "/dev/dri/renderD129"). Scene video textures use this as a runtime proof:
      * a VA decoder/postproc factory is accepted only when its readable
-     * "device-path" property exactly matches this node. Empty means the caller
-     * did not prove a renderer node, so the GPU-only video texture path must
-     * fail instead of guessing a default GPU.
+     * "device-path" property exactly matches this node. An unresolved
+     * node disables VA import and leaves software decoding available.
      */
     std::string                   render_node;
     TexTiling                     offscreen_tiling { TexTiling::OPTIMAL };

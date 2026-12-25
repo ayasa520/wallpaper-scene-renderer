@@ -6,6 +6,7 @@
 #include "TextureCache.hpp"
 #include "Util.hpp"
 #include "Utils/Logging.h"
+#include "Video/Decode.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +14,6 @@
 #include <cstring>
 #include <cerrno>
 #include <cstdlib>
-#include <limits.h>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,7 +22,6 @@
 
 #include <drm_fourcc.h>
 #include <ffnvcodec/dynlink_cuda.h>
-#include <gio/gio.h>
 #include <gst/app/gstappsink.h>
 #include <gst/allocators/gstdmabuf.h>
 #include <gst/gst.h>
@@ -41,7 +40,6 @@ typedef struct _GstCudaMemory GstCudaMemory;
 typedef struct _GstCudaContext GstCudaContext;
 typedef struct _GstCudaStream GstCudaStream;
 
-gboolean gst_cuda_load_library(void);
 gboolean gst_is_cuda_memory(GstMemory* mem);
 GstCudaStream* gst_cuda_memory_get_stream(GstCudaMemory* mem);
 CUstream gst_cuda_stream_get_handle(GstCudaStream* stream);
@@ -51,10 +49,6 @@ GstContext* gst_context_new_cuda_context(GstCudaContext* cuda_ctx);
 
 CUresult CUDAAPI CuGetErrorName(CUresult error, const char** pStr);
 CUresult CUDAAPI CuGetErrorString(CUresult error, const char** pStr);
-CUresult CUDAAPI CuInit(unsigned int Flags);
-CUresult CUDAAPI CuDeviceGetCount(int* count);
-CUresult CUDAAPI CuDeviceGet(CUdevice* device, int ordinal);
-CUresult CUDAAPI CuDeviceGetAttribute(int* pi, CUdevice_attribute attrib, CUdevice dev);
 CUresult CUDAAPI CuImportExternalMemory(CUexternalMemory* extMem_out,
                                         const CUDA_EXTERNAL_MEMORY_HANDLE_DESC* memHandleDesc);
 CUresult CUDAAPI CuDestroyExternalMemory(CUexternalMemory extMem);
@@ -205,631 +199,10 @@ const char* CudaErrorName(CUresult result) {
     return "unknown";
 }
 
-bool EnsureCudaDriverInitialized(std::string& diagnostic) {
-    /*
-     * Video textures use CUDA only to prove that NVDEC and the Vulkan renderer
-     * are on the same physical NVIDIA GPU. The CUDA driver API requires an
-     * explicit initialization before device enumeration on some systems, so do
-     * that here and keep failures diagnostic instead of falling back elsewhere.
-     */
-    const CUresult result = CuInit(0);
-    if (result == CUDA_SUCCESS) return true;
-
-    diagnostic = std::string("cuInit failed: ") + CudaErrorName(result);
-    return false;
-}
-
-std::string PciAddressForRenderNode(const std::string& render_node) {
-    if (render_node.empty()) return {};
-
-    const auto slash = render_node.rfind('/');
-    const std::string basename =
-        slash == std::string::npos ? render_node : render_node.substr(slash + 1);
-    const std::string sysfs_path = "/sys/class/drm/" + basename + "/device";
-
-    char resolved[PATH_MAX] = {0};
-    if (realpath(sysfs_path.c_str(), resolved) == nullptr) return {};
-
-    const char* address = std::strrchr(resolved, '/');
-    address = address != nullptr ? address + 1 : resolved;
-    return address != nullptr ? std::string(address) : std::string {};
-}
-
-std::optional<unsigned int>
-CudaDeviceIdForPciAddress(const std::string& pci_address, std::string& diagnostic) {
-    unsigned int domain = 0;
-    unsigned int bus = 0;
-    unsigned int device = 0;
-    unsigned int function = 0;
-    if (std::sscanf(pci_address.c_str(),
-                    "%x:%x:%x.%x",
-                    &domain,
-                    &bus,
-                    &device,
-                    &function) != 4) {
-        diagnostic = "invalid PCI address '" +
-            (pci_address.empty() ? std::string("(empty)") : pci_address) + "'";
-        return std::nullopt;
-    }
-
-    if (! EnsureCudaDriverInitialized(diagnostic)) return std::nullopt;
-
-    int count = 0;
-    CUresult result = CuDeviceGetCount(&count);
-    if (result != CUDA_SUCCESS) {
-        diagnostic = std::string("cuDeviceGetCount failed: ") + CudaErrorName(result);
-        return std::nullopt;
-    }
-
-    for (int ordinal = 0; ordinal < count; ++ordinal) {
-        CUdevice cuda_device = 0;
-        result = CuDeviceGet(&cuda_device, ordinal);
-        if (result != CUDA_SUCCESS) continue;
-
-        int cuda_domain = 0;
-        int cuda_bus = 0;
-        int cuda_device_number = 0;
-        if (CuDeviceGetAttribute(&cuda_domain,
-                                 CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID,
-                                 cuda_device) != CUDA_SUCCESS ||
-            CuDeviceGetAttribute(&cuda_bus,
-                                 CU_DEVICE_ATTRIBUTE_PCI_BUS_ID,
-                                 cuda_device) != CUDA_SUCCESS ||
-            CuDeviceGetAttribute(&cuda_device_number,
-                                 CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID,
-                                 cuda_device) != CUDA_SUCCESS) {
-            continue;
-        }
-
-        if (static_cast<unsigned int>(cuda_domain) == domain &&
-            static_cast<unsigned int>(cuda_bus) == bus &&
-            static_cast<unsigned int>(cuda_device_number) == device) {
-            return static_cast<unsigned int>(ordinal);
-        }
-    }
-
-    char message[128] = {0};
-    std::snprintf(message,
-                  sizeof(message),
-                  "no CUDA device matches PCI %04x:%02x:%02x.%x",
-                  domain,
-                  bus,
-                  device,
-                  function);
-    diagnostic = message;
-    return std::nullopt;
-}
-
-std::optional<unsigned int>
-CudaDeviceIdForRenderNode(const std::string& render_node, std::string& diagnostic) {
-    const std::string pci_address = PciAddressForRenderNode(render_node);
-    if (pci_address.empty()) {
-        diagnostic = "render node '" +
-            (render_node.empty() ? std::string("(empty)") : render_node) +
-            "' has no PCI address";
-        return std::nullopt;
-    }
-    return CudaDeviceIdForPciAddress(pci_address, diagnostic);
-}
-
-std::optional<unsigned int> CudaDeviceIdFromContext(GstCudaContext* cuda_context) {
-    if (cuda_context == nullptr ||
-        !g_object_class_find_property(G_OBJECT_GET_CLASS(cuda_context), "cuda-device-id")) {
-        return std::nullopt;
-    }
-
-    guint cuda_device_id = G_MAXUINT;
-    g_object_get(cuda_context, "cuda-device-id", &cuda_device_id, nullptr);
-    if (cuda_device_id == G_MAXUINT) return std::nullopt;
-    return cuda_device_id;
-}
-
-bool CudaContextMatchesExpected(GstCudaContext* cuda_context,
-                                int expected_cuda_device_id,
-                                std::string_view owner_label) {
-    if (expected_cuda_device_id < 0) return true;
-
-    const auto actual = CudaDeviceIdFromContext(cuda_context);
-    if (! actual.has_value()) {
-        LOG_ERROR("%.*s: CUDA context has no readable cuda-device-id; refusing "
-                  "NVIDIA decode because the selected GPU cannot be proven",
-                  static_cast<int>(owner_label.size()),
-                  owner_label.data());
-        return false;
-    }
-
-    if (actual.value() != static_cast<unsigned int>(expected_cuda_device_id)) {
-        LOG_ERROR("%.*s: CUDA context device mismatch expected=%d actual=%u; "
-                  "refusing cross-GPU NVIDIA decode",
-                  static_cast<int>(owner_label.size()),
-                  owner_label.data(),
-                  expected_cuda_device_id,
-                  actual.value());
-        return false;
-    }
-
-    return true;
-}
-
-bool DecoderElementMatchesExpectedCudaDevice(GstElement* decoder,
-                                             int expected_cuda_device_id) {
-    if (expected_cuda_device_id < 0) return true;
-
-    if (decoder == nullptr ||
-        !g_object_class_find_property(G_OBJECT_GET_CLASS(decoder), "cuda-device-id")) {
-        LOG_ERROR("video texture NVIDIA decoder exposes no cuda-device-id; "
-                  "refusing decode because selected GPU cannot be proven");
-        return false;
-    }
-
-    guint actual_cuda_device_id = G_MAXUINT;
-    g_object_get(decoder, "cuda-device-id", &actual_cuda_device_id, nullptr);
-    if (actual_cuda_device_id != static_cast<unsigned int>(expected_cuda_device_id)) {
-        LOG_ERROR("video texture NVIDIA decoder CUDA device mismatch expected=%d "
-                  "actual=%u; refusing cross-GPU decode",
-                  expected_cuda_device_id,
-                  actual_cuda_device_id);
-        return false;
-    }
-    return true;
-}
-
-bool EndsWith(std::string_view value, std::string_view suffix) {
-    return value.size() >= suffix.size() &&
-           value.substr(value.size() - suffix.size(), suffix.size()) == suffix;
-}
-
-struct DecoderSettings {
-    VideoTextureDecoderRoute decoder_route { VideoTextureDecoderRoute::Nvidia };
-    std::string              render_node;
-};
-
-const char* DecoderRouteName(VideoTextureDecoderRoute route) {
-    switch (route) {
-    case VideoTextureDecoderRoute::Va: return "va";
-    case VideoTextureDecoderRoute::Nvidia: return "nvidia";
-    }
-    return "nvidia";
-}
-
-std::string VaElementFactoryName(const std::string& render_node, const char* element_suffix) {
-    constexpr std::string_view default_node = "/dev/dri/renderD128";
-    if (render_node.empty() || render_node == default_node)
-        return std::string("va") + element_suffix;
-
-    const auto slash = render_node.rfind('/');
-    const std::string basename =
-        slash == std::string::npos ? render_node : render_node.substr(slash + 1);
-    return std::string("va") + basename + element_suffix;
-}
-
-std::vector<std::string> VaElementFactoryCandidates(const std::string& render_node,
-                                                    const char* element_suffix) {
-    std::vector<std::string> candidates;
-    const std::string node_factory = VaElementFactoryName(render_node, element_suffix);
-    candidates.push_back(node_factory);
-    const std::string plain_factory = std::string("va") + element_suffix;
-    if (plain_factory != node_factory) candidates.push_back(plain_factory);
-    return candidates;
-}
-
-DecoderSettings MakeDecoderSettings(VideoTextureDecoderSettings runtime_settings) {
-    DecoderSettings settings {
-        .decoder_route = runtime_settings.decoder_route,
-        .render_node   = runtime_settings.render_node,
-    };
-    LOG_INFO("VideoTextureSettings: decoder-route=%s render-node=%s",
-             DecoderRouteName(settings.decoder_route),
-             settings.render_node.empty() ? "(unresolved)" : settings.render_node.c_str());
-    return settings;
-}
-
-void SetPluginDecoderRanks(const char* plugin_name, guint rank, bool use_stateless = false) {
-    GstRegistry* registry = gst_registry_get();
-    if (registry == nullptr) return;
-
-    GList* features = gst_registry_get_feature_list_by_plugin(registry, plugin_name);
-    for (GList* it = features; it != nullptr; it = it->next) {
-        auto* feature = GST_PLUGIN_FEATURE(it->data);
-        if (feature == nullptr) continue;
-
-        const char* name = gst_plugin_feature_get_name(feature);
-        if (name == nullptr) continue;
-
-        std::string_view feature_name(name);
-        if (!EndsWith(feature_name, "dec") && !EndsWith(feature_name, "postproc")) continue;
-
-        const bool is_stateless = feature_name.find("sl") != std::string_view::npos;
-        if (is_stateless != use_stateless) continue;
-
-        if (gst_plugin_feature_get_rank(feature) == rank) continue;
-        gst_plugin_feature_set_rank(feature, rank);
-    }
-    gst_plugin_feature_list_free(features);
-}
-
-bool LoadDecoderPluginFactories(const char* plugin_name) {
-    /*
-     * Hardware decoder plugins discover device-specific factories when their
-     * module is loaded in the renderer process.  Registry metadata can know a
-     * plugin while exposing none of the factories that its current VA or CUDA
-     * probe would register.  Explicit process-local loading runs that probe
-     * before ConfigureDecoderRanks() reads or changes the route's factories.
-     * This does not scan plugin directories or alter GPU selection: VA
-     * elements must still report the selected render node, and NVIDIA
-     * elements are still accepted only after render-node-to-CUDA matching.
-     */
-    GstPlugin* plugin = gst_plugin_load_by_name(plugin_name);
-    if (plugin == nullptr) {
-        LOG_ERROR("VideoTextureDecoderInit: failed to load GStreamer plugin %s", plugin_name);
-        return false;
-    }
-
-    GstRegistry* registry = gst_registry_get();
-    GList* features =
-        registry != nullptr ? gst_registry_get_feature_list_by_plugin(registry, plugin_name)
-                            : nullptr;
-    const guint feature_count = g_list_length(features);
-    LOG_INFO("VideoTextureDecoderInit: loaded plugin=%s version=%s filename=%s features=%u",
-             gst_plugin_get_name(plugin),
-             gst_plugin_get_version(plugin),
-             gst_plugin_get_filename(plugin) != nullptr ? gst_plugin_get_filename(plugin)
-                                                        : "(unknown)",
-             feature_count);
-    gst_plugin_feature_list_free(features);
-    gst_object_unref(plugin);
-    return true;
-}
-
-void ConfigureDecoderRanks(const DecoderSettings& settings) {
-    // The producer resolves the physical GPU before scene Vulkan starts. These
-    // rank tweaks only make the selected decoder route deterministic inside
-    // GStreamer; they are not a separate GPU selection policy.
-    constexpr guint preferred_rank = GST_RANK_PRIMARY + 4;
-    if (settings.decoder_route == VideoTextureDecoderRoute::Va) {
-        LoadDecoderPluginFactories("va");
-        SetPluginDecoderRanks("va", preferred_rank, false);
-        SetPluginDecoderRanks("nvcodec", GST_RANK_NONE, false);
-        SetPluginDecoderRanks("nvcodec", GST_RANK_NONE, true);
-    } else {
-        LoadDecoderPluginFactories("nvcodec");
-        SetPluginDecoderRanks("va", GST_RANK_NONE, false);
-        SetPluginDecoderRanks("nvcodec", preferred_rank + 1, false);
-        SetPluginDecoderRanks("nvcodec", preferred_rank, true);
-    }
-}
-
-std::optional<guint> ElementFactoryRank(const char* name) {
-    GstElementFactory* factory = gst_element_factory_find(name);
-    if (factory == nullptr) return std::nullopt;
-    guint rank = gst_plugin_feature_get_rank(GST_PLUGIN_FEATURE(factory));
-    gst_object_unref(factory);
-    return rank;
-}
-
-std::string ElementDevicePath(const char* factory_name) {
-    GstElement* element = gst_element_factory_make(factory_name, nullptr);
-    if (element == nullptr) return {};
-
-    std::string path;
-    if (g_object_class_find_property(G_OBJECT_GET_CLASS(element), "device-path")) {
-        gchar* raw_path = nullptr;
-        g_object_get(element, "device-path", &raw_path, nullptr);
-        if (raw_path != nullptr) {
-            path = raw_path;
-            g_free(raw_path);
-        }
-    }
-    gst_object_unref(element);
-    return path;
-}
-
-struct VaElementSelection {
-    std::string factory_name;
-    std::string device_path;
-    guint rank { GST_RANK_NONE };
-};
-
-std::optional<VaElementSelection> SelectVaElementFactoryForRenderNode(const std::string& render_node,
-                                                                      const char* element_suffix,
-                                                                      bool require_positive_rank,
-                                                                      std::string& diagnostic) {
-    std::vector<std::string> details;
-
-    if (render_node.empty()) {
-        diagnostic = "selected render-node is empty";
-        return std::nullopt;
-    }
-
-    /*
-     * Factory names alone are not a reliable device identity. Depending on the
-     * VA plugin/device layout, "vah264dec" can point at /dev/dri/renderD129
-     * while "varenderD129h264dec" is not registered at all. The renderer is
-     * already pinned to a Vulkan device by UUID, so the decode side must prove
-     * that the accepted VA element advertises the same DRM render node.
-     */
-    for (const std::string& candidate : VaElementFactoryCandidates(render_node, element_suffix)) {
-        const auto rank = ElementFactoryRank(candidate.c_str());
-        const std::string device_path =
-            rank.has_value() ? ElementDevicePath(candidate.c_str()) : "";
-
-        gchar* detail = g_strdup_printf("%s(rank=%u device-path=%s)",
-                                        candidate.c_str(),
-                                        rank.value_or(GST_RANK_NONE),
-                                        device_path.empty() ? "(none)" : device_path.c_str());
-        details.emplace_back(detail ? detail : "");
-        g_free(detail);
-
-        if (! rank.has_value()) continue;
-        if (require_positive_rank && rank.value() == GST_RANK_NONE) continue;
-        if (device_path != render_node) continue;
-        return VaElementSelection {
-            .factory_name = candidate,
-            .device_path = device_path,
-            .rank = rank.value(),
-        };
-    }
-
-    diagnostic.clear();
-    for (std::size_t i = 0; i < details.size(); ++i) {
-        if (i > 0) diagnostic += ", ";
-        diagnostic += details[i];
-    }
-    return std::nullopt;
-}
-
-enum class VideoTextureTransferPath
-{
-    None,
-    VaMemoryBgra,
-    NvidiaCudaYuv420,
-    NvidiaStatelessCudaYuv420,
-};
-
-bool IsNvidiaCudaPath(VideoTextureTransferPath path) {
-    return path == VideoTextureTransferPath::NvidiaCudaYuv420 ||
-           path == VideoTextureTransferPath::NvidiaStatelessCudaYuv420;
-}
-
-const char* VideoTextureTransferPathName(VideoTextureTransferPath path) {
-    switch (path) {
-    case VideoTextureTransferPath::VaMemoryBgra: return "va-vamemory-bgra";
-    case VideoTextureTransferPath::NvidiaCudaYuv420: return "nvidia-cuda-yuv420";
-    case VideoTextureTransferPath::NvidiaStatelessCudaYuv420: return "nvidia-stateless-cuda-yuv420";
-    case VideoTextureTransferPath::None: return "none";
-    }
-    return "none";
-}
-
-struct VideoTextureCodec {
-    const char* name;
-    const char* parser;
-    const char* va_decoder_suffix;
-    const char* nv_decoder;
-    const char* nv_stateless_decoder;
-};
-
-std::optional<VideoTextureCodec> ProbeVideoTextureCodec(const std::string& key,
-                                                        const std::vector<uint8_t>& encoded) {
-    // Preroll just the first compressed sample. This uses the same demuxer and track as
-    // playback, even with audio tracks or a trailing moov box. The stream borrows the
-    // texture bytes only until the probe has stopped. Loop restarts reuse the selection.
-    g_autoptr(GError) error = nullptr;
-    g_autoptr(GstElement) pipeline = gst_parse_launch(
-        "giostreamsrc name=src ! qtdemux name=demux demux.video_0 ! fakesink name=probe", &error);
-    if (!pipeline || error) {
-        LOG_ERROR("video texture '%s': could not create codec probe: %s",
-                  key.c_str(), error ? error->message : "unknown error");
-        return std::nullopt;
-    }
-
-    g_autoptr(GstElement) source = gst_bin_get_by_name(GST_BIN(pipeline), "src");
-    g_autoptr(GstElement) sink = gst_bin_get_by_name(GST_BIN(pipeline), "probe");
-    g_autoptr(GInputStream) stream =
-        g_memory_input_stream_new_from_data(encoded.data(), static_cast<gssize>(encoded.size()), nullptr);
-    g_object_set(source, "stream", stream, nullptr);
-    g_autoptr(GstPad) pad = gst_element_get_static_pad(sink, "sink");
-    g_autoptr(GstCaps) caps = nullptr;
-    if (gst_element_set_state(pipeline, GST_STATE_PAUSED) != GST_STATE_CHANGE_FAILURE &&
-        gst_element_get_state(pipeline, nullptr, nullptr, GST_SECOND) == GST_STATE_CHANGE_SUCCESS)
-        caps = gst_pad_get_current_caps(pad);
-    gst_element_set_state(pipeline, GST_STATE_NULL);
-
-    if (!caps || !gst_caps_is_fixed(caps)) {
-        LOG_ERROR("video texture '%s': could not read MP4 video_0 caps", key.c_str());
-        return std::nullopt;
-    }
-    const GstStructure* format = gst_caps_get_structure(caps, 0);
-    if (gst_structure_has_name(format, "video/x-h264"))
-        return VideoTextureCodec { "h264", "h264parse", "h264dec", "nvh264dec", "nvh264sldec" };
-    if (gst_structure_has_name(format, "video/x-h265"))
-        return VideoTextureCodec { "h265", "h265parse", "h265dec", "nvh265dec", "nvh265sldec" };
-
-    LOG_ERROR("video texture '%s': unsupported codec %s", key.c_str(), gst_structure_get_name(format));
-    return std::nullopt;
-}
-
-struct VideoTextureDecodeGraph {
-    const char* name;
-    const char* sink_caps;
-    std::string description;
-};
-
-std::optional<VideoTextureDecodeGraph>
-BuildVideoTextureDecodeGraph(VideoTextureTransferPath path,
-                             const std::string& parser_factory,
-                             const std::string& decoder_factory,
-                             const std::string& postproc_factory) {
-    if (parser_factory.empty() || decoder_factory.empty()) return std::nullopt;
-
-    std::string description =
-        "giostreamsrc name=src ! qtdemux name=demux demux.video_0 ! queue ! " +
-        parser_factory + " ! " + decoder_factory + " name=video_texture_decoder ";
-    const char* name;
-    const char* caps;
-    if (path == VideoTextureTransferPath::VaMemoryBgra) {
-        if (postproc_factory.empty()) return std::nullopt;
-        name = "va-vamemory-bgra-vulkan-image";
-        caps = "video/x-raw(memory:VAMemory),format=(string)BGRA";
-        description += "! " + postproc_factory + " name=video_texture_postproc ";
-    } else if (IsNvidiaCudaPath(path)) {
-        name = path == VideoTextureTransferPath::NvidiaCudaYuv420
-            ? "nvidia-cuda-yuv420-vulkan-buffer"
-            : "nvidia-stateless-cuda-yuv420-vulkan-buffer";
-        caps = "video/x-raw(memory:CUDAMemory),format=(string){NV12,P010_10LE}";
-    } else {
-        return std::nullopt;
-    }
-    description += "! appsink name=sink sync=true max-buffers=1 drop=true";
-    return VideoTextureDecodeGraph { name, caps, std::move(description) };
-}
-
 bool SupportsVaDmabufImport(const Device& device) {
     return device.supportExt(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
            device.supportExt(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
            device.supportExt(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
-}
-
-struct VideoTextureDecoderSelection {
-    VideoTextureTransferPath path { VideoTextureTransferPath::None };
-    const char* name { "none" };
-    std::string decoder_factory;
-    std::string postproc_factory;
-    std::string decoder_device_path;
-    std::string postproc_device_path;
-    guint rank { GST_RANK_NONE };
-    int expected_cuda_device_id { -1 };
-};
-
-std::optional<VideoTextureDecoderSelection>
-SelectVideoTextureDecoder(const Device& device,
-                          const DecoderSettings& settings,
-                          const VideoTextureCodec& codec) {
-    const bool has_va_dmabuf_import = SupportsVaDmabufImport(device);
-    const bool has_cuda_loader = gst_cuda_load_library();
-    std::string cuda_diagnostic;
-    std::optional<unsigned int> expected_cuda_device;
-    if (settings.decoder_route == VideoTextureDecoderRoute::Nvidia && has_cuda_loader) {
-        expected_cuda_device =
-            CudaDeviceIdForRenderNode(settings.render_node, cuda_diagnostic);
-        /*
-         * NVDEC has no VA-style render-node property. Map the renderer's DRM
-         * node to PCI and then to CUDA ordinal; without that proof, accepting
-         * the default decoder would usually mean "CUDA device 0", not necessarily the
-         * scene GPU selected by RenderInitInfo::uuid.
-         */
-        if (! expected_cuda_device.has_value()) {
-            LOG_ERROR("VideoTextureDecoderSelect: selected NVIDIA render-node=%s "
-                      "has no matching CUDA device id: %s; CPU fallback is disabled",
-                      settings.render_node.empty() ? "(unresolved)" : settings.render_node.c_str(),
-                      cuda_diagnostic.empty() ? "(unknown)" : cuda_diagnostic.c_str());
-            return std::nullopt;
-        }
-    }
-    std::string va_decoder_diagnostic;
-    std::string va_postproc_diagnostic;
-    std::optional<VaElementSelection> va_decoder;
-    std::optional<VaElementSelection> va_postproc;
-
-    if (settings.decoder_route == VideoTextureDecoderRoute::Va) {
-        va_decoder = SelectVaElementFactoryForRenderNode(settings.render_node,
-                                                         codec.va_decoder_suffix,
-                                                         true,
-                                                         va_decoder_diagnostic);
-        va_postproc = SelectVaElementFactoryForRenderNode(settings.render_node,
-                                                          "postproc",
-                                                          false,
-                                                          va_postproc_diagnostic);
-    }
-
-    std::vector<VideoTextureDecoderSelection> candidates;
-
-    /*
-     * Scene video textures are explicit GPU decoder graphs, not decodebin
-     * graphs. The producer has already selected the Vulkan physical device by
-     * UUID and passes the matching decoder route/render node through
-     * RenderInitInfo; if that route is unavailable we fail instead of falling
-     * back to CPU decode or another GPU.
-     */
-    if (settings.decoder_route == VideoTextureDecoderRoute::Va &&
-        va_decoder.has_value() && va_postproc.has_value() && has_va_dmabuf_import) {
-        candidates.push_back(VideoTextureDecoderSelection {
-            .path = VideoTextureTransferPath::VaMemoryBgra,
-            .name = "VA VAMemory BGRA",
-            .decoder_factory = va_decoder->factory_name,
-            .postproc_factory = va_postproc->factory_name,
-            .decoder_device_path = va_decoder->device_path,
-            .postproc_device_path = va_postproc->device_path,
-            .rank = va_decoder->rank,
-        });
-    }
-    if (settings.decoder_route == VideoTextureDecoderRoute::Nvidia && has_cuda_loader) {
-        if (auto rank = ElementFactoryRank(codec.nv_decoder); rank.has_value()) {
-            candidates.push_back(VideoTextureDecoderSelection {
-                .path = VideoTextureTransferPath::NvidiaCudaYuv420,
-                .name = "NVIDIA CUDA YUV420",
-                .decoder_factory = codec.nv_decoder,
-                .postproc_factory = {},
-                .rank = rank.value(),
-                .expected_cuda_device_id = static_cast<int>(expected_cuda_device.value()),
-            });
-        }
-        if (auto rank = ElementFactoryRank(codec.nv_stateless_decoder); rank.has_value()) {
-            candidates.push_back(VideoTextureDecoderSelection {
-                .path = VideoTextureTransferPath::NvidiaStatelessCudaYuv420,
-                .name = "NVIDIA stateless CUDA YUV420",
-                .decoder_factory = codec.nv_stateless_decoder,
-                .postproc_factory = {},
-                .rank = rank.value(),
-                .expected_cuda_device_id = static_cast<int>(expected_cuda_device.value()),
-            });
-        }
-    }
-
-    auto best = std::max_element(candidates.begin(),
-                                 candidates.end(),
-                                 [](const VideoTextureDecoderSelection& lhs,
-                                    const VideoTextureDecoderSelection& rhs) {
-                                     return lhs.rank < rhs.rank;
-                                 });
-    if (best != candidates.end() && best->rank > GST_RANK_NONE) {
-        LOG_INFO("VideoTextureDecoderSelect: selected %s path decoder=%s rank=%u "
-                 "decoder-route=%s render-node=%s postproc=%s "
-                 "decoder-device-path=%s postproc-device-path=%s cuda-device=%d",
-                 best->name,
-                 best->decoder_factory.c_str(),
-                 best->rank,
-                 DecoderRouteName(settings.decoder_route),
-                 settings.render_node.empty() ? "(unresolved)" : settings.render_node.c_str(),
-                 best->postproc_factory.empty() ? "(none)" : best->postproc_factory.c_str(),
-                 best->decoder_device_path.empty() ? "(none)" : best->decoder_device_path.c_str(),
-                 best->postproc_device_path.empty() ? "(none)" : best->postproc_device_path.c_str(),
-                 best->expected_cuda_device_id);
-        return *best;
-    }
-
-    LOG_ERROR("VideoTextureDecoderSelect: no usable GPU decoder for decoder-route=%s "
-             "render-node=%s va-decoder-candidates=[%s] va-postproc-candidates=[%s] "
-             "va-dmabuf-import=%s "
-             "%s-rank=%u %s-rank=%u cuda-loader=%s; "
-             "CPU fallback is disabled to preserve the selected GPU invariant",
-             DecoderRouteName(settings.decoder_route),
-             settings.render_node.empty() ? "(unresolved)" : settings.render_node.c_str(),
-             va_decoder_diagnostic.empty() ? "(not checked)" : va_decoder_diagnostic.c_str(),
-             va_postproc_diagnostic.empty() ? "(not checked)" : va_postproc_diagnostic.c_str(),
-             has_va_dmabuf_import ? "true" : "false",
-             codec.nv_decoder,
-             ElementFactoryRank(codec.nv_decoder).value_or(GST_RANK_NONE),
-             codec.nv_stateless_decoder,
-             ElementFactoryRank(codec.nv_stateless_decoder).value_or(GST_RANK_NONE),
-             has_cuda_loader ? "true" : "false");
-    return std::nullopt;
-}
-
-VkFormat TargetImageFormatForTransferPath(VideoTextureTransferPath path) {
-    return path == VideoTextureTransferPath::VaMemoryBgra
-        ? VK_FORMAT_B8G8R8A8_UNORM
-        : VK_FORMAT_R8G8B8A8_UNORM;
 }
 
 std::optional<VmaImageParameters>
@@ -1382,22 +755,10 @@ void CloseVaDescriptorFds(VADRMPRIMESurfaceDescriptor& descriptor) {
 }
 
 std::optional<DmabufImportedImage> ExportVaMemoryRgbaImage(const Device& device,
-                                                           GstCaps* caps,
                                                            GstBuffer* buffer) {
-    if (caps == nullptr || buffer == nullptr || gst_buffer_n_memory(buffer) == 0) {
-        return std::nullopt;
-    }
-
+    if (gst_buffer_n_memory(buffer) == 0) return std::nullopt;
     GstMemory* memory = gst_buffer_peek_memory(buffer, 0);
-    if (memory == nullptr || ! gst_memory_is_type(memory, GST_ALLOCATOR_VASURFACE)) {
-        return std::nullopt;
-    }
-
-    GstVideoInfo info;
-    if (! gst_video_info_from_caps(&info, caps) ||
-        GST_VIDEO_INFO_FORMAT(&info) != GST_VIDEO_FORMAT_BGRA) {
-        return std::nullopt;
-    }
+    if (!gst_memory_is_type(memory, GST_ALLOCATOR_VASURFACE)) return std::nullopt;
 
     GstVaDisplay* display = gst_va_memory_peek_display(memory);
     VASurfaceID surface = gst_va_memory_get_surface(memory);
@@ -1482,7 +843,11 @@ struct VideoTextureCache::Entry {
     bool     warned_cuda_interop_failed { false };
     bool     warned_va_dmabuf_import_failed { false };
     bool     pipeline_failed { false };
-    VideoTextureTransferPath transfer_path { VideoTextureTransferPath::None };
+    video::DecodePlan plan;
+    video::FrameFormat format;
+    GstVideoFormat pixel_format { GST_VIDEO_FORMAT_RGBA };
+    VmaBufferParameters staging;
+    void* staging_mapped { nullptr };
     bool     paused { false };
     bool     stopped { false };
     bool     loop { true };
@@ -1501,16 +866,24 @@ struct VideoTextureCache::Entry {
     uint64_t uploaded_sample_count { 0 };
     CUmodule cuda_module {};
     CUfunction cuda_kernel {};
-    std::string parser_factory;
-    std::string decoder_factory;
-    std::string postproc_factory;
-    int expected_cuda_device_id { -1 };
-
     GstElement* pipeline { nullptr };
-    GstElement* source_elem { nullptr };
     GstElement* appsink_elem { nullptr };
-    GstBus*     bus { nullptr };
-    GInputStream* memory_stream { nullptr };
+    GstBus* bus { nullptr };
+
+    void stopPipeline() {
+        if (pipeline) gst_element_set_state(pipeline, GST_STATE_NULL);
+        gst_clear_object(&bus);
+        gst_clear_object(&appsink_elem);
+        gst_clear_object(&pipeline);
+        applied_rate = 1.0;
+    }
+
+    void uploaded() {
+        upload_pending = true;
+        uploaded_sample_count++;
+        eos_loop_waiting_for_sample = false;
+        eos_loop_rebuild_attempted = false;
+    }
 
     ~Entry() {
         if (cuda_module != nullptr) {
@@ -1526,13 +899,9 @@ struct VideoTextureCache::Entry {
             cuda_module = nullptr;
             cuda_kernel = nullptr;
         }
+        if (staging_mapped) staging.handle.UnMapMemory();
         gst_clear_buffer(&va_source);
-        if (pipeline != nullptr) (void)gst_element_set_state(pipeline, GST_STATE_NULL);
-        if (bus != nullptr) gst_object_unref(bus);
-        if (appsink_elem != nullptr) gst_object_unref(appsink_elem);
-        if (source_elem != nullptr) gst_object_unref(source_elem);
-        if (pipeline != nullptr) gst_object_unref(pipeline);
-        if (memory_stream != nullptr) g_object_unref(memory_stream);
+        stopPipeline();
     }
 };
 
@@ -1557,138 +926,52 @@ const VideoTextureCache::Entry* VideoTextureCache::find(std::string_view key) co
     return it == m_entries.end() ? nullptr : it->get();
 }
 
-void VideoTextureCache::stopPipeline(Entry& entry) {
-    if (entry.pipeline != nullptr) (void)gst_element_set_state(entry.pipeline, GST_STATE_NULL);
-    if (entry.bus != nullptr) gst_object_unref(entry.bus);
-    if (entry.appsink_elem != nullptr) gst_object_unref(entry.appsink_elem);
-    if (entry.source_elem != nullptr) gst_object_unref(entry.source_elem);
-    if (entry.pipeline != nullptr) gst_object_unref(entry.pipeline);
-    if (entry.memory_stream != nullptr) g_object_unref(entry.memory_stream);
-    entry.bus = nullptr;
-    entry.appsink_elem = nullptr;
-    entry.source_elem = nullptr;
-    entry.pipeline = nullptr;
-    entry.memory_stream = nullptr;
-    entry.applied_rate = 1.0;
-}
-
 bool VideoTextureCache::startPipeline(Entry& entry) {
-    stopPipeline(entry);
+    entry.stopPipeline();
     entry.ended = false;
     entry.eos_loop_waiting_for_sample = false;
     entry.eos_loop_rebuild_attempted = false;
-    entry.pipeline_failed = false;
 
-    GError* error = nullptr;
-    const auto pipeline_config =
-        BuildVideoTextureDecodeGraph(entry.transfer_path,
-                                     entry.parser_factory,
-                                     entry.decoder_factory,
-                                     entry.postproc_factory);
-    if (!pipeline_config.has_value()) {
-        LOG_ERROR("video texture '%s': no GPU decode graph for transfer-path=%s render-node=%s",
-                  entry.key.c_str(),
-                  VideoTextureTransferPathName(entry.transfer_path),
-                  m_settings.render_node.empty() ? "(unresolved)" : m_settings.render_node.c_str());
-        return false;
-    }
-    entry.pipeline = gst_parse_launch(pipeline_config->description.c_str(), &error);
-    if (entry.pipeline == nullptr) {
-        LOG_ERROR("create video pipeline for '%s' failed: %s",
-                  entry.key.c_str(),
-                  error != nullptr ? error->message : "unknown error");
-        if (error != nullptr) g_error_free(error);
-        return false;
-    }
-    if (error != nullptr) {
-        LOG_ERROR("create video pipeline for '%s' failed: %s", entry.key.c_str(), error->message);
-        g_error_free(error);
-        stopPipeline(entry);
-        return false;
-    }
+    do {
+        entry.pipeline_failed = false;
+        const auto& decoder = entry.plan.current();
+        LOG_INFO("VideoTextureDecoderGraph key='%s' codec=%s parser=%s decoder=%s backend=%s",
+                 entry.key.c_str(), entry.plan.codec.c_str(), entry.plan.parser.c_str(),
+                 decoder.factory.c_str(), decoder.name());
+        if (preroll(entry)) return true;
+        LOG_ERROR("video texture '%s': failed to start %s", entry.key.c_str(), decoder.factory.c_str());
+        entry.stopPipeline();
+    } while (entry.plan.advance());
+    entry.pipeline_failed = true;
+    return false;
+}
 
-    entry.memory_stream =
-        G_INPUT_STREAM(g_memory_input_stream_new_from_data(entry.encoded.data(),
-                                                           static_cast<gssize>(entry.encoded.size()),
-                                                           nullptr));
-    if (entry.memory_stream == nullptr) {
-        LOG_ERROR("create video memory stream for '%s' failed", entry.key.c_str());
-        stopPipeline(entry);
-        return false;
-    }
-
-    entry.source_elem = gst_bin_get_by_name(GST_BIN(entry.pipeline), "src");
+bool VideoTextureCache::preroll(Entry& entry) {
+    entry.pipeline = video::CreatePipeline(std::span<const uint8_t>(entry.encoded), entry.plan);
+    if (!entry.pipeline) return false;
     entry.appsink_elem = gst_bin_get_by_name(GST_BIN(entry.pipeline), "sink");
     entry.bus = gst_element_get_bus(entry.pipeline);
-    if (entry.source_elem == nullptr || entry.appsink_elem == nullptr || entry.bus == nullptr) {
-        LOG_ERROR("video texture '%s' pipeline is missing giostreamsrc/appsink", entry.key.c_str());
-        stopPipeline(entry);
-        return false;
-    }
-    if (entry.expected_cuda_device_id >= 0) {
-        GstElement* decoder = gst_bin_get_by_name(GST_BIN(entry.pipeline),
-                                                  "video_texture_decoder");
-        const bool matches =
-            DecoderElementMatchesExpectedCudaDevice(decoder,
-                                                    entry.expected_cuda_device_id);
-        if (decoder != nullptr) gst_object_unref(decoder);
-        if (! matches) {
-            LOG_ERROR("video texture '%s': NVIDIA decoder is not on selected "
-                      "render-node=%s; refusing cross-GPU import",
-                      entry.key.c_str(),
-                      m_settings.render_node.empty() ? "(unresolved)" : m_settings.render_node.c_str());
-            stopPipeline(entry);
-            return false;
-        }
-    }
 
-    // The retained CUDA kernel and external-memory mapping belong to the context used by the
-    // first decoder. Share that context through GStreamer's context API before a replacement
-    // graph prerolls; creating another context on the same GPU would invalidate those handles
-    // for the new decoder stream. The Vulkan buffer and displayed image keep their ownership.
-    if (entry.cuda_rgba_buffer.cuda_context != nullptr) {
-        GstContext* context = gst_context_new_cuda_context(entry.cuda_rgba_buffer.cuda_context);
+    // A replacement decoder must use the context owning the retained CUDA kernel
+    // and external-memory mapping, even when both contexts refer to the same GPU.
+    if (entry.plan.current().transfer == video::Transfer::CudaYuv420 &&
+        entry.cuda_rgba_buffer.cuda_context) {
+        g_autoptr(GstContext) context = gst_context_new_cuda_context(entry.cuda_rgba_buffer.cuda_context);
         gst_element_set_context(entry.pipeline, context);
-        gst_context_unref(context);
     }
 
-    g_object_set(entry.source_elem, "stream", entry.memory_stream, nullptr);
-    LOG_INFO("VideoTextureDecoderGraph key='%s' backend='%s' source=giostreamsrc bytes=%zu desc='%s'",
-             entry.key.c_str(),
-             pipeline_config->name,
-             entry.encoded.size(),
-             pipeline_config->description.c_str());
-
-    GstCaps* sink_caps = gst_caps_from_string(pipeline_config->sink_caps);
-    g_object_set(entry.appsink_elem, "caps", sink_caps, nullptr);
-    gst_caps_unref(sink_caps);
-
-    if (gst_element_set_state(entry.pipeline, GST_STATE_PAUSED) == GST_STATE_CHANGE_FAILURE) {
-        LOG_ERROR("start video pipeline preroll for '%s' failed", entry.key.c_str());
-        stopPipeline(entry);
+    if (gst_element_set_state(entry.pipeline, GST_STATE_PAUSED) == GST_STATE_CHANGE_FAILURE ||
+        gst_element_get_state(entry.pipeline, nullptr, nullptr, 5 * GST_SECOND) != GST_STATE_CHANGE_SUCCESS)
         return false;
-    }
-    if (gst_element_get_state(entry.pipeline, nullptr, nullptr, GST_SECOND) == GST_STATE_CHANGE_FAILURE) {
-        LOG_ERROR("video texture '%s': preroll failed with %s and %s",
-                  entry.key.c_str(), entry.parser_factory.c_str(), entry.decoder_factory.c_str());
-        stopPipeline(entry);
-        return false;
-    }
-    if (entry.appsink_elem != nullptr) {
-        GstSample* preroll = gst_app_sink_try_pull_preroll(GST_APP_SINK(entry.appsink_elem), GST_SECOND);
-        if (preroll != nullptr) {
-            (void)uploadSample(entry, preroll);
-            gst_sample_unref(preroll);
-        }
-    }
+
+    // Only accept a route once the actual first frame can reach this Vulkan
+    // device. A VA driver may negotiate BGRA yet fail to export its surfaces.
+    g_autoptr(GstSample) sample = gst_app_sink_try_pull_preroll(GST_APP_SINK(entry.appsink_elem), 0);
+    if (!sample || !uploadSample(entry, sample)) return false;
 
     const auto target_state =
         (entry.rate_paused || m_globally_paused) ? GST_STATE_PAUSED : GST_STATE_PLAYING;
-    if (gst_element_set_state(entry.pipeline, target_state) == GST_STATE_CHANGE_FAILURE) {
-        LOG_ERROR("start video pipeline playback for '%s' failed", entry.key.c_str());
-        stopPipeline(entry);
-        return false;
-    }
+    if (gst_element_set_state(entry.pipeline, target_state) == GST_STATE_CHANGE_FAILURE) return false;
     entry.paused = false;
     entry.stopped = false;
     return true;
@@ -1808,7 +1091,7 @@ bool VideoTextureCache::stopPlayback(Entry& entry) {
     // fade-out and expect decoder, colorspace conversion, appsink polling, and Vulkan upload work
     // to end. Keep the already-created Vulkan image alive for descriptor stability, but release the
     // GStreamer graph so future frames are not decoded until play() rebuilds the pipeline.
-    stopPipeline(entry);
+    entry.stopPipeline();
     // Runtime state stays readable after decoder teardown. Reset the stopped clock while
     // retaining duration and completion identity; pause and natural completion keep their
     // timestamps because they do not perform this explicit stop transition.
@@ -1908,14 +1191,33 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
 
     GstCaps* caps = gst_sample_get_caps(sample);
     GstBuffer* buffer = gst_sample_get_buffer(sample);
-    GstVideoInfo info;
-    if (caps == nullptr || buffer == nullptr || ! gst_video_info_from_caps(&info, caps)) {
-        return false;
+    if (!buffer || !entry.format.update(caps)) return false;
+    const auto& info = entry.format.info();
+    const auto& decoder = entry.plan.current();
+
+    if (decoder.transfer == video::Transfer::System) {
+        if (!entry.staging_mapped) {
+            const auto size = static_cast<std::size_t>(entry.width) * entry.height * 4;
+            if (!CreateStagingBuffer(m_device.vma_allocator(), size, entry.staging) ||
+                entry.staging.handle.MapMemory(&entry.staging_mapped) != VK_SUCCESS)
+                return false;
+        }
+
+        const video::FrameFormat::Target target {
+            entry.pixel_format, static_cast<int>(entry.width), static_cast<int>(entry.height)
+        };
+        if (!entry.format.convert(buffer, entry.staging_mapped, target)) return false;
+        if (vmaFlushAllocation(m_device.vma_allocator(), entry.staging.handle.Allocation(),
+                               0, entry.staging.req_size) != VK_SUCCESS)
+            return false;
+        entry.uploaded();
+        return true;
     }
 
-    if (entry.transfer_path == VideoTextureTransferPath::VaMemoryBgra) {
+    if (decoder.transfer == video::Transfer::VaBgra) {
         auto imported = ImportVaDmabufRgbaImage(m_device, caps, buffer);
-        if (! imported.has_value()) imported = ExportVaMemoryRgbaImage(m_device, caps, buffer);
+        if (!imported && GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_BGRA)
+            imported = ExportVaMemoryRgbaImage(m_device, buffer);
         if (imported.has_value()) {
             const auto copy_width = std::min<uint32_t>(entry.width, imported->width);
             const auto copy_height = std::min<uint32_t>(entry.height, imported->height);
@@ -1933,10 +1235,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
             // An imported fd keeps the allocation alive but does not reserve the
             // surface in the decoder's pool. Hold the source through the copy.
             gst_buffer_replace(&entry.va_source, buffer);
-            entry.upload_pending = true;
-            entry.uploaded_sample_count++;
-            entry.eos_loop_waiting_for_sample = false;
-            entry.eos_loop_rebuild_attempted = false;
+            entry.uploaded();
             return true;
         }
 
@@ -1952,8 +1251,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
         return false;
     }
 
-    if (IsNvidiaCudaPath(entry.transfer_path) &&
-        (GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_NV12 ||
+    if ((GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_NV12 ||
          GST_VIDEO_INFO_FORMAT(&info) == GST_VIDEO_FORMAT_P010_10LE) &&
         gst_buffer_n_memory(buffer) > 0 &&
         gst_is_cuda_memory(gst_buffer_peek_memory(buffer, 0))) {
@@ -1973,10 +1271,11 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
             LOG_ERROR("video texture '%s': CUDA memory has no context", entry.key.c_str());
             return false;
         }
-        if (! CudaContextMatchesExpected(cuda_context,
-                                         entry.expected_cuda_device_id,
-                                         entry.key)) {
+        const auto* owner = entry.cuda_rgba_buffer.cuda_context;
+        if (owner ? owner != cuda_context
+                  : !video::MatchesCudaDevice(G_OBJECT(cuda_context), decoder.cuda_device)) {
             gst_video_frame_unmap(&frame);
+            LOG_ERROR("video texture '%s': CUDA context does not match renderer", entry.key.c_str());
             entry.pipeline_failed = true;
             return false;
         }
@@ -2086,19 +1385,16 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
             return false;
         }
 
-        entry.upload_pending = true;
-        entry.uploaded_sample_count++;
-        entry.eos_loop_waiting_for_sample = false;
-        entry.eos_loop_rebuild_attempted = false;
+        entry.uploaded();
         return true;
     }
 
     if (! entry.warned_unexpected_format) {
         gchar* caps_text = gst_caps_to_string(caps);
         LOG_ERROR("video texture '%s': GPU decoder path %s produced an unsupported "
-                  "sample caps='%s'; CPU upload fallback is disabled",
+                  "sample caps='%s'",
                   entry.key.c_str(),
-                  VideoTextureTransferPathName(entry.transfer_path),
+                  decoder.name(),
                   caps_text != nullptr ? caps_text : "unknown");
         if (caps_text != nullptr) g_free(caps_text);
         entry.warned_unexpected_format = true;
@@ -2138,33 +1434,30 @@ ImageSlotsRef VideoTextureCache::Acquire(std::string_view key,
     entry->height = static_cast<uint32_t>(std::max(
         1, texture.mapHeight > 0 ? texture.mapHeight
                                  : (texture.height > 0 ? texture.height : image.slots[0].height)));
-    // Most scenes have no video textures. Avoid probing the driver and scanning
-    // GStreamer plugins until the first embedded video actually needs a decoder.
-    if (m_entries.empty()) {
-        if (!gst_is_initialized()) gst_init(nullptr, nullptr);
-        ConfigureDecoderRanks(MakeDecoderSettings(m_settings));
-    }
-    const auto codec = ProbeVideoTextureCodec(entry->key, entry->encoded);
-    if (!codec) return {};
-    const auto decoder_selection =
-        SelectVideoTextureDecoder(m_device, MakeDecoderSettings(m_settings), *codec);
-    if (! decoder_selection.has_value()) {
-        LOG_ERROR("video texture '%s': no GPU decoder for codec=%s render-node=%s",
-                  entry->key.c_str(), codec->name,
-                  m_settings.render_node.empty() ? "(unresolved)" : m_settings.render_node.c_str());
+    VkPhysicalDeviceIDProperties ids { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+    VkPhysicalDeviceProperties2 props {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ids
+    };
+    m_device.gpu().GetProperties2KHR(props);
+    const video::Device device { m_settings.render_node.c_str(), ids.deviceUUID,
+                                 m_settings.decoder_route == VideoTextureDecoderRoute::Nvidia,
+                                 SupportsVaDmabufImport(m_device) };
+    entry->plan = video::PlanPlayback(std::span<const uint8_t>(entry->encoded), device);
+    if (!entry->plan) {
+        LOG_ERROR("video texture '%s': no decoder for %s on %s", entry->key.c_str(),
+                  entry->plan.codec.c_str(), device.render_node);
         return {};
     }
-    entry->transfer_path = decoder_selection->path;
-    entry->parser_factory = codec->parser;
-    entry->decoder_factory = decoder_selection->decoder_factory;
-    entry->postproc_factory = decoder_selection->postproc_factory;
-    entry->expected_cuda_device_id = decoder_selection->expected_cuda_device_id;
 
+    // The texture survives decoder restarts. If VA import fails at preroll,
+    // software conversion must preserve the original channel order.
+    const bool bgra = entry->plan.current().transfer == video::Transfer::VaBgra;
+    entry->pixel_format = bgra ? GST_VIDEO_FORMAT_BGRA : GST_VIDEO_FORMAT_RGBA;
     if (auto opt = CreateVideoImage(m_device,
                                     entry->width,
                                     entry->height,
                                     texture.sample,
-                                    TargetImageFormatForTransferPath(entry->transfer_path),
+                                    bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM,
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         opt.has_value()) {
         entry->image = std::move(opt.value());
@@ -2393,9 +1686,9 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
         // The first draw already records all texture uploads before sampling.
         // Transition here so acquiring a video needs no separate queue submit
         // or device-wide wait. A stopped video starts with transparent pixels.
-        const bool use_cuda_rgba = entry.upload_pending && IsNvidiaCudaPath(entry.transfer_path);
-        const bool use_va_dmabuf = entry.upload_pending &&
-                                    entry.transfer_path == VideoTextureTransferPath::VaMemoryBgra;
+        const auto transfer = entry.plan.current().transfer;
+        const bool use_cuda_rgba = entry.upload_pending && transfer == video::Transfer::CudaYuv420;
+        const bool use_va_dmabuf = entry.upload_pending && transfer == video::Transfer::VaBgra;
 
         if (use_cuda_rgba) {
             VkBufferMemoryBarrier cuda_to_transfer {
@@ -2515,7 +1808,7 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                 .imageExtent = VkExtent3D { entry.width, entry.height, 1 },
             };
             VkBufferImageCopy copy_regions[] { copy };
-            cmd.CopyBufferToImage(entry.cuda_rgba_buffer.buffer,
+            cmd.CopyBufferToImage(use_cuda_rgba ? entry.cuda_rgba_buffer.buffer : *entry.staging.handle,
                                   *entry.image.handle,
                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                   copy_regions);
@@ -2570,6 +1863,7 @@ std::size_t VideoTextureCache::GetTrackedBytes() const {
     for (const auto& entry : m_entries) {
         if (! entry) continue;
         if (entry->image.handle) total += static_cast<std::size_t>(entry->image.handle.AllocationSize());
+        if (entry->staging.handle) total += entry->staging.handle.AllocationSize();
         if (entry->cuda_rgba_buffer.buffer != VK_NULL_HANDLE) {
             total += static_cast<std::size_t>(entry->cuda_rgba_buffer.size);
         }
