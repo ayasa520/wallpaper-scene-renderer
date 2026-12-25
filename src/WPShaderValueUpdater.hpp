@@ -11,6 +11,7 @@
 #include "Core/Core.hpp"
 #include "Interface/IShaderValueUpdater.h"
 #include "Core/MapSet.hpp"
+#include "SkinningShaderContract.hpp"
 #include "SpriteAnimation.hpp"
 #include "WPPuppet.hpp"
 #include "Scene/SceneLight.hpp"
@@ -273,6 +274,7 @@ private:
 
     uint64_t                     m_puppet_frame_serial { 0 };
     WPTransformCache              m_frameTransforms;
+    SkinningUniformPacker         m_skinningUniform;
     Map<void*, WPShaderValueData> m_nodeDataMap;
     Map<void*, WPUniformInfo>     m_nodeUniformInfoMap;
 };

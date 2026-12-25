@@ -1,5 +1,7 @@
 #pragma once
 
+#include "SkinningShaderContract.hpp"
+
 #include "VulkanPass.hpp"
 
 #include "Scene/Scene.h"
@@ -105,6 +107,7 @@ private:
     VkExtent2D         m_fb_extent {};
     std::vector<CasterMesh> m_casters;
     std::vector<DrawItem>   m_draws;
+    SkinningUniformPacker   m_skinningUniform;
 };
 
 } // namespace vulkan

@@ -9,7 +9,6 @@
 #include "Scene/ShadowAtlas.hpp"
 #include "Scene/SceneMaterial.h"
 #include "Scene/SceneMesh.h"
-#include "SkinningShaderContract.hpp"
 #include "SpecTexs.hpp"
 #include "Utils/Logging.h"
 #include "Vulkan/Shader.hpp"
@@ -660,11 +659,10 @@ void ShadowAtlasPass::updateBeforeUpload() {
                               offset);
         if (caster.bone_count == 0) continue;
 
-        auto packed_pose = wallpaper::PackDxcRowVectorSkinningUniform(caster.skinning_pose);
+        const auto packed_pose = m_skinningUniform.Pack(caster.skinning_pose);
         m_dyn_buf->writeToBuf(
             m_ubo_buf,
-            { reinterpret_cast<uint8_t*>(packed_pose.data()),
-              packed_pose.size() * sizeof(float) },
+            { reinterpret_cast<const uint8_t*>(packed_pose.data()), packed_pose.size_bytes() },
             offset + static_cast<size_t>(kShadowMvpBytes));
     }
 }

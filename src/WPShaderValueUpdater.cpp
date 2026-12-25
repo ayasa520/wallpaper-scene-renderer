@@ -1,6 +1,5 @@
 #include "WPShaderValueUpdater.hpp"
 #include "WPNodeTransformResolver.hpp"
-#include "SkinningShaderContract.hpp"
 #include "Eigen/src/Core/Matrix.h"
 #include "Eigen/src/Geometry/Transform.h"
 #include "Scene/Scene.h"
@@ -210,6 +209,36 @@ bool IsModelMaterial(const SceneDraw& draw) {
     auto* mesh = draw.Mesh();
     const auto* material = mesh != nullptr ? mesh->Material() : nullptr;
     return material != nullptr && material->modelRenderState.has_value();
+}
+
+// The vertex shader reads the scale and count in slot zero, then up to
+// eleven targets. Equal weights retain their original chunk order.
+struct MorphUniforms {
+    std::array<float, 12> weights {};
+    std::array<uint32_t, 12> offsets {};
+};
+
+MorphUniforms PackMorphUniforms(std::span<const float> values, float scale, uint32_t vertex_count) {
+    MorphUniforms result;
+    auto& [weights, offsets] = result;
+    weights[0] = scale;
+    size_t count = 0;
+    const auto limit = weights.size() - 1;
+    for (size_t target = 0; target < values.size(); ++target) {
+        const auto weight = values[target];
+        if (weight == 0.0f || (count == limit && weight <= weights.back())) continue;
+        count = std::min(count + 1, limit);
+        size_t slot = count;
+        while (slot > 1 && weight > weights[slot - 1]) {
+            weights[slot] = weights[slot - 1];
+            offsets[slot] = offsets[slot - 1];
+            --slot;
+        }
+        weights[slot] = weight;
+        offsets[slot] = static_cast<uint32_t>(target) * vertex_count;
+    }
+    offsets[0] = static_cast<uint32_t>(count);
+    return result;
 }
 
 std::array<float, 16> ToDxcCBufferMatrixUniform(const Matrix4d& matrix) {
@@ -618,38 +647,19 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
             // has a pose serial. No draw is submitted at that boundary; the first PrepareFrame()
             // selects the snapshot before upload. Enforce serial equality once frames have begun.
             assert(m_puppet_frame_serial == 0 || pose.frame_serial == m_puppet_frame_serial);
-            if (info.has_BONES) updateOp(G_BONES, PackDxcRowVectorSkinningUniform(pose.skinning));
+            if (info.has_BONES) updateOp(G_BONES, m_skinningUniform.Pack(pose.skinning));
             // Keep scalar values dense here. The shared Vulkan uniform writer scatters scalar
             // arrays using the reflected member stride, just as it does for audio spectra.
             if (info.has_BONES_ALPHA) updateOp(G_BONES_ALPHA, pose.opacity);
             if (info.has_MORPH && pose_data->morph_chunk_index.has_value()) {
                 const size_t index = *pose_data->morph_chunk_index;
                 const auto& chunk = pose_data->puppet_layer.Puppet()->morph_chunks[index];
-                // Slot zero carries scale/count; the stock vertex contract has eleven target
-                // slots. Rank live weights per chunk and clear unused slots on every upload.
-                constexpr size_t kMorphUniformSlots = 12;
-                std::array<float, kMorphUniformSlots> weights {};
-                std::array<uint32_t, kMorphUniformSlots> offsets {};
-                weights[0] = chunk.scale;
-                if (index < pose.morph_weights.size()) {
-                    const auto& values = pose.morph_weights[index];
-                    std::vector<size_t> selected;
-                    for (size_t target = 0; target < values.size(); ++target) {
-                        if (values[target] != 0.0f) selected.push_back(target);
-                    }
-                    std::stable_sort(selected.begin(), selected.end(), [&](size_t a, size_t b) {
-                        return values[a] > values[b];
-                    });
-                    const size_t count = std::min(selected.size(), kMorphUniformSlots - 1);
-                    offsets[0] = static_cast<uint32_t>(count);
-                    for (size_t slot = 0; slot < count; ++slot) {
-                        offsets[slot + 1] = static_cast<uint32_t>(selected[slot]) * chunk.vertex_count;
-                        weights[slot + 1] = values[selected[slot]];
-                    }
-                }
-                updateOp("g_MorphWeights", weights);
+                const std::span<const float> values = index < pose.morph_weights.size()
+                    ? std::span<const float>(pose.morph_weights[index]) : std::span<const float> {};
+                const auto morph = PackMorphUniforms(values, chunk.scale, chunk.vertex_count);
+                updateOp("g_MorphWeights", morph.weights);
                 // Preserve the shader's unsigned offsets bit for bit in the float upload lanes.
-                updateOp("g_MorphOffsets", std::bit_cast<decltype(weights)>(offsets));
+                updateOp("g_MorphOffsets", std::bit_cast<decltype(morph.weights)>(morph.offsets));
             }
             const char* trace_layer = wallpaper::diagnostics::Options().transform_layer;
             if (draw.Phase() != nullptr && trace_layer != nullptr &&
