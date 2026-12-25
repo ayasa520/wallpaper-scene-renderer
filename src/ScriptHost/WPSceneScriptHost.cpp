@@ -2610,18 +2610,16 @@ void EnsureTextureAnimationStatesForNode(WPSceneScriptHost::Opaque* opaque, Scen
     }
 
     auto&       states   = opaque->texture_states[node];
+    const auto& textures = opaque->scene->textures;
     const auto& material = *node->Mesh()->Material();
     for (usize slot = 0; slot < material.textures.size(); slot++) {
         const auto& name = material.Texture(slot);
-        if (name.empty() || !opaque->scene->textures.contains(name)) {
+        const auto it = name.empty() ? textures.end() : textures.find(name);
+        if (it == textures.end() || !it->second.isSprite) {
             states.erase(slot);
             continue;
         }
-        const auto& texture = opaque->scene->textures.at(name);
-        if (! texture.isSprite) {
-            states.erase(slot);
-            continue;
-        }
+        const auto& texture = it->second;
         const auto previous = states.find(slot);
         if (previous != states.end() && previous->second.shared == texture.spritePlayback) continue;
         states[slot] = TextureAnimationState {
@@ -10144,6 +10142,8 @@ void WPSceneScriptHost::ResizeScreen(int32_t width, int32_t height) {
 
 void WPSceneScriptHost::ApplyTextureAnimations(SceneNode* node, sprite_map_t& sprites,
                                                double frame_time) {
+    if (sprites.empty()) return;
+
     // Resolve every sprite consumer, including owners without property scripts, against
     // the scene texture's live shared clock. Rebinding a texture changes that identity.
     // Shared clocks already advanced at the scene boundary; detached clocks advance
