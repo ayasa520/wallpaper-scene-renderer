@@ -30,7 +30,9 @@
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 using namespace wallpaper;
 using namespace wallpaper::vulkan;
@@ -163,6 +165,27 @@ DONE:
 }
 )ptx";
 #endif
+
+std::string FindRenderNode(const Device& device) {
+    if (!device.supportExt(VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME)) return {};
+
+    VkPhysicalDeviceDrmPropertiesEXT drm {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
+    };
+    VkPhysicalDeviceProperties2 props {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &drm
+    };
+    device.gpu().GetProperties2(props);
+    if (!drm.hasRender) return {};
+
+    drmDevicePtr adapter = nullptr;
+    if (drmGetDeviceFromDevId(makedev(drm.renderMajor, drm.renderMinor), 0, &adapter) != 0)
+        return {};
+    std::string node;
+    if (adapter->available_nodes & (1 << DRM_NODE_RENDER)) node = adapter->nodes[DRM_NODE_RENDER];
+    drmFreeDevice(&adapter);
+    return node;
+}
 
 bool SupportsVaDmabufImport(const Device& device) {
     return device.supportExt(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
@@ -681,7 +704,9 @@ struct VideoTextureCache::Entry {
 };
 
 VideoTextureCache::VideoTextureCache(const Device& device, std::string_view render_node)
-    : m_device(device), m_render_node(render_node) {}
+    : m_device(device) {
+    if (!render_node.empty()) m_render_node.emplace(render_node);
+}
 
 VideoTextureCache::~VideoTextureCache() = default;
 
@@ -1132,8 +1157,11 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
     entry->height = static_cast<uint32_t>(std::max(
         1, texture.mapHeight > 0 ? texture.mapHeight
                                  : (texture.height > 0 ? texture.height : slot.height)));
+    // Device identity is stable for the cache lifetime. Cache an unavailable
+    // node too, so a software-only player probes at most once across textures.
+    if (!m_render_node) m_render_node = FindRenderNode(m_device);
     const video::Device device {
-        .render_node = m_render_node.c_str(),
+        .render_node = m_render_node->c_str(),
         .uuid = m_device.uuid(),
         .vendor_id = m_device.properties().vendorID,
         .export_memory_fd = m_device.supportsMemoryFdExport(),

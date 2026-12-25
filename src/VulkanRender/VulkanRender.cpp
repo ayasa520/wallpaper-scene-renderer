@@ -292,6 +292,8 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
     // Windowed presentation only needs the swapchain. Keep memory FD
     // interop available for embedded video when the driver provides it.
     device_exts.push_back({ info.offscreen, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME });
+    if (info.render_node.empty())
+        device_exts.push_back({ false, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME });
     if (! info.offscreen) {
         std::transform(info.surface_info.instanceExts.begin(),
                        info.surface_info.instanceExts.end(),

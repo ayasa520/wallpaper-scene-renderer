@@ -5,6 +5,7 @@
 #include "Scene/SceneTexture.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -69,7 +70,7 @@ private:
     bool         uploadSample(Entry&, ::GstSample*);
 
     const Device& m_device;
-    std::string m_render_node;
+    std::optional<std::string> m_render_node;
     std::vector<std::unique_ptr<Entry>> m_entries;
     bool m_globally_paused { false };
     // Keep completion identities unique across decoder retirement and recreation within this

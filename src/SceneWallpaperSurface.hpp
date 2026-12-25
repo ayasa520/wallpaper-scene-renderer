@@ -39,13 +39,8 @@ struct RenderInitInfo {
     std::span<const std::uint8_t> uuid;
     std::span<const std::uint8_t> driver_uuid;
     VulkanDevicePreference   device_preference { VulkanDevicePreference::Default };
-    /*
-     * DRM render node of the device selected via `uuid` (e.g.
-     * "/dev/dri/renderD129"). Scene video textures use this as a runtime proof:
-     * a VA decoder/postproc factory is accepted only when its readable
-     * "device-path" property exactly matches this node. An unresolved
-     * node disables VA import and leaves software decoding available.
-     */
+    // A host may supply the DRM node corresponding to uuid. Standalone
+    // players resolve it from the selected GPU when a video first needs it.
     std::string                   render_node;
     TexTiling                     offscreen_tiling { TexTiling::OPTIMAL };
     uint32_t                      export_drm_fourcc { 0 };
