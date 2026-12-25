@@ -6,7 +6,6 @@
 #include <cassert>
 #include <string_view>
 #include <span>
-#include <functional>
 #include "Core/Literals.hpp"
 #include "Utils/Logging.h"
 #include "Core/MapSet.hpp"
@@ -25,20 +24,11 @@ struct Extension {
 
 using InstanceLayer = Extension;
 
-using CheckGpuOp = std::function<bool(vvk::PhysicalDevice)>;
-
-enum class PhysicalDevicePreference {
-    Default,
-    PreferIntegrated,
-    PreferDiscrete,
-};
-
 constexpr std::string_view VALIDATION_LAYER_NAME = "VK_LAYER_KHRONOS_validation";
 
 constexpr uint32_t    WP_VULKAN_VERSION { VK_API_VERSION_1_1 };
 constexpr const char* WP_APPLICATION_NAME { "scene render" };
 
-class Device;
 class Instance {
 public:
     Instance()  = default;
@@ -48,13 +38,9 @@ public:
     void Abandon();
 
     static bool Create(Instance&, std::span<const Extension>, std::span<const InstanceLayer>);
-    bool ChoosePhysicalDevice(const CheckGpuOp&             checkgpu,
-                              std::span<const std::uint8_t> uuid = {},
-                              PhysicalDevicePreference preference = PhysicalDevicePreference::Default);
 
-    const vvk::Instance&       inst() const;
-    const vvk::PhysicalDevice& gpu() const;
-    const vvk::SurfaceKHR&     surface() const;
+    const vvk::Instance&   inst() const;
+    const vvk::SurfaceKHR& surface() const;
 
     bool offscreen() const;
     void setSurface(VkSurfaceKHR);
@@ -67,7 +53,6 @@ private:
     vvk::Instance         m_vinst;
 
     vvk::DebugUtilsMessenger m_debug_utils;
-    vvk::PhysicalDevice      m_gpu {};
 
     vvk::SurfaceKHR  m_surface {};
     Set<std::string> m_extensions;

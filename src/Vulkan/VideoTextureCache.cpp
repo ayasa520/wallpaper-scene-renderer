@@ -1139,12 +1139,7 @@ ImageSlotsRef VideoTextureCache::Acquire(std::string_view key,
     entry->height = static_cast<uint32_t>(std::max(
         1, texture.mapHeight > 0 ? texture.mapHeight
                                  : (texture.height > 0 ? texture.height : image.slots[0].height)));
-    VkPhysicalDeviceIDProperties ids { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
-    VkPhysicalDeviceProperties2 props {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ids
-    };
-    m_device.gpu().GetProperties2(props);
-    const video::Device device { m_settings.render_node.c_str(), ids.deviceUUID,
+    const video::Device device { m_settings.render_node.c_str(), m_device.uuid(),
                                  m_settings.decoder_route == VideoTextureDecoderRoute::Nvidia,
                                  SupportsVaDmabufImport(m_device) };
     entry->plan = video::PlanPlayback(std::span<const uint8_t>(entry->encoded), device);

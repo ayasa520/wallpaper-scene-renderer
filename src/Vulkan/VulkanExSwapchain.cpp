@@ -133,7 +133,7 @@ std::optional<std::array<VulkanExHandle, 3>> CreateExHandles(
         ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     const VkMemoryPropertyFlags forbidden =
-        host && gpu.GetProperties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+        host && device.properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
             ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0;
     const auto memory = gpu.GetMemoryProperties().memoryProperties;
 

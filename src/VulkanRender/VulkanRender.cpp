@@ -322,20 +322,16 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
         m_with_surface = true;
     }
     {
-        auto surface   = *m_instance.surface();
-        auto check_gpu = [&device_exts, surface](const vvk::PhysicalDevice& gpu) {
-            return Device::CheckGPU(gpu, device_exts, surface);
+        DeviceRequest request {
+            .extensions = device_exts,
+            .uuid = info.uuid,
+            .driver_uuid = info.driver_uuid,
         };
-        const auto preference =
-            info.device_preference == wallpaper::VulkanDevicePreference::PreferIntegrated
-                ? PhysicalDevicePreference::PreferIntegrated
-                : (info.device_preference == wallpaper::VulkanDevicePreference::PreferDiscrete
-                       ? PhysicalDevicePreference::PreferDiscrete
-                       : PhysicalDevicePreference::Default);
-        if (! m_instance.ChoosePhysicalDevice(check_gpu, info.uuid, preference)) return false;
-    }
+        if (info.device_preference == wallpaper::VulkanDevicePreference::PreferIntegrated)
+            request.preferred = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        else if (info.device_preference == wallpaper::VulkanDevicePreference::PreferDiscrete)
+            request.preferred = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 
-    {
         m_device = std::make_unique<Device>();
         const VideoTextureDecoderSettings video_texture_settings {
             .decoder_route =
@@ -344,7 +340,7 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
                     : VideoTextureDecoderRoute::Nvidia,
             .render_node = info.render_node,
         };
-        if (! Device::Create(m_instance, device_exts, extent, *m_device, video_texture_settings)) {
+        if (! Device::Create(m_instance, request, extent, *m_device, video_texture_settings)) {
             LOG_ERROR("init vulkan device failed");
             return false;
         }
@@ -354,7 +350,7 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
         if (info.ex_swapchain_factory) {
             const RenderInitInfo::ExSwapchainHandles handles {
                 .instance = *m_instance.inst(),
-                .physical_device = *m_instance.gpu(),
+                .physical_device = *m_device->gpu(),
                 .device = *m_device->handle(),
                 .graphics_queue = *m_device->graphics_queue().handle,
                 .graphics_queue_family = m_device->graphics_queue().family_index,
@@ -651,7 +647,7 @@ void VulkanRender::Impl::drawFrame(Scene& scene) {
 }
 
 void VulkanRender::Impl::setPaused(bool paused) {
-    if (m_device == nullptr) return;
+    if (!m_inited) return;
     m_device->video_tex_cache().SetGlobalPaused(paused);
 }
 

@@ -1,6 +1,6 @@
 #include "Instance.hpp"
-#include "Device.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -116,82 +116,8 @@ void EnumateLayers(wallpaper::Set<std::string>& set, const vvk::InstanceDispatch
 }
 } // namespace
 
-bool Instance::ChoosePhysicalDevice(const CheckGpuOp&             checkgpu,
-                                    std::span<const std::uint8_t> uuid,
-                                    PhysicalDevicePreference      preference) {
-    auto deviceList = m_vinst.EnumeratePhysicalDevices();
-
-    VkInstanceCreateInfo crea;
-    auto                 logGpu = [](const VkPhysicalDeviceProperties& props) {
-        LOG_INFO("vulkan device: %s", props.deviceName);
-    };
-
-    vvk::PhysicalDevice        final_gpu;
-    VkPhysicalDeviceProperties final_props;
-
-    auto preferenceMatches = [](VkPhysicalDeviceType type, PhysicalDevicePreference preference) {
-        switch (preference) {
-        case PhysicalDevicePreference::PreferIntegrated:
-            return type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-        case PhysicalDevicePreference::PreferDiscrete:
-            return type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-        case PhysicalDevicePreference::Default:
-            return true;
-        }
-        return true;
-    };
-
-    std::vector<std::pair<vvk::PhysicalDevice, VkPhysicalDeviceProperties>> candidates;
-    for (const auto& d : deviceList) {
-        VkPhysicalDeviceIDProperties device_id_props {
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, .pNext = NULL
-        };
-        VkPhysicalDeviceProperties2 props2 { .sType =
-                                                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-                                             .pNext = &device_id_props };
-        d.GetProperties2(props2);
-        auto& props = props2.properties;
-        if (uuid.size() > 0) {
-            decltype(uuid) device_uuid { device_id_props.deviceUUID };
-            if (std::equal(uuid.begin(), uuid.end(), device_uuid.begin(), device_uuid.end())) {
-                /*
-                for(const auto& p:device_uuid) {
-                    printf("%02x ", p);
-                }
-                */
-                final_props = props;
-                final_gpu   = d;
-                break;
-            }
-        } else {
-            if (checkgpu(d)) {
-                candidates.emplace_back(d, props);
-            }
-        }
-    }
-    if (! final_gpu && ! candidates.empty()) {
-        auto preferred =
-            std::find_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
-                return preferenceMatches(candidate.second.deviceType, preference);
-            });
-        if (preferred == candidates.end())
-            preferred = candidates.begin();
-        final_gpu = preferred->first;
-        final_props = preferred->second;
-    }
-    if (final_gpu) {
-        logGpu(final_props);
-        m_gpu = final_gpu;
-        return true;
-    } else {
-        LOG_ERROR("failed to find GPU with vulkan support");
-        return false;
-    }
-}
-
-const vvk::Instance&       Instance::inst() const { return m_vinst; };
-const vvk::PhysicalDevice& Instance::gpu() const { return m_gpu; }
-const vvk::SurfaceKHR&     Instance::surface() const { return m_surface; }
+const vvk::Instance&   Instance::inst() const { return m_vinst; }
+const vvk::SurfaceKHR& Instance::surface() const { return m_surface; }
 
 bool Instance::offscreen() const { return ! m_surface; }
 
@@ -281,15 +207,5 @@ bool Instance::Create(Instance& inst, std::span<const Extension> instExts,
     inst.m_debug_utils = SetupDebugCallback(inst.m_vinst);
 #endif
 
-    // VK_CHECK_RESULT_ACT(return false, CreatInstance(&inst.m_inst, exts_vec, layers_vec));
-    // VK_CHECK_RESULT_ACT(return false, setupDebugCallback(&inst.m_inst, inst.m_debug_utils));
-    /*
-    if(!ChoosePhysicalDevice(inst.m_inst, inst.m_gpu, checkgpu, uuid)) {
-        if(uuid.size() > 0) {
-            // to do
-        }
-        return false;
-    }
-    */
     return true;
 }

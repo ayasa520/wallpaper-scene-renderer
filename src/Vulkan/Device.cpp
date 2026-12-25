@@ -4,6 +4,7 @@
 #include "GraphicsPipeline.hpp"
 #include "VideoTextureCache.hpp"
 
+#include <algorithm>
 #include <array>
 
 using namespace wallpaper::vulkan;
@@ -11,159 +12,137 @@ using namespace wallpaper::vulkan;
 namespace
 {
 
-void EnumateDeviceExts(const vvk::PhysicalDevice& gpu, wallpaper::Set<std::string>& set) {
-    std::vector<VkExtensionProperties> properties;
-    VVK_CHECK_VOID_RE(gpu.EnumerateDeviceExtensionProperties(properties));
-    for (auto& ext : properties) {
-        set.insert(ext.extensionName);
+struct QueueFamilies {
+    uint32_t graphics;
+    uint32_t present;
+};
+
+std::optional<QueueFamilies> FindQueues(const vvk::PhysicalDevice& gpu, VkSurfaceKHR surface) {
+    const auto families = gpu.GetQueueFamilyProperties();
+    std::optional<uint32_t> graphics, present;
+    for (uint32_t i = 0; i < families.size(); ++i) {
+        const bool can_draw = families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT;
+        if (can_draw && !graphics) graphics = i;
+
+        bool can_present = false;
+        if (surface && gpu.GetSurfaceSupportKHR(i, surface, can_present) != VK_SUCCESS)
+            return std::nullopt;
+        if (can_draw && (!surface || can_present)) return QueueFamilies { i, i };
+        if (can_present && !present) present = i;
     }
-    // Vulkan 1.1 needs the image-format-list dependency to enable DRM
-    // modifiers. Linear exports remain usable without either extension.
-    if (!set.contains(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME))
-        set.erase(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
-    if (!set.contains(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME))
-        set.erase(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+    if (graphics && present) return QueueFamilies { *graphics, *present };
+    return std::nullopt;
 }
 
-} // namespace
-
-bool Device::CheckGPU(vvk::PhysicalDevice gpu, std::span<const Extension> exts, VkSurfaceKHR surface) {
-    std::vector<VkDeviceQueueCreateInfo> queues;
-    auto                                 props = gpu.GetQueueFamilyProperties();
-    auto                                 gpu_props = gpu.GetProperties();
-
-    // check queue
-    bool has_graphics_queue { false };
-    bool has_present_queue { false };
-    uint index { 0 };
-    for (auto& prop : props) {
-        if (prop.queueFlags & VK_QUEUE_GRAPHICS_BIT) has_graphics_queue = true;
-        if (surface) {
-            bool ok { false };
-            VVK_CHECK(gpu.GetSurfaceSupportKHR(index, surface, ok));
-            if (ok) has_present_queue = true;
-        }
-        index++;
-    };
-    if (! has_graphics_queue) {
-        LOG_INFO("reject vulkan device \"%s\": missing graphics queue", gpu_props.deviceName);
-        return false;
-    }
-    if (surface && ! has_present_queue) {
-        LOG_INFO("reject vulkan device \"%s\": missing present queue", gpu_props.deviceName);
-        return false;
+bool SelectExtensions(const vvk::PhysicalDevice& gpu, std::span<const Extension> requested,
+                      wallpaper::Set<std::string>& enabled) {
+    std::vector<VkExtensionProperties> available;
+    VVK_CHECK_BOOL_RE(gpu.EnumerateDeviceExtensionProperties(available));
+    for (const auto& ext : requested) {
+        if (std::ranges::any_of(available, [&](const auto& p) { return ext.name == p.extensionName; }))
+            enabled.emplace(ext.name);
     }
 
-    // check exts
-    Set<std::string> extensions;
-    EnumateDeviceExts(gpu, extensions);
-    for (auto& ext : exts) {
-        if (ext.required) {
-            if (! exists(extensions, ext.name)) {
-                LOG_INFO("reject vulkan device \"%s\": missing extension %s",
-                         gpu_props.deviceName,
-                         ext.name.data());
-                return false;
-            }
+    // Vulkan 1.1 needs the dependencies enabled on the logical device.
+    // Unsupported optional pairs fall back to linear images or single sampling.
+    if (!enabled.contains(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME))
+        enabled.erase(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+    if (!enabled.contains(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME))
+        enabled.erase(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
+
+    for (const auto& ext : requested) {
+        if (ext.required && !enabled.contains(ext.name)) {
+            LOG_INFO("missing Vulkan device extension %s", ext.name.data());
+            return false;
         }
     }
     return true;
 }
 
-std::vector<VkDeviceQueueCreateInfo> Device::ChooseDeviceQueue(VkSurfaceKHR surface) {
-    std::vector<VkDeviceQueueCreateInfo> queues;
+} // namespace
 
-    auto props = m_gpu.GetQueueFamilyProperties();
+bool Device::SelectPhysicalDevice(const Instance& inst, const DeviceRequest& request) {
+    for (const auto& gpu : inst.inst().EnumeratePhysicalDevices()) {
+        VkPhysicalDeviceIDProperties id { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+        VkPhysicalDeviceProperties2 props {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id
+        };
+        gpu.GetProperties2(props);
+        if (!request.uuid.empty() && !std::ranges::equal(request.uuid, id.deviceUUID)) continue;
+        if (!request.driver_uuid.empty() && !std::ranges::equal(request.driver_uuid, id.driverUUID))
+            continue;
 
-    std::vector<uint32_t> graphic_indexs, present_indexs;
-    uint32_t              index = 0;
-    for (auto& prop : props) {
-        if (prop.queueFlags & VK_QUEUE_GRAPHICS_BIT) graphic_indexs.push_back(index);
-        index++;
-    };
-    m_graphics_queue.family_index           = graphic_indexs.front();
-    const static float defaultQueuePriority = 0.0f;
-    {
-        VkDeviceQueueCreateInfo info {
-            .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            .queueFamilyIndex = m_graphics_queue.family_index,
-            .queueCount       = 1,
-            .pQueuePriorities = &defaultQueuePriority,
-        };
-        queues.push_back(info);
-    }
-    m_present_queue.family_index = graphic_indexs.front();
-    if (surface) {
-        index = 0;
-        for (auto& prop : props) {
-            bool ok { false };
-            VVK_CHECK(m_gpu.GetSurfaceSupportKHR(index, surface, ok))
-            if (ok) present_indexs.push_back(index);
-            index++;
-        };
-        if (present_indexs.empty()) {
-            LOG_ERROR("not find present queue");
-        } else if (graphic_indexs.front() != present_indexs.front()) {
-            m_present_queue.family_index = present_indexs.front();
-            VkDeviceQueueCreateInfo info {
-                .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-                .queueFamilyIndex = m_present_queue.family_index,
-                .queueCount       = 1,
-                .pQueuePriorities = &defaultQueuePriority,
-            };
-            queues.push_back(info);
+        // Keep the first usable fallback. Only a preferred device can replace
+        // it, and even a caller-specified GPU must have usable queues and extensions.
+        const bool preferred = !request.preferred || props.properties.deviceType == *request.preferred;
+        if (m_gpu && !preferred) continue;
+
+        const auto queues = FindQueues(gpu, *inst.surface());
+        if (!queues) {
+            LOG_INFO("no suitable Vulkan queues on %s", props.properties.deviceName);
+            continue;
         }
+        Set<std::string> extensions;
+        if (!SelectExtensions(gpu, request.extensions, extensions)) continue;
+
+        m_gpu = gpu;
+        m_properties = props.properties;
+        m_uuid = std::to_array(id.deviceUUID);
+        m_graphics_queue.family_index = queues->graphics;
+        m_present_queue.family_index = queues->present;
+        m_extensions = std::move(extensions);
+        if (preferred || !request.uuid.empty()) break;
     }
-    return queues;
+
+    if (!m_gpu) {
+        LOG_ERROR("no compatible Vulkan device matches the requested GPU and driver");
+        return false;
+    }
+    LOG_INFO("vulkan device: %s", m_properties.deviceName);
+    return true;
 }
 
 bool Device::Create(Instance& inst,
-                    std::span<const Extension> exts,
+                    const DeviceRequest& request,
                     VkExtent2D extent,
                     Device& device,
                     VideoTextureDecoderSettings video_texture_settings) {
-    device.dld      = vvk::DeviceDispatch { inst.inst().Dispatch() };
-    device.m_gpu    = inst.gpu();
-    device.m_limits = inst.gpu().GetProperties().limits;
+    if (!device.SelectPhysicalDevice(inst, request)) return false;
+    device.dld = vvk::DeviceDispatch { inst.inst().Dispatch() };
     device.set_out_extent(extent);
 
-    Set<std::string> tested_exts;
-    {
-        EnumateDeviceExts(inst.gpu(), device.m_extensions);
-        for (auto& ext : exts) {
-            bool ok = device.supportExt(ext.name);
-            if (ok) tested_exts.insert(std::string(ext.name));
-            if (ext.required && ! ok) {
-                LOG_ERROR("required vulkan device extension \"%s\" is not supported",
-                          ext.name.data());
-                return false;
-            }
-        }
-    }
-    std::vector<const char*> tested_exts_c { tested_exts.size() };
-    std::transform(
-        tested_exts.begin(), tested_exts.end(), tested_exts_c.begin(), [](const auto& s) {
-            return s.c_str();
-        });
-    bool rq_surface = ! inst.offscreen();
-    const auto supported_features = inst.gpu().GetFeatures();
+    const float priority = 0.0f;
+    const auto queue_info = [&](uint32_t family) {
+        return VkDeviceQueueCreateInfo {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = family,
+            .queueCount = 1,
+            .pQueuePriorities = &priority,
+        };
+    };
+    const auto graphics = device.m_graphics_queue.family_index;
+    const auto present = device.m_present_queue.family_index;
+    const std::array queues { queue_info(graphics), queue_info(present) };
+
+    std::vector<const char*> extensions;
+    extensions.reserve(device.m_extensions.size());
+    for (const auto& name : device.m_extensions) extensions.push_back(name.c_str());
+
+    const auto supported_features = device.m_gpu.GetFeatures();
     device.m_features.geometryShader = supported_features.geometryShader;
     device.m_features.samplerAnisotropy = supported_features.samplerAnisotropy;
     VVK_CHECK_BOOL_RE(vvk::Device::Create(device.m_device,
                                           *device.m_gpu,
-                                          device.ChooseDeviceQueue(*inst.surface()),
-                                          tested_exts_c,
+                                          { queues.data(), graphics == present ? 1u : 2u },
+                                          extensions,
                                           &device.m_features,
                                           nullptr,
                                           device.dld));
 
-    // VK_CHECK_RESULT_BOOL_RE(CreateDevice(inst, device.ChooseDeviceQueue(inst.surface()),
-    // tested_exts_c, &device.m_device));
+    device.m_graphics_queue.handle = device.m_device.GetQueue(graphics);
+    device.m_present_queue.handle  = device.m_device.GetQueue(present);
 
-    device.m_graphics_queue.handle = device.m_device.GetQueue(device.m_graphics_queue.family_index);
-    device.m_present_queue.handle  = device.m_device.GetQueue(device.m_present_queue.family_index);
-
-    if (rq_surface) {
+    if (!inst.offscreen()) {
         if (! Swapchain::Create(device, *inst.surface(), extent, device.m_swapchain)) {
             LOG_ERROR("create swapchain failed");
             return false;

@@ -1,4 +1,7 @@
 #pragma once
+#include <array>
+#include <optional>
+
 #include "Instance.hpp"
 #include "Swapchain.hpp"
 #include "vk_mem_alloc.h"
@@ -11,18 +14,23 @@ namespace wallpaper
 namespace vulkan
 {
 
-class PipelineParameters;
+struct DeviceRequest {
+    std::span<const Extension> extensions;
+    std::span<const std::uint8_t> uuid;
+    std::span<const std::uint8_t> driver_uuid;
+    std::optional<VkPhysicalDeviceType> preferred {};
+};
+
 class Device : NoCopy, NoMove {
 public:
     Device();
     ~Device();
 
     static bool Create(Instance&,
-                       std::span<const Extension> exts,
+                       const DeviceRequest& request,
                        VkExtent2D extent,
                        Device&,
                        VideoTextureDecoderSettings video_texture_settings = {});
-    static bool CheckGPU(vvk::PhysicalDevice gpu, std::span<const Extension> exts, VkSurfaceKHR surface);
 
     void Destroy();
 
@@ -32,7 +40,9 @@ public:
     const auto& handle() const { return m_device; }
     const auto& gpu() const { return m_gpu; }
     const auto& features() const { return m_features; }
-    const auto& limits() const { return m_limits; }
+    const auto& properties() const { return m_properties; }
+    const auto& limits() const { return m_properties.limits; }
+    const auto& uuid() const { return m_uuid; }
     const auto& vma_allocator() const { return *m_allocator; }
     const auto& cmd_pool() const { return m_command_pool; }
     const auto& swapchain() const { return m_swapchain; }
@@ -47,7 +57,7 @@ public:
     VkDeviceSize GetUsage() const;
 
 private:
-    std::vector<VkDeviceQueueCreateInfo> ChooseDeviceQueue(VkSurfaceKHR = {});
+    bool SelectPhysicalDevice(const Instance&, const DeviceRequest&);
 
     vvk::DeviceDispatch     dld;
     vvk::Device             m_device;
@@ -55,8 +65,9 @@ private:
     vvk::VmaAllocatorHandle m_allocator;
 
     VkPhysicalDeviceFeatures m_features {};
-    VkPhysicalDeviceLimits   m_limits;
-    Set<std::string>       m_extensions;
+    VkPhysicalDeviceProperties m_properties {};
+    std::array<std::uint8_t, VK_UUID_SIZE> m_uuid {};
+    Set<std::string> m_extensions;
 
     Swapchain m_swapchain;
 

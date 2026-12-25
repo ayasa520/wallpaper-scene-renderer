@@ -42,6 +42,7 @@ struct RenderInitInfo {
     ExternalFrameExportMode export_mode { ExternalFrameExportMode::OPAQUE_FD };
 
     std::span<const std::uint8_t> uuid;
+    std::span<const std::uint8_t> driver_uuid;
     VulkanDevicePreference   device_preference { VulkanDevicePreference::Default };
     VideoTextureDecoderRoute video_texture_decoder_route { VideoTextureDecoderRoute::Nvidia };
     /*
