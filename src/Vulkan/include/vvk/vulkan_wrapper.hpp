@@ -179,6 +179,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkGetImageDrmFormatModifierPropertiesEXT vkGetImageDrmFormatModifierPropertiesEXT {};
     PFN_vkGetImageMemoryRequirements          vkGetImageMemoryRequirements {};
     PFN_vkGetImageSubresourceLayout           vkGetImageSubresourceLayout {};
+    PFN_vkGetMemoryFdPropertiesKHR            vkGetMemoryFdPropertiesKHR {};
     PFN_vkGetMemoryFdKHR                      vkGetMemoryFdKHR {};
     PFN_vkGetPipelineExecutablePropertiesKHR  vkGetPipelineExecutablePropertiesKHR {};
     PFN_vkGetPipelineExecutableStatisticsKHR  vkGetPipelineExecutableStatisticsKHR {};

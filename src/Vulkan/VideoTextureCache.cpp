@@ -9,6 +9,7 @@
 #include "Video/Decode.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -203,7 +204,8 @@ const char* CudaErrorName(CUresult result) {
 bool SupportsVaDmabufImport(const Device& device) {
     return device.supportExt(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
            device.supportExt(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
-           device.supportExt(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
+           device.supportExt(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) &&
+           device.handle().Dispatch().vkGetMemoryFdPropertiesKHR;
 }
 
 std::optional<VmaImageParameters>
@@ -652,9 +654,17 @@ std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(const Device& d
 
     VkMemoryRequirements reqs {};
     result.dispatch->vkGetImageMemoryRequirements(result.device, result.image, &reqs);
-    const auto memory_type = FindMemoryType(device.gpu(), reqs.memoryTypeBits, {});
-    if (! memory_type.has_value()) {
-        LOG_ERROR("video texture: no Vulkan memory type accepts VA DMABuf import");
+    VkMemoryFdPropertiesKHR properties {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+    };
+    if (result.dispatch->vkGetMemoryFdPropertiesKHR(
+            result.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &properties) != VK_SUCCESS)
+        return std::nullopt;
+
+    // VA can allocate in a different memory heap than the default Vulkan image.
+    const uint32_t compatible = reqs.memoryTypeBits & properties.memoryTypeBits;
+    if (! compatible) {
+        LOG_ERROR("video texture: VA DMA-BUF and image have no common Vulkan memory type");
         return std::nullopt;
     }
 
@@ -682,7 +692,7 @@ std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(const Device& d
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = &import_info,
         .allocationSize = std::max(reqs.size, static_cast<VkDeviceSize>(object_size)),
-        .memoryTypeIndex = memory_type.value(),
+        .memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(compatible)),
     };
     if (result.dispatch->vkAllocateMemory(result.device, &alloc_info, nullptr, &result.memory) !=
         VK_SUCCESS) {

@@ -161,6 +161,7 @@ bool Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkGetImageMemoryRequirements);
     X(vkGetImageSubresourceLayout);
     X(vkGetMemoryFdKHR);
+    X(vkGetMemoryFdPropertiesKHR);
     X(vkGetQueryPoolResults);
     X(vkGetPipelineExecutablePropertiesKHR);
     X(vkGetPipelineExecutableStatisticsKHR);
