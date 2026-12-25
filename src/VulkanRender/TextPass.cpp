@@ -247,14 +247,6 @@ bool BindTextPassOutput(wallpaper::Scene& scene, const Device& device, TextPass:
     return false;
 }
 
-void WriteMatrixToUniform(TextPassUniforms& uniforms, const Eigen::Matrix4f& matrix) {
-    for (int column = 0; column < 4; column++) {
-        for (int row = 0; row < 4; row++) {
-            uniforms.model_view_projection[column * 4 + row] = matrix(row, column);
-        }
-    }
-}
-
 std::shared_ptr<wallpaper::Image> ResolveTextBackgroundImage() {
     // The direct text pipeline only needs one non-glyph texture: a 1x1 white coverage image for
     // the optional opaque background quad. Materializing it here keeps the text pass self-owned
@@ -906,20 +898,11 @@ void TextPass::updateBeforeUpload() {
             m_desc.scene->shaderValueUpdater->UpdateUniforms(
                 node,
                 sprites,
-                [&uniforms, &transform_written](std::string_view name, wallpaper::ShaderValue value) {
+                [&uniforms, &transform_written](std::string_view name,
+                                                 const wallpaper::ShaderValue& value) {
                     if (name != wallpaper::G_MVP || value.size() < 16) return;
                     transform_written = true;
-                    Eigen::Matrix4f matrix = Eigen::Matrix4f::Identity();
-                    for (int column = 0; column < 4; column++) {
-                        for (int row = 0; row < 4; row++) {
-                            // ShaderValue uses a size_t index while the matrix loops are small
-                            // signed integers; materializing the index keeps warning-clean builds
-                            // without changing the column-major uniform contract.
-                            const auto uniform_index = static_cast<size_t>(column * 4 + row);
-                            matrix(row, column) = value[uniform_index];
-                        }
-                    }
-                    WriteMatrixToUniform(uniforms, matrix);
+                    std::copy_n(value.data(), 16, uniforms.model_view_projection);
                 }, &overrides);
         }
         std::copy(color.begin(), color.end(), uniforms.color);
@@ -937,7 +920,7 @@ void TextPass::updateBeforeUpload() {
                      matrix[12], matrix[13], matrix[14], color[0], color[1], color[2], color[3]);
         }
         rr.dyn_buf->writeToBuf(buffer,
-                               { reinterpret_cast<uint8_t*>(const_cast<TextPassUniforms*>(&uniforms)),
+                               { reinterpret_cast<const uint8_t*>(&uniforms),
                                  sizeof(uniforms) });
     };
 

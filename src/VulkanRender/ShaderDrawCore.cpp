@@ -386,14 +386,12 @@ void wallpaper::vulkan::UpdateShaderDrawUniform(StagingBuffer* buf,
                                                 std::string_view name,
                                                 const wallpaper::ShaderValue& value) {
     using namespace wallpaper;
-    std::span<uint8_t> value_u8 { (uint8_t*)value.data(),
-                                  value.size() * sizeof(ShaderValue::value_type) };
-    auto               uni = block.member_map.find(name);
-    if (uni == block.member_map.end()) {
-        // log
-        return;
-    }
+    const auto uni = block.member_map.find(name);
+    if (uni == block.member_map.end()) return;
 
+    constexpr auto element_size = sizeof(ShaderValue::value_type);
+    const std::span<const uint8_t> value_u8 { reinterpret_cast<const uint8_t*>(value.data()),
+                                              value.size() * element_size };
     const size_t offset        = uni->second.offset;
     const size_t reflectedSize = uni->second.size;
     const size_t packedSize    = value_u8.size();
@@ -417,17 +415,12 @@ void wallpaper::vulkan::UpdateShaderDrawUniform(StagingBuffer* buf,
     // `float g_AudioSpectrum32Left[32]`, which occupy 16 bytes per element.
     // Our runtime values are stored densely as `float[N]`, so copy them using
     // the reflected stride instead of writing the packed blob directly.
-    if (reflectedSize > packedSize && reflectedSize % value.size() == 0) {
+    if (reflectedSize % value.size() == 0) {
         const size_t stride = reflectedSize / value.size();
-        if (stride >= sizeof(ShaderValue::value_type)) {
-            for (size_t i = 0; i < value.size(); i++) {
-                std::span<uint8_t> elem { reinterpret_cast<uint8_t*>(
-                                              const_cast<ShaderValue::value_type*>(&value[i])),
-                                          sizeof(ShaderValue::value_type) };
-                buf->writeToBuf(bufref, elem, offset + i * stride);
-            }
-            return;
+        for (size_t i = 0; i < value.size(); i++) {
+            buf->writeToBuf(bufref, value_u8.subspan(i * element_size, element_size), offset + i * stride);
         }
+        return;
     }
 
     buf->writeToBuf(bufref, value_u8, offset);
@@ -438,7 +431,6 @@ static void WriteMaterialUniforms(StagingBuffer* buf, const StagingBufferRef& bu
                                   const wallpaper::SceneMaterial& material) {
     auto write_values = [&](const auto& values) {
         for (const auto& [name, value] : values) {
-            if (! wallpaper::exists(block.member_map, name)) continue;
             UpdateShaderDrawUniform(buf, bufref, block, name, value);
         }
     };
@@ -1479,7 +1471,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
     if (!ref.blocks.empty() || m_extension != nullptr) {
         std::optional<ShaderReflected::Block> block;
         if (!ref.blocks.empty()) {
-            block = ref.blocks.front();
+            block = std::move(ref.blocks.front());
             if (!rr.dyn_buf->allocateSubRef(
                     block->size, m_desc.ubo_buf, device.limits().minUniformBufferOffsetAlignment)) {
                 return false;
@@ -1496,8 +1488,21 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
         // authored uniforms directly and should not rediscover the material through the scene node.
         auto* material = mesh.Material();
 
+        // An extension can consume matrices or pose uniforms that the visible executable
+        // omits. Initialize the updater from the union, then fan out one current-frame value
+        // into each independently reflected layout before the shared staging upload.
+        auto exists_unf_op = [&block, extension](std::string_view name) {
+            return (block && exists(block->member_map, name)) ||
+                (extension != nullptr && extension->hasUniform(name));
+        };
+        shader_updater->InitUniforms(draw, exists_unf_op);
+
+        // memset uniform buf
+        if (block) buf->fillBuf(*bufref, 0, bufref->size, 0);
+        if (m_extension != nullptr) m_extension->initializeUniforms(buf);
+
         m_desc.update_op =
-            [shader_updater, block, buf, bufref, extension,
+            [shader_updater, block = std::move(block), buf, bufref, extension,
              draw, material, &sprites, &vk_textures,
              camera_override = m_desc.camera_override,
              use_active_camera_for_uniforms = m_desc.use_active_camera_for_uniforms,
@@ -1511,8 +1516,9 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
              uniform_writes = &m_trace_uniform_writes,
              textures = &m_desc.textures]() {
                 const auto trace_uniforms = uniform_writes->beginUpdate();
-                auto update_unf_op = [block, buf, bufref, extension, trace_uniforms, uniform_writes](
-                                         std::string_view name, wallpaper::ShaderValue value) {
+                // Borrow the prepared reflection map. Copying it into the
+                // per-frame callback allocates one node per uniform per draw.
+                auto update_unf_op = [&](std::string_view name, const wallpaper::ShaderValue& value) {
                     if (block) UpdateShaderDrawUniform(buf, *bufref, *block, name, value);
                     if (trace_uniforms && block) {
                         const auto member = block->member_map.find(name);
@@ -1544,32 +1550,16 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
                     .effect_snapshot_camera = effect_snapshot_camera,
                     .textures = std::span<const std::string>(*textures),
                 };
-                shader_updater->UpdateUniforms(
-                    draw,
-                    sprites,
-                    update_unf_op,
-                    &overrides);
+                shader_updater->UpdateUniforms(draw, sprites, std::ref(update_unf_op), &overrides);
                 // update image slot for sprites
                 {
                     for (auto& [i, sp] : sprites) {
                         if (i >= vk_textures.size()) continue;
-                        vk_textures.at(i).active = sp.GetCurFrame().imageId;
+                        vk_textures[i].active = sp.GetCurFrame().imageId;
                     }
                 }
             };
 
-        // An extension can consume matrices or pose uniforms that the visible executable
-        // omits. Initialize the updater from the union, then fan out one current-frame value
-        // into each independently reflected layout before the shared staging upload.
-        auto exists_unf_op = [&block, extension](std::string_view name) {
-            return (block && exists(block->member_map, name)) ||
-                (extension != nullptr && extension->hasUniform(name));
-        };
-        shader_updater->InitUniforms(draw, exists_unf_op);
-
-        // memset uniform buf
-        if (block) buf->fillBuf(*bufref, 0, bufref->size, 0);
-        if (m_extension != nullptr) m_extension->initializeUniforms(buf);
         m_desc.update_op();
     }
     // Bootstrap geometry even when no uniform updater exists. Preserve the uniform-then-mesh
