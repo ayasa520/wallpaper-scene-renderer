@@ -286,11 +286,7 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
 
     m_redraw_cb = info.redraw_callback;
     VkExtent2D extent { info.width, info.height };
-    if (extent.width * extent.height < 500 * 500) {
-        LOG_ERROR("too small swapchain image size: %dx%d", extent.width, extent.height);
-    } else {
-        LOG_INFO("set swapchain image size: %dx%d", extent.width, extent.height);
-    }
+    LOG_INFO("set swapchain image size: %ux%u", extent.width, extent.height);
 
     std::vector<Extension> inst_exts { base_inst_exts.begin(), base_inst_exts.end() };
     std::vector<Extension> device_exts { base_device_exts.begin(), base_device_exts.end() };
@@ -745,7 +741,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
     }
     const auto& image = m_device->swapchain().images()[image_index];
 
-    m_finpass->setPresent(image);
+    m_finpass->setPresent(image, m_device->swapchain().format());
 
     for (auto* p : m_passes) {
         if (p->prepared()) {
@@ -879,11 +875,11 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
         }
     }
 
-    ImageParameters image = m_ex_swapchain->GetInprogressImage();
+    const auto& image = m_ex_swapchain->GetInprogressImage();
 
     rr.msaa_compose_dirty = false;
     rr.scene = &scene;
-    m_finpass->setPresent(image);
+    m_finpass->setPresent(image, image.format);
 
     if (trace_frame) LOG_INFO("OffscreenFirstFrameTrace: stage=pass-update-begin");
     for (auto* p : m_passes) {

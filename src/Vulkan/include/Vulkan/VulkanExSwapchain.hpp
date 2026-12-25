@@ -114,8 +114,6 @@ public:
         return true;
     }
 
-    constexpr VkFormat format() const { return VK_FORMAT_R8G8B8A8_UNORM; };
-
 protected:
     atomic_& presented() override { return m_presented; };
     atomic_& ready() override { return m_ready; };

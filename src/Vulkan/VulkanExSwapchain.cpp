@@ -7,13 +7,14 @@
 namespace wallpaper::vulkan {
 namespace {
 
-constexpr uint32_t kDefaultDmabufFourcc = DRM_FORMAT_ABGR8888;
 std::vector<uint64_t> FilterSupportedDrmModifiers(const vvk::PhysicalDevice& gpu,
                                                   VkFormat                   format,
                                                   std::span<const uint64_t>  preferred_modifiers) {
     if (preferred_modifiers.empty())
         return {};
 
+    VkFormatFeatureFlags required = VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (format == VK_FORMAT_B8G8R8A8_UNORM) required |= VK_FORMAT_FEATURE_BLIT_DST_BIT;
     const auto supported_modifiers = gpu.GetDrmFormatModifierProperties(format);
     std::vector<uint64_t> usable_modifiers;
     usable_modifiers.reserve(preferred_modifiers.size());
@@ -22,11 +23,10 @@ std::vector<uint64_t> FilterSupportedDrmModifiers(const vvk::PhysicalDevice& gpu
         const auto it =
             std::find_if(supported_modifiers.begin(),
                          supported_modifiers.end(),
-                         [preferred_modifier](const VkDrmFormatModifierPropertiesEXT& candidate) {
+                         [preferred_modifier, required](const auto& candidate) {
                              return candidate.drmFormatModifier == preferred_modifier &&
                                  candidate.drmFormatModifierPlaneCount == 1 &&
-                                 (candidate.drmFormatModifierTilingFeatures &
-                                  VK_FORMAT_FEATURE_TRANSFER_DST_BIT) != 0;
+                                 (candidate.drmFormatModifierTilingFeatures & required) == required;
                          });
         if (it != supported_modifiers.end())
             usable_modifiers.push_back(preferred_modifier);
@@ -75,8 +75,13 @@ std::optional<std::array<VulkanExHandle, 3>> CreateExHandles(
     const auto& gpu = device.gpu();
     const auto& vk = device.handle();
     const bool dmabuf = export_mode == ExternalFrameExportMode::DMA_BUF;
-    const auto fourcc = export_drm_fourcc ? export_drm_fourcc : kDefaultDmabufFourcc;
-    const auto format = VK_FORMAT_R8G8B8A8_UNORM;
+    const auto fourcc = dmabuf && export_drm_fourcc ? export_drm_fourcc : DRM_FORMAT_ABGR8888;
+    if (fourcc != DRM_FORMAT_ABGR8888 && fourcc != DRM_FORMAT_ARGB8888) {
+        LOG_ERROR("unsupported DMA-BUF fourcc=0x%08x", fourcc);
+        return std::nullopt;
+    }
+    const auto format = fourcc == DRM_FORMAT_ARGB8888 ? VK_FORMAT_B8G8R8A8_UNORM
+                                                      : VK_FORMAT_R8G8B8A8_UNORM;
     if (dmabuf && !device.supportExt(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
         LOG_ERROR("Vulkan device cannot export DMA-BUF images");
         return std::nullopt;
@@ -136,6 +141,7 @@ std::optional<std::array<VulkanExHandle, 3>> CreateExHandles(
     for (auto& slot : handles) {
         auto& image = slot.image;
         image.extent = info.extent;
+        image.format = format;
         image.handle_type = dmabuf ? ExternalFrameHandleType::DMA_BUF
                                     : ExternalFrameHandleType::OPAQUE_FD;
         VVK_CHECK_ACT(return std::nullopt, vk.CreateImage(info, image.handle));

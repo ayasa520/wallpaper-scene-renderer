@@ -9,7 +9,7 @@ public:
     FinPass(VkImageLayout layout, uint32_t queue_index)
         : m_present_layout(layout), m_present_queue_index(queue_index) {}
 
-    void setPresent(ImageParameters);
+    void setPresent(ImageParameters, VkFormat);
 
     void prepare(Scene&, const Device&, RenderingResources&) override;
     void refreshResources(Scene&, const Device&, RenderingResources&) override;
@@ -23,6 +23,7 @@ private:
     uint32_t m_present_queue_index;
     ImageParameters m_result {};
     ImageParameters m_present {};
+    VkFormat m_present_format { VK_FORMAT_UNDEFINED };
 };
 
 } // namespace wallpaper::vulkan

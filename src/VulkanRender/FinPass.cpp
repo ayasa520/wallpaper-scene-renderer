@@ -16,7 +16,10 @@ bool FinPass::referencesRenderTarget(std::string_view render_target) const {
     return render_target == SpecTex_Default;
 }
 
-void FinPass::setPresent(ImageParameters image) { m_present = std::move(image); }
+void FinPass::setPresent(ImageParameters image, VkFormat format) {
+    m_present = std::move(image);
+    m_present_format = format;
+}
 
 void FinPass::prepare(Scene& scene, const Device& device, RenderingResources&) {
     // Presentation only transfers the graph result. A resource refresh
@@ -102,7 +105,11 @@ void FinPass::executeImage(const Device& device, RenderingResources& rr,
                         {},
                         std::array { in_bar, out_bar });
 
-    if (src_w == dst_w && src_h == dst_h) {
+    // A copy preserves the raw RGBA bytes. A blit also converts channel order
+    // for a BGRA consumer, including at native resolution.
+    const bool same_size = src_w == dst_w && src_h == dst_h;
+    const bool copy_pixels = same_size && m_present_format == VK_FORMAT_R8G8B8A8_UNORM;
+    if (copy_pixels) {
         VkImageCopy copy {
             .srcSubresource =
                 VkImageSubresourceLayers {
@@ -155,7 +162,7 @@ void FinPass::executeImage(const Device& device, RenderingResources& rr,
                       dst.handle,
                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                       blit,
-                      VK_FILTER_LINEAR);
+                      same_size ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     }
 
     in_bar.srcAccessMask       = VK_ACCESS_TRANSFER_READ_BIT;
@@ -174,8 +181,7 @@ void FinPass::executeImage(const Device& device, RenderingResources& rr,
                         {},
                         {},
                         std::array { in_bar, out_bar });
-    const auto command = TraceRenderCommand(rr, src_w == dst_w && src_h == dst_h ? "present-copy"
-                                                                              : "present-blit",
+    const auto command = TraceRenderCommand(rr, copy_pixels ? "present-copy" : "present-blit",
                                             "recorded", "present", dst);
     // executeImage can present a selected intermediate output. Its physical source is
     // authoritative; the graph's usual result name would mislabel that diagnostic read.
@@ -187,4 +193,5 @@ void FinPass::destory(const Device&, RenderingResources&) {
     clearReleaseTexs();
     m_result = {};
     m_present = {};
+    m_present_format = VK_FORMAT_UNDEFINED;
 }
