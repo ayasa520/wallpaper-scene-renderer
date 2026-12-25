@@ -184,8 +184,6 @@ VkDeviceSize Device::GetUsage() const {
     return total_usage;
 }
 
-void Device::Destroy() { VVK_CHECK(m_device.WaitIdle()); }
-
 Device::Device() = default;
 Device::~Device() {};
 

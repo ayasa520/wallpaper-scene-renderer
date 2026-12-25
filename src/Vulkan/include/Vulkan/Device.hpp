@@ -32,8 +32,6 @@ public:
                        Device&,
                        VideoTextureDecoderSettings video_texture_settings = {});
 
-    void Destroy();
-
     const auto& graphics_queue() const { return m_graphics_queue; }
     const auto& present_queue() const { return m_present_queue; }
     const auto& device() const { return m_device; }

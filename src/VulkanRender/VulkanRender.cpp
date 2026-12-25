@@ -522,8 +522,6 @@ void VulkanRender::Impl::destroy() {
         m_cmds.reset();
 
         m_gpu_profiler.reset();
-
-        m_device->Destroy();
     }
     m_rendering_resources.sem_swap_wait_image.reset();
     for (auto& semaphore : m_rendering_resources.sem_offscreen_acquire) semaphore.reset();
