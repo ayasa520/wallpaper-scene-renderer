@@ -69,7 +69,6 @@ constexpr std::array base_device_exts {
     Extension { false, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME },
     Extension { false, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME },
     Extension { false, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME },
-    Extension { true, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME },
     Extension { false, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME }
 };
 
@@ -290,6 +289,9 @@ bool VulkanRender::Impl::init(RenderInitInfo info) {
     std::vector<Extension> inst_exts;
     std::vector<Extension> device_exts { base_device_exts.begin(), base_device_exts.end() };
 
+    // Windowed presentation only needs the swapchain. Keep memory FD
+    // interop available for embedded video when the driver provides it.
+    device_exts.push_back({ info.offscreen, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME });
     if (! info.offscreen) {
         std::transform(info.surface_info.instanceExts.begin(),
                        info.surface_info.instanceExts.end(),

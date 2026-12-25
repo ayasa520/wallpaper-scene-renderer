@@ -50,6 +50,7 @@ public:
     void        set_out_extent(VkExtent2D v) { m_extent = v; }
 
     bool supportExt(std::string_view) const;
+    bool supportsMemoryFdExport() const;
 
     TextureCache& tex_cache() const { return *m_tex_cache; }
     VideoTextureCache& video_tex_cache() const { return *m_video_tex_cache; }

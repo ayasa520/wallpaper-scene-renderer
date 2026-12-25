@@ -44,7 +44,8 @@ bool SelectExtensions(const vvk::PhysicalDevice& gpu, std::span<const Extension>
     }
 
     // Vulkan 1.1 needs the dependencies enabled on the logical device.
-    // Unsupported optional pairs fall back to linear images or single sampling.
+    if (!enabled.contains(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))
+        enabled.erase(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
     if (!enabled.contains(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME))
         enabled.erase(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
     if (!enabled.contains(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME))
@@ -187,5 +188,10 @@ void Device::Destroy() { VVK_CHECK(m_device.WaitIdle()); }
 
 Device::Device() = default;
 Device::~Device() {};
+
+bool Device::supportsMemoryFdExport() const {
+    return supportExt(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+           m_device.Dispatch().vkGetMemoryFdKHR;
+}
 
 bool Device::supportExt(std::string_view name) const { return exists(m_extensions, name); }

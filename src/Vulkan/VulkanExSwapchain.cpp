@@ -74,6 +74,10 @@ std::optional<std::array<VulkanExHandle, 3>> CreateExHandles(
     ExternalFrameMemoryPreference memory_preference) {
     const auto& gpu = device.gpu();
     const auto& vk = device.handle();
+    if (!device.supportsMemoryFdExport()) {
+        LOG_ERROR("Vulkan device cannot export memory file descriptors");
+        return std::nullopt;
+    }
     const bool dmabuf = export_mode == ExternalFrameExportMode::DMA_BUF;
     const auto fourcc = dmabuf && export_drm_fourcc ? export_drm_fourcc : DRM_FORMAT_ABGR8888;
     if (fourcc != DRM_FORMAT_ABGR8888 && fourcc != DRM_FORMAT_ARGB8888) {

@@ -165,8 +165,7 @@ DONE:
 #endif
 
 bool SupportsVaDmabufImport(const Device& device) {
-    return device.supportExt(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
-           device.supportExt(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
+    return device.supportExt(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
            device.supportExt(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME) &&
            device.handle().Dispatch().vkGetMemoryFdPropertiesKHR;
 }
@@ -334,11 +333,6 @@ std::optional<CudaExternalBuffer> CreateCudaExternalTransferBuffer(const Device&
                                                                    VkDeviceSize size,
                                                                    GstCudaContext* cuda_context) {
     if (size == 0 || cuda_context == nullptr) return std::nullopt;
-    if (device.handle().Dispatch().vkGetMemoryFdKHR == nullptr) {
-        LOG_ERROR("video texture: Vulkan device has no vkGetMemoryFdKHR for CUDA interop");
-        return std::nullopt;
-    }
-
     CudaExternalBuffer result;
     result.device = *device.handle();
     result.dispatch = &device.handle().Dispatch();
@@ -1132,8 +1126,9 @@ ImageSlotsRef VideoTextureCache::Acquire(std::string_view key,
     entry->height = static_cast<uint32_t>(std::max(
         1, texture.mapHeight > 0 ? texture.mapHeight
                                  : (texture.height > 0 ? texture.height : image.slots[0].height)));
-    const video::Device device { m_settings.render_node.c_str(), m_device.uuid(),
-                                 m_settings.decoder_route == VideoTextureDecoderRoute::Nvidia,
+    const bool cuda = m_settings.decoder_route == VideoTextureDecoderRoute::Nvidia &&
+                      m_device.supportsMemoryFdExport();
+    const video::Device device { m_settings.render_node.c_str(), m_device.uuid(), cuda,
                                  SupportsVaDmabufImport(m_device) };
     entry->plan = video::PlanPlayback(std::span<const uint8_t>(entry->encoded), device);
     if (!entry->plan) {
