@@ -73,10 +73,10 @@ struct ExImageParameters : NoCopy {
 };
 
 struct ImageParameters {
-    VkImage     handle;
-    VkImageView view;
-    VkSampler   sampler;
-    VkExtent3D  extent;
+    VkImage     handle {};
+    VkImageView view {};
+    VkSampler   sampler {};
+    VkExtent3D  extent {};
     uint        mipmap_level { 1 };
     uint        samples { 1 };
 
@@ -93,7 +93,6 @@ struct ImageParameters {
     std::shared_ptr<const VmaImageParameters> allocation_owner;
 
     ImageParameters()  = default;
-    ~ImageParameters() = default;
     ImageParameters(const VmaImageParameters& o) noexcept
         : handle(*o.handle),
           view(*o.view),

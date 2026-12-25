@@ -34,68 +34,36 @@ bool CopyPass::referencesRenderTarget(std::string_view render_target) const {
 }
 
 void CopyPass::prepare(Scene& scene, const Device& device, RenderingResources& rr) {
-    (void)rr;
-    if (scene.renderTargets.count(m_desc.src) == 0) {
-        LOG_ERROR("%s not found", m_desc.src.c_str());
+    const auto source = scene.renderTargets.find(m_desc.src);
+    if (source == scene.renderTargets.end()) {
+        LOG_ERROR("CopyPass: missing source '%s'", m_desc.src.c_str());
+        setPrepared(false);
         return;
     }
-    if (scene.renderTargets.count(m_desc.dst) == 0) {
-        auto& rt                                   = scene.renderTargets.at(m_desc.src);
-        scene.renderTargets[m_desc.dst]            = rt;
-        scene.renderTargets[m_desc.dst].allowReuse = true;
-    }
-
-    std::array<std::string, 2>      textures    = { m_desc.src, m_desc.dst };
-    std::array<ImageParameters*, 2> vk_textures = { &m_desc.vk_src, &m_desc.vk_dst };
-    for (usize i = 0; i < textures.size(); i++) {
-        auto& tex_name = textures[i];
-        if (tex_name.empty()) continue;
-
-        ImageParameters img;
-        if (scene.renderTargets.count(tex_name) != 0) {
-            // CopyPass operates on render targets, not material assets. Effect-local FBO names can
-            // be plain authored names after uniquification, so the scene render-target table is the
-            // correct capability check here rather than the `_rt_` prefix alone.
-            auto& rt  = scene.renderTargets.at(tex_name);
-            auto  opt = device.tex_cache().Query(tex_name, ToTexKey(rt), ! rt.allowReuse);
-            if (opt.has_value())
-                img = opt.value();
-            else
-                LOG_ERROR("query image from cache failed");
-        } else {
-            LOG_ERROR("can't copy image source");
-            return;
-        }
-        *vk_textures[i] = img;
-    }
-
-    setPrepared();
-};
+    auto [destination, created] = scene.renderTargets.try_emplace(m_desc.dst, source->second);
+    if (created) destination->second.allowReuse = true;
+    refreshResources(scene, device, rr);
+}
 
 void CopyPass::refreshResources(Scene& scene, const Device& device, RenderingResources&) {
-    // Resource-only refreshes only need to look up the recreated source/destination render-target
-    // handles. The copy pass has no pipeline state of its own, so re-querying the cache is enough
-    // to make the next execute use the resized images without paying the full prepare cost.
-    std::array<std::string, 2>      textures    = { m_desc.src, m_desc.dst };
-    std::array<ImageParameters*, 2> vk_textures = { &m_desc.vk_src, &m_desc.vk_dst };
-    for (usize i = 0; i < textures.size(); i++) {
-        auto& tex_name = textures[i];
-        if (tex_name.empty()) continue;
-
-        if (scene.renderTargets.count(tex_name) == 0) {
-            // Resource refresh follows the same render-target-table rule as prepare(), because
-            // non-prefixed effect FBOs are still recreated and rebound through the texture cache.
-            setPrepared(false);
-            return;
+    // Effect targets may have ordinary asset names. Resolve both through the
+    // target table and only record copies once the two allocations are live.
+    const auto bind = [&](const std::string& name, ImageParameters& slot) {
+        const auto target = scene.renderTargets.find(name);
+        if (target == scene.renderTargets.end()) {
+            LOG_ERROR("CopyPass: missing render target '%s'", name.c_str());
+            return false;
         }
-        auto& rt = scene.renderTargets.at(tex_name);
-        auto  opt = device.tex_cache().Query(tex_name, ToTexKey(rt), !rt.allowReuse);
-        if (!opt.has_value()) {
-            setPrepared(false);
-            return;
+        const auto& rt = target->second;
+        auto image = device.tex_cache().Query(name, ToTexKey(rt), !rt.allowReuse);
+        if (!image) {
+            LOG_ERROR("CopyPass: cannot bind render target '%s'", name.c_str());
+            return false;
         }
-        *vk_textures[i] = opt.value();
-    }
+        slot = std::move(*image);
+        return true;
+    };
+    setPrepared(bind(m_desc.src, m_desc.vk_src) && bind(m_desc.dst, m_desc.vk_dst));
 }
 
 void CopyPass::execute(const Device& device, RenderingResources& rr) {
