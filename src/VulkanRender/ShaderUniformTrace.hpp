@@ -4,6 +4,7 @@
 #include "Scene/SceneShader.h"
 
 #include <cstddef>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -34,7 +35,7 @@ public:
         return active;
     }
 
-    void record(std::string_view name, const ShaderValue& value,
+    void record(std::string_view name, std::span<const float> value,
                 std::size_t offset, std::size_t reflected_size) {
         m_writes.push_back({std::string(name), value, offset, reflected_size});
     }
@@ -51,7 +52,7 @@ public:
     // The upload callback captures this result. A type-level false stays constant even when
     // that callback is stored in std::function, instead of becoming a captured runtime flag.
     static constexpr std::false_type beginUpdate() { return {}; }
-    static constexpr void record(std::string_view, const ShaderValue&,
+    static constexpr void record(std::string_view, std::span<const float>,
                                   std::size_t, std::size_t) {}
     static constexpr const TracedUniformWrite* begin() { return nullptr; }
     static constexpr const TracedUniformWrite* end() { return nullptr; }

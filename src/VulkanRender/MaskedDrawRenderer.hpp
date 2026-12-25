@@ -18,7 +18,7 @@ public:
     void dropFramebuffers() override;
     bool preparePipelines(const Device&, RenderingResources&,
                           const ShaderDrawPipelineContext&) override;
-    void updateUniform(StagingBuffer*, std::string_view, const ShaderValue&) override;
+    void updateUniform(StagingBuffer*, std::string_view, std::span<const float>) override;
     bool hasUniform(std::string_view) const override;
     void updateMaterialUniforms(StagingBuffer*, const SceneMaterial&) override;
     void initializeUniforms(StagingBuffer*) override;

@@ -18,13 +18,12 @@ namespace wallpaper
 class SceneNode;
 class SceneCamera;
 class SceneShader;
-class ShaderValue;
 class SpriteAnimation;
 
 using sprite_map_t    = Map<usize, SpriteAnimation>;
 // The updater invokes this callback synchronously. The draw owns its uniform
 // layout and the updater owns each value for the duration of the call.
-using UpdateUniformOp = std::function<void(std::string_view, const ShaderValue&)>;
+using UpdateUniformOp = std::function<void(std::string_view, std::span<const float>)>;
 using ExistsUniformOp = std::function<bool(std::string_view)>;
 
 // Source rasterization selects geometry coordinates while retaining the same authored owner,

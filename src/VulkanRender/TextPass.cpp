@@ -893,7 +893,7 @@ void TextPass::updateBeforeUpload() {
                 node,
                 sprites,
                 [&uniforms, &transform_written](std::string_view name,
-                                                 const wallpaper::ShaderValue& value) {
+                                                 std::span<const float> value) {
                     if (name != wallpaper::G_MVP || value.size() < 16) return;
                     transform_written = true;
                     std::copy_n(value.data(), 16, uniforms.model_view_projection);

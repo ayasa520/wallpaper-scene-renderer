@@ -320,7 +320,7 @@ void MaskedDrawRenderer::updateMaterialUniforms(StagingBuffer* buffer,
         const auto& block = program.contract.reflection.blocks.front();
         for (const auto& [name, value] : values) {
             for (const auto& uniform : program.uniforms) {
-                UpdateShaderDrawUniform(buffer, uniform, block, name, value);
+                UpdateShaderDrawUniform(buffer, uniform, block, name, { value.data(), value.size() });
             }
         }
     };
@@ -341,7 +341,7 @@ void MaskedDrawRenderer::updateMaterialUniforms(StagingBuffer* buffer,
 }
 
 void MaskedDrawRenderer::updateUniform(StagingBuffer* buffer, std::string_view name,
-                                        const ShaderValue& value) {
+                                        std::span<const float> value) {
     for (auto* program : {&m_mask, &m_clipped}) {
         if (!program->contract.hasUniform(name) || (program == &m_mask && name == G_RV0)) continue;
         for (const auto& uniform : program->uniforms) {
@@ -354,7 +354,7 @@ void MaskedDrawRenderer::updateUniform(StagingBuffer* buffer, std::string_view n
         // It is not another pose cache and performs no work outside the opt-in trace.
         m_pose_hash = 14695981039346656037ull;
         const auto* bytes = reinterpret_cast<const uint8_t*>(value.data());
-        for (size_t i = 0; i < value.size() * sizeof(ShaderValue::value_type); ++i) {
+        for (size_t i = 0; i < value.size_bytes(); ++i) {
             m_pose_hash = (m_pose_hash ^ bytes[i]) * 1099511628211ull;
         }
     }

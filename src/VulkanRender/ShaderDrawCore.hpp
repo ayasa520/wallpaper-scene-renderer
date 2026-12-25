@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -158,7 +159,7 @@ std::string ShaderDrawPipelineCompatibilityKey(
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool resolve_msaa = false);
 void UpdateShaderDrawUniform(StagingBuffer*, const StagingBufferRef&,
                              const ShaderReflected::Block&, std::string_view,
-                             const ShaderValue&);
+                             std::span<const float>);
 
 class ShaderDrawExtension {
 public:
@@ -171,7 +172,7 @@ public:
     virtual void dropFramebuffers() = 0;
     virtual bool preparePipelines(const Device&, RenderingResources&,
                                   const ShaderDrawPipelineContext&) = 0;
-    virtual void updateUniform(StagingBuffer*, std::string_view, const ShaderValue&) = 0;
+    virtual void updateUniform(StagingBuffer*, std::string_view, std::span<const float>) = 0;
     virtual bool hasUniform(std::string_view) const = 0;
     virtual void updateMaterialUniforms(StagingBuffer*, const SceneMaterial&) = 0;
     virtual void initializeUniforms(StagingBuffer*) = 0;

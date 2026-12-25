@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <numeric>
 #include <unordered_set>
@@ -211,16 +212,15 @@ bool IsModelMaterial(const SceneDraw& draw) {
     return material != nullptr && material->modelRenderState.has_value();
 }
 
-ShaderValue ToDxcCBufferMatrixUniform(const Matrix4d& matrix) {
+std::array<float, 16> ToDxcCBufferMatrixUniform(const Matrix4d& matrix) {
     // The DXC WE prologue maps authored `mul(v, M)` to native `mul(M, v)` so shader code observes
     // the same column-vector transform contract as the renderer. Keep Eigen's column-major matrix
     // bytes untouched; changing layout here would make uniform upload policy depend on the source
     // spelling of every shader expression instead of on the single language bridge in WPShaderParser.
-    return ShaderValue::fromMatrix(matrix.cast<float>());
-}
-
-ShaderValue ToDxcRowVectorSkinningUniform(std::span<const Affine3f> matrices) {
-    return ShaderValue(PackDxcRowVectorSkinningUniform(matrices));
+    std::array<float, 16> packed;
+    Eigen::Map<Matrix4f> values(packed.data());
+    values = matrix.cast<float>();
+    return packed;
 }
 
 Matrix4d ComputeEffectTextureProjection(const SceneMesh* projectionMesh,
@@ -620,7 +620,7 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         // material command. Write them after material controls have been populated, so an absent
         // control cannot leave a zero color in the buffer. Resolve the owner on each submission
         // because text shaping may replace the primitive without rebuilding these effect passes.
-        if (info.has_ALPHA) updateOp("g_Alpha", color[3]);
+        if (info.has_ALPHA) updateOp("g_Alpha", std::array { color[3] });
         if (info.has_COLOR) {
             updateOp("g_Color", std::array<float, 3> { color[0], color[1], color[2] });
         }
@@ -656,18 +656,18 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
             // has a pose serial. No draw is submitted at that boundary; the first PrepareFrame()
             // selects the snapshot before upload. Enforce serial equality once frames have begun.
             assert(m_puppet_frame_serial == 0 || pose.frame_serial == m_puppet_frame_serial);
-            if (info.has_BONES) updateOp(G_BONES, ToDxcRowVectorSkinningUniform(pose.skinning));
+            if (info.has_BONES) updateOp(G_BONES, PackDxcRowVectorSkinningUniform(pose.skinning));
             // Keep scalar values dense here. The shared Vulkan uniform writer scatters scalar
             // arrays using the reflected member stride, just as it does for audio spectra.
-            if (info.has_BONES_ALPHA) updateOp(G_BONES_ALPHA, ShaderValue(pose.opacity));
+            if (info.has_BONES_ALPHA) updateOp(G_BONES_ALPHA, pose.opacity);
             if (info.has_MORPH && pose_data->morph_chunk_index.has_value()) {
                 const size_t index = *pose_data->morph_chunk_index;
                 const auto& chunk = pose_data->puppet_layer.Puppet()->morph_chunks[index];
                 // Slot zero carries scale/count; the stock vertex contract has eleven target
                 // slots. Rank live weights per chunk and clear unused slots on every upload.
                 constexpr size_t kMorphUniformSlots = 12;
-                std::vector<float> weights(kMorphUniformSlots, 0.0f);
-                std::vector<uint32_t> offsets(kMorphUniformSlots, 0);
+                std::array<float, kMorphUniformSlots> weights {};
+                std::array<uint32_t, kMorphUniformSlots> offsets {};
                 weights[0] = chunk.scale;
                 if (index < pose.morph_weights.size()) {
                     const auto& values = pose.morph_weights[index];
@@ -685,8 +685,9 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                         weights[slot + 1] = values[selected[slot]];
                     }
                 }
-                updateOp("g_MorphWeights", ShaderValue(weights));
-                updateOp("g_MorphOffsets", ShaderValue::fromUnsigned(offsets));
+                updateOp("g_MorphWeights", weights);
+                // Preserve the shader's unsigned offsets bit for bit in the float upload lanes.
+                updateOp("g_MorphOffsets", std::bit_cast<decltype(weights)>(offsets));
             }
             const char* trace_layer = wallpaper::diagnostics::Options().transform_layer;
             if (draw.Phase() != nullptr && trace_layer != nullptr &&
@@ -726,13 +727,14 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                 const auto resolution = target.ResolutionVector();
                 if (texture_uniforms.has_resolution) {
                     updateOp(WE_GLTEX_RESOLUTION_NAMES[i],
-                             ShaderValue(array_cast<float>(resolution)));
+                             array_cast<float>(resolution));
                 }
                 if (texture_uniforms.has_texel) {
                     updateOp(WE_GLTEX_TEXEL_NAMES[i], TextureTexelUniform(resolution));
                 }
                 if (texture_uniforms.has_mipmap) {
-                    updateOp(WE_GLTEX_MIPMAPINFO_NAMES[i], (float)target.mipmap_level);
+                    updateOp(WE_GLTEX_MIPMAPINFO_NAMES[i],
+                             std::array { static_cast<float>(target.mipmap_level) });
                 }
                 continue;
             }
@@ -742,7 +744,7 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                 m_scene->EffectiveImportedTextureResolution(texture_it->second);
             if (texture_uniforms.has_resolution) {
                 updateOp(WE_GLTEX_RESOLUTION_NAMES[i],
-                         ShaderValue(array_cast<float>(resolution)));
+                         array_cast<float>(resolution));
             }
             if (texture_uniforms.has_texel) {
                 updateOp(WE_GLTEX_TEXEL_NAMES[i], TextureTexelUniform(resolution));
@@ -935,9 +937,7 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         }
 
         if (info.has_NORMAL_MODEL_MATRIX) {
-            const auto packed = NormalizedModelBasis(modelTrans);
-            updateOp(G_NORMAL_MODEL_MATRIX,
-                     std::span<const float> { packed.data(), packed.size() });
+            updateOp(G_NORMAL_MODEL_MATRIX, NormalizedModelBasis(modelTrans));
         }
 
         if (reqM) updateOp(G_M, ToDxcCBufferMatrixUniform(modelTrans));
@@ -1088,8 +1088,7 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         }
         if (info.has_AM) updateOp(G_AM, ToDxcCBufferMatrixUniform(alternate_model));
         if (info.has_ANM) {
-            const auto basis = NormalizedModelBasis(alternate_model);
-            updateOp(G_ANM, std::span<const float> {basis.data(), basis.size()});
+            updateOp(G_ANM, NormalizedModelBasis(alternate_model));
         }
         if (info.has_AVP) {
             updateOp(G_AVP, ToDxcCBufferMatrixUniform(snapshot.incoming_view_projection));
@@ -1216,9 +1215,9 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
     //	g_EffectTextureProjectionMatrix
     // shadervs.push_back({"g_EffectTextureProjectionMatrixInverse",
     // ShaderValue::ValueOf(Eigen::Matrix4f::Identity())});
-    if (info.has_TIME) updateOp(G_TIME, (float)m_scene->elapsingTime);
+    if (info.has_TIME) updateOp(G_TIME, std::array { static_cast<float>(m_scene->elapsingTime) });
 
-    if (info.has_DAYTIME) updateOp(G_DAYTIME, (float)m_dayTime);
+    if (info.has_DAYTIME) updateOp(G_DAYTIME, std::array { static_cast<float>(m_dayTime) });
 
     if (info.has_POINTERPOSITION) updateOp(G_POINTERPOSITION, m_pointerPos);
     if (info.has_POINTERPOSITIONLAST) updateOp(G_POINTERPOSITIONLAST, m_pointerPosLast);
@@ -1233,7 +1232,7 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         // Feedback effects such as cursor ripple integrate per-frame decay from this uniform. The
         // parser already exposes the authored default, but runtime updates must overwrite it so the
         // simulation sees the same frame delta that drives timers and scripts.
-        updateOp(G_FRAMETIME, static_cast<float>(std::max(m_scene->frameTime, 0.0)));
+        updateOp(G_FRAMETIME, std::array { static_cast<float>(std::max(m_scene->frameTime, 0.0)) });
     }
 
     if (info.has_TEXELSIZE) updateOp(G_TEXELSIZE, m_texelSize);
@@ -1489,7 +1488,7 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
 
         auto push_if = [&](bool enabled, std::string_view name, const std::vector<float>& values) {
             if (! enabled || values.empty()) return;
-            updateOp(name, std::span<const float> { values.data(), values.size() });
+            updateOp(name, values);
         };
         push_if(info.has_LPOINT_ORIGIN, G_LPOINT_ORIGIN, point_origin);
         push_if(info.has_LPOINT_COLOR, G_LPOINT_COLOR, point_color);

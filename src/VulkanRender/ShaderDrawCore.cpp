@@ -384,14 +384,14 @@ void wallpaper::vulkan::UpdateShaderDrawUniform(StagingBuffer* buf,
                                                 const StagingBufferRef& bufref,
                                                 const ShaderReflected::Block& block,
                                                 std::string_view name,
-                                                const wallpaper::ShaderValue& value) {
+                                                std::span<const float> value) {
     using namespace wallpaper;
     const auto uni = block.member_map.find(name);
     if (uni == block.member_map.end()) return;
 
-    constexpr auto element_size = sizeof(ShaderValue::value_type);
+    constexpr auto element_size = sizeof(float);
     const std::span<const uint8_t> value_u8 { reinterpret_cast<const uint8_t*>(value.data()),
-                                              value.size() * element_size };
+                                              value.size_bytes() };
     const size_t offset        = uni->second.offset;
     const size_t reflectedSize = uni->second.size;
     const size_t packedSize    = value_u8.size();
@@ -431,7 +431,7 @@ static void WriteMaterialUniforms(StagingBuffer* buf, const StagingBufferRef& bu
                                   const wallpaper::SceneMaterial& material) {
     auto write_values = [&](const auto& values) {
         for (const auto& [name, value] : values) {
-            UpdateShaderDrawUniform(buf, bufref, block, name, value);
+            UpdateShaderDrawUniform(buf, bufref, block, name, { value.data(), value.size() });
         }
     };
 
@@ -1490,7 +1490,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
                 const auto trace_uniforms = uniform_writes->beginUpdate();
                 // Borrow the prepared reflection map. Copying it into the
                 // per-frame callback allocates one node per uniform per draw.
-                auto update_unf_op = [&](std::string_view name, const wallpaper::ShaderValue& value) {
+                auto update_unf_op = [&](std::string_view name, std::span<const float> value) {
                     if (block) UpdateShaderDrawUniform(buf, *bufref, *block, name, value);
                     if (trace_uniforms && block) {
                         const auto member = block->member_map.find(name);
