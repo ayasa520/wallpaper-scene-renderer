@@ -480,7 +480,7 @@ ImageSlotsRef TextureCache::CreateTex(const Image& image) {
             [&image](const auto& upload) { return upload.key == image.key; });
         const VkImageLayout incoming_layout = pending_upload != m_pending_image_uploads.end()
             ? pending_upload->old_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        purgeQueuedWorkForKey(image.key);
+        purgePendingUploads(image.key);
         if (compatible && CanReuseTextureSlots(cached.images, image) &&
             QueueImageDataUploads(m_device,
                                   image.key,
@@ -590,7 +590,7 @@ bool TextureCache::ReleaseTexture(std::string_view key) {
     const auto        before_bytes = GetTrackedBytes();
     const auto        before_count = GetTrackedImageCount();
 
-    purgeQueuedWorkForKey(key_string);
+    purgePendingUploads(key_string);
     const auto erased = m_tex_map.erase(key_string);
     if (erased == 0) return false;
 
@@ -605,45 +605,19 @@ bool TextureCache::ReleaseTexture(std::string_view key) {
 }
 
 bool TextureCache::ReleaseRenderTarget(std::string_view key) {
-    const std::string key_string(key);
-    purgeQueuedWorkForKey(key_string);
-    const auto        query_it = m_query_map.find(key_string);
-    if (query_it == m_query_map.end() || query_it->second == nullptr) return false;
+    const auto it = m_query_map.find(key);
+    if (it == m_query_map.end()) return false;
 
     const auto before_bytes = GetTrackedBytes();
     const auto before_count = GetTrackedImageCount();
-    auto*      query        = query_it->second;
+    const auto* target = it->second;
+    std::erase_if(m_query_texs, [target](const auto& query) { return query.get() == target; });
+    m_query_map.erase(it);
 
-    query->query_keys.erase(key_string);
-    m_query_map.erase(query_it);
-
-    if (! query->query_keys.empty()) {
-        query->share_ready = false;
-        LOG_INFO("TextureCacheRelease: render-target key='%s' detached shared-entry remaining=%zu "
-                 "bytes=%zu images=%zu",
-                 key_string.c_str(),
-                 query->query_keys.size(),
-                 GetTrackedBytes(),
-                 GetTrackedImageCount());
-        return true;
-    }
-
-    const auto query_ptr = query;
-    for (auto iter = m_query_texs.begin(); iter != m_query_texs.end(); ++iter) {
-        if (! *iter || iter->get() != query_ptr) continue;
-        m_query_texs.erase(iter);
-        LOG_INFO("TextureCacheRelease: render-target key='%s' bytes-before=%zu bytes-after=%zu "
-                 "images-before=%zu images-after=%zu",
-                 key_string.c_str(),
-                 before_bytes,
-                 GetTrackedBytes(),
-                 before_count,
-                 GetTrackedImageCount());
-        return true;
-    }
-
-    LOG_ERROR("TextureCacheRelease: render-target key='%s' missing owning cache entry",
-              key_string.c_str());
+    LOG_INFO("TextureCacheRelease: render-target key='%.*s' bytes-before=%zu bytes-after=%zu "
+             "images-before=%zu images-after=%zu",
+             static_cast<int>(key.size()), key.data(), before_bytes, GetTrackedBytes(),
+             before_count, GetTrackedImageCount());
     return true;
 }
 
@@ -655,7 +629,7 @@ void TextureCache::RetireUnusedRenderTargets() {
     const auto before_bytes = GetTrackedBytes();
     const auto before_count = GetTrackedImageCount();
     const auto retired = std::erase_if(m_query_texs, [](const auto& query) {
-        return query->query_keys.empty() && query->image.use_count() == 1;
+        return query->use == TargetUse::Available && query->image.use_count() == 1;
     });
     if (retired != 0) {
         LOG_INFO("TextureCacheRetireUnusedTargets: released=%zu bytes-before=%zu bytes-after=%zu "
@@ -667,8 +641,7 @@ void TextureCache::RetireUnusedRenderTargets() {
 std::optional<ImageParameters> TextureCache::Query(const std::string& key,
                                                    const TextureKey& target, bool persist) {
     const auto bind = [persist](QueryTex& query) {
-        query.share_ready = false;
-        query.persist     = persist;
+        query.use = persist ? TargetUse::Persistent : TargetUse::Transient;
         ImageParameters image(query.image);
         image.allocation_revision   = query.content_key.allocation_revision;
         image.allocation_generation = query.generation;
@@ -687,21 +660,10 @@ std::optional<ImageParameters> TextureCache::Query(const std::string& key,
                  static_cast<unsigned long long>(query->content_key.allocation_revision),
                  static_cast<unsigned long long>(target.allocation_revision));
 
-        // A resized name may leave other passes using the original allocation. Only an
-        // exclusively bound name can keep its entry and replace the image in place.
-        if (query->query_keys.size() == 1) {
-            replace = query;
-        } else {
-            query->query_keys.erase(key);
-            m_query_map.erase(it);
-        }
-    }
-
-    if (!replace) {
+        replace = query;
+    } else {
         for (auto& query : m_query_texs) {
-            if (!query->share_ready || !(query->content_key == target)) continue;
-
-            query->query_keys.insert(key);
+            if (query->use != TargetUse::Available || !(query->content_key == target)) continue;
             m_query_map.emplace(key, query.get());
             TraceRenderTargetAllocation("share", key, *query->image, query->generation, persist);
             return bind(*query);
@@ -713,7 +675,6 @@ std::optional<ImageParameters> TextureCache::Query(const std::string& key,
     auto* query = replace;
     if (!query) {
         query = m_query_texs.emplace_back(std::make_unique<QueryTex>()).get();
-        query->query_keys.insert(key);
         m_query_map.emplace(key, query);
     }
     query->content_key = target;
@@ -723,10 +684,8 @@ std::optional<ImageParameters> TextureCache::Query(const std::string& key,
     // Feedback passes can sample an allocation before its first writer. Queue the
     // transparent initial clear in the next frame, alongside other pending uploads.
     if (target.usage != TexUsage::DEPTH) {
-        purgeQueuedWorkForKey(key);
-        const auto& clear = m_pending_render_target_clears.emplace_back(
-            TextureCachePendingRenderTargetClear { key, ImageParameters(query->image) });
-        TraceTextureUpload("queue-clear", key, clear.image, VK_IMAGE_LAYOUT_UNDEFINED);
+        m_pending_render_target_clears.push_back({ key, query->image });
+        TraceTextureUpload("queue-clear", key, *query->image, VK_IMAGE_LAYOUT_UNDEFINED);
         LOG_INFO("TextureCacheInitialClearQueued: key='%s' render-target=%dx%d mip-levels=%u "
                  "transparent-black=true",
                  key.c_str(), target.width, target.height, target.mipmap_level);
@@ -741,17 +700,12 @@ void TextureCache::MarkShareReady(std::string_view key) {
     if (query_it == m_query_map.end()) return;
 
     auto* query = query_it->second;
-    if (query->persist) return;
-
-    // A texture entry is reusable only after every logical key that still references it has reached
-    // its last read. This makes per-key resize safe for shared render targets while preserving the
-    // old transient-reuse behavior for unshared effect outputs.
-    query->query_keys.erase(query_it->first);
+    if (query->use == TargetUse::Persistent) return;
     m_query_map.erase(query_it);
-    query->share_ready = query->query_keys.empty();
+    query->use = TargetUse::Available;
 }
 
-void TextureCache::purgeQueuedWorkForKey(std::string_view key) {
+void TextureCache::purgePendingUploads(std::string_view key) {
     const auto same_key = [key](const auto& work) {
         return work.key == key;
     };
@@ -761,23 +715,21 @@ void TextureCache::purgeQueuedWorkForKey(std::string_view key) {
                 TraceTextureUpload("purge-pending-image", key, upload.image, upload.old_layout);
             }
         }
-        for (const auto& clear : m_pending_render_target_clears) {
-            if (same_key(clear)) {
-                TraceTextureUpload("purge-pending-clear", key, clear.image,
-                                   VK_IMAGE_LAYOUT_UNDEFINED);
-            }
-        }
     }
     std::erase_if(m_pending_image_uploads, same_key);
-    std::erase_if(m_pending_render_target_clears, same_key);
 }
 
 void TextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
     if (m_pending_render_target_clears.empty() && m_pending_image_uploads.empty()) return;
 
+    // A name can be rebound or resized before the first submission. Clear
+    // each allocation still owned by the pool or a pass, regardless of its
+    // current name, without keeping discarded allocations alive for the GPU.
     for (const auto& clear : m_pending_render_target_clears) {
-        TraceTextureUpload("record-clear", clear.key, clear.image, VK_IMAGE_LAYOUT_UNDEFINED);
-        RecordClearNewRenderTargetToTransparentBlack(cmd, clear.image);
+        if (auto image = clear.image.lock()) {
+            TraceTextureUpload("record-clear", clear.key, *image, VK_IMAGE_LAYOUT_UNDEFINED);
+            RecordClearNewRenderTargetToTransparentBlack(cmd, *image);
+        }
     }
     m_pending_render_target_clears.clear();
 

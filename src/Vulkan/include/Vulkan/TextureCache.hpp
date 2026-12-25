@@ -41,8 +41,8 @@ struct TextureCachePendingImageUpload {
 };
 
 struct TextureCachePendingRenderTargetClear {
-    std::string     key;
-    ImageParameters image;
+    std::string key;
+    std::weak_ptr<const VmaImageParameters> image;
 };
 
 struct TextureKey {
@@ -88,7 +88,7 @@ public:
 
 private:
     std::optional<VmaImageParameters> CreateTex(TextureKey);
-    void                              purgeQueuedWorkForKey(std::string_view key);
+    void                              purgePendingUploads(std::string_view key);
 
     struct ImageCacheRevision {
         uint64_t content { 0 };
@@ -107,13 +107,14 @@ private:
     const Device&                   m_device;
     Map<std::string, CachedTexture> m_tex_map;
 
+    // A transient target gives up its lookup name at its final reader. A
+    // prepared pass can still retain its image after the name changes hands.
+    enum class TargetUse { Available, Transient, Persistent };
     struct QueryTex {
-        bool               share_ready { false };
-        bool               persist { false };
+        TargetUse          use { TargetUse::Available };
         TextureKey         content_key;
         uint64_t           generation { 0 };
         std::shared_ptr<const VmaImageParameters> image;
-        Set<std::string>   query_keys;
     };
     std::vector<std::unique_ptr<QueryTex>> m_query_texs;
     Map<std::string, QueryTex*>            m_query_map;
