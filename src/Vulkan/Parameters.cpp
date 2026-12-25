@@ -75,16 +75,6 @@ void InvalidateMovedFromExternalState(ExImageParameters& image) {
 
 } // namespace
 
-VmaBufferParameters::VmaBufferParameters()  = default;
-VmaBufferParameters::~VmaBufferParameters() = default;
-VmaBufferParameters::VmaBufferParameters(VmaBufferParameters&& o) noexcept
-    : handle(std::move(o.handle)), req_size(o.req_size) {};
-VmaBufferParameters& VmaBufferParameters::operator=(VmaBufferParameters&& o) noexcept {
-    handle   = std::move(o.handle);
-    req_size = o.req_size;
-    return *this;
-};
-
 VmaImageParameters::VmaImageParameters()  = default;
 VmaImageParameters::~VmaImageParameters() = default;
 VmaImageParameters::VmaImageParameters(VmaImageParameters&& o) noexcept

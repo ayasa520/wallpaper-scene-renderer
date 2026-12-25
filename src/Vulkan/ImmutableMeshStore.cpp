@@ -57,10 +57,8 @@ void RecordCopyBuffer(const VmaBufferParameters& dst, const VmaBufferParameters&
 ImmutableGpuBuffer::ImmutableGpuBuffer(ImmutableGpuBuffer&& o) noexcept
     : m_gpu(std::move(o.m_gpu)),
       m_stage(std::move(o.m_stage)),
-      m_allocator(o.m_allocator),
       m_size(o.m_size),
       m_copy_recorded(o.m_copy_recorded) {
-    o.m_allocator     = VK_NULL_HANDLE;
     o.m_size          = 0;
     o.m_copy_recorded = false;
 }
@@ -69,10 +67,8 @@ ImmutableGpuBuffer& ImmutableGpuBuffer::operator=(ImmutableGpuBuffer&& o) noexce
     if (this == &o) return *this;
     m_gpu             = std::move(o.m_gpu);
     m_stage           = std::move(o.m_stage);
-    m_allocator       = o.m_allocator;
     m_size            = o.m_size;
     m_copy_recorded   = o.m_copy_recorded;
-    o.m_allocator     = VK_NULL_HANDLE;
     o.m_size          = 0;
     o.m_copy_recorded = false;
     return *this;
@@ -86,23 +82,16 @@ bool ImmutableGpuBuffer::create(const Device& device, VkBufferUsageFlags usage,
     auto gpu = CreateGpuBuffer(device.vma_allocator(), usage, data.size());
     if (! gpu.has_value()) return false;
     m_gpu       = std::move(*gpu);
-    m_allocator = device.vma_allocator();
     m_size      = data.size();
 
     if (! CreateStagingBuffer(device.vma_allocator(), data.size(), m_stage)) return false;
-    void* mapped { nullptr };
-    VVK_CHECK_BOOL_RE(m_stage.handle.MapMemory(&mapped));
-    std::memcpy(mapped, data.data(), data.size());
-    m_stage.handle.UnMapMemory();
+    std::memcpy(m_stage.mappedData(), data.data(), data.size());
     m_copy_recorded = false;
     return true;
 }
 
 void ImmutableGpuBuffer::recordUpload(vvk::CommandBuffer& cmd) {
     if (! m_gpu.handle || ! m_stage.handle || m_copy_recorded || m_size == 0) return;
-    if (m_allocator != VK_NULL_HANDLE) {
-        VVK_CHECK_VOID_RE(vmaFlushAllocation(m_allocator, m_stage.handle.Allocation(), 0, m_size));
-    }
     RecordCopyBuffer(m_gpu, m_stage, m_size, cmd);
     m_copy_recorded = true;
 }
@@ -111,15 +100,11 @@ VkBuffer ImmutableGpuBuffer::handle() const {
     return m_gpu.handle ? *m_gpu.handle : VK_NULL_HANDLE;
 }
 
-void ImmutableGpuBuffer::retireStaging() {
-    m_stage     = {};
-    m_allocator = m_gpu.handle ? m_allocator : VK_NULL_HANDLE;
-}
+void ImmutableGpuBuffer::retireStaging() { m_stage = {}; }
 
 void ImmutableGpuBuffer::abandon() noexcept {
     m_gpu.handle.abandon();
     m_stage.handle.abandon();
-    m_allocator     = VK_NULL_HANDLE;
     m_size          = 0;
     m_copy_recorded = true;
 }

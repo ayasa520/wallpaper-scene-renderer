@@ -21,12 +21,11 @@ struct QueueParameters {
 
 struct VmaBufferParameters {
     vvk::VmaBuffer handle;
-    std::size_t    req_size;
+    std::size_t    req_size {};
 
-    VmaBufferParameters();
-    ~VmaBufferParameters();
-    VmaBufferParameters(VmaBufferParameters&& o) noexcept;
-    VmaBufferParameters& operator=(VmaBufferParameters&& o) noexcept;
+    uint8_t* mappedData() const {
+        return static_cast<uint8_t*>(handle.AllocationInfo().pMappedData);
+    }
 };
 
 struct BufferParameters {

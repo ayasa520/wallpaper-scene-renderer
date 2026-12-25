@@ -63,7 +63,6 @@ private:
         VkDeviceSize    size { 0 };
     };
 
-    VkResult      mapStageBuf();
     VirtualBlock* newVirtualBlock(VkDeviceSize);
     bool          increaseBuf(VkDeviceSize);
     void          markDirty(VkDeviceSize offset, VkDeviceSize size);
@@ -75,7 +74,6 @@ private:
 
     VkBufferUsageFlags m_usage;
 
-    void*                     m_stage_raw { nullptr };
     std::vector<VirtualBlock> m_virtual_blocks {};
 
     VmaBufferParameters m_stage_buf;

@@ -42,7 +42,6 @@ public:
 private:
     VmaBufferParameters m_gpu;
     VmaBufferParameters m_stage;
-    VmaAllocator        m_allocator { VK_NULL_HANDLE };
     VkDeviceSize        m_size { 0 };
     bool                m_copy_recorded { false };
 };

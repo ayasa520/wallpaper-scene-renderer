@@ -355,13 +355,10 @@ BuildImageUploadJob(const Device& device, std::string_view key, const Image& ima
 
     for (const auto& mipmap : image_slot.mipmaps) {
         VmaBufferParameters buf;
-        if (!CreateStagingBuffer(device.vma_allocator(), static_cast<u32>(mipmap.size), buf)) {
+        if (!CreateStagingBuffer(device.vma_allocator(), mipmap.size, buf)) {
             return std::nullopt;
         }
-        void* mapped = nullptr;
-        VVK_CHECK_ACT(return std::nullopt, buf.handle.MapMemory(&mapped));
-        memcpy(mapped, mipmap.data.get(), static_cast<u32>(mipmap.size));
-        buf.handle.UnMapMemory();
+        std::memcpy(buf.mappedData(), mipmap.data.get(), mipmap.size);
         upload.stage_bufs.emplace_back(std::move(buf));
         upload.extents.push_back(VkExtent3D {
             static_cast<u32>(mipmap.width),

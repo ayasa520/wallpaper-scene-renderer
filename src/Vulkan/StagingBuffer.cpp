@@ -155,42 +155,28 @@ StagingBuffer::VirtualBlock* StagingBuffer::newVirtualBlock(VkDeviceSize nsize) 
              m_virtual_blocks.size());
     return &block;
 }
-bool StagingBuffer::increaseBuf(VkDeviceSize nsize) {
-    if (m_stage_raw == nullptr) {
-        VVK_CHECK_BOOL_RE(mapStageBuf());
-    }
-    auto newsize = m_stage_buf.req_size + nsize;
-    // do double copy
-    std::vector<uint8_t> tmp;
-    tmp.resize(newsize);
-    memcpy(tmp.data(), m_stage_raw, m_stage_buf.req_size);
 
-    m_stage_raw = nullptr;
-    m_stage_buf.handle.UnMapMemory();
-    m_stage_buf.handle = nullptr;
+bool StagingBuffer::increaseBuf(VkDeviceSize additional_size) {
+    VmaBufferParameters next;
+    const auto old_size = m_stage_buf.req_size;
+    if (!CreateStagingBuffer(m_device.vma_allocator(), old_size + additional_size, next)) return false;
 
-    if (! CreateStagingBuffer(m_device.vma_allocator(), newsize, m_stage_buf)) return false;
-    VVK_CHECK_BOOL_RE(mapStageBuf());
-    memcpy(m_stage_raw, tmp.data(), newsize);
-
-    m_gpu_buf.handle = nullptr;
+    std::memcpy(next.mappedData(), m_stage_buf.mappedData(), old_size);
+    std::memset(next.mappedData() + old_size, 0, additional_size);
+    m_stage_buf = std::move(next);
+    m_gpu_buf = {};
     markAllDirty();
-    LOG_INFO("increase buffer size: %d", nsize);
     return true;
 }
 
 bool StagingBuffer::allocate() {
     if (! CreateStagingBuffer(m_device.vma_allocator(), m_size_step, m_stage_buf)) return false;
-    VVK_CHECK_BOOL_RE(m_stage_buf.handle.MapMemory(&m_stage_raw));
     auto* block = newVirtualBlock(m_size_step);
     m_dirty_ranges.reserve(2048);
     return block != nullptr;
 }
 
 void StagingBuffer::destroy() {
-    if (m_stage_raw != nullptr) {
-        m_stage_buf.handle.UnMapMemory();
-    }
     for (auto& block : m_virtual_blocks) {
         if (block.enabled) {
             vmaClearVirtualBlock(block.handle);
@@ -273,18 +259,12 @@ void StagingBuffer::unallocateSubRef(StagingBufferRef& ref) {
     ref.m_virtual_index = 0;
 }
 
-VkResult StagingBuffer::mapStageBuf() { return m_stage_buf.handle.MapMemory(&m_stage_raw); }
-
 bool StagingBuffer::writeToBuf(const StagingBufferRef& ref, std::span<const uint8_t> data,
                                size_t offset) {
     CHECK_REF(ref, return false);
 
-    if (m_stage_raw == nullptr) {
-        mapStageBuf();
-    }
-    VkDeviceSize size = std::min(ref.size - offset, data.size());
-    uint8_t*     raw  = (uint8_t*)m_stage_raw;
-    std::copy(data.begin(), data.begin() + size, raw + ref.offset + offset);
+    const auto size = std::min<VkDeviceSize>(ref.size - offset, data.size());
+    std::copy_n(data.begin(), size, m_stage_buf.mappedData() + ref.offset + offset);
     markDirty(ref.offset + offset, size);
     return true;
 }
@@ -292,14 +272,9 @@ bool StagingBuffer::writeToBuf(const StagingBufferRef& ref, std::span<const uint
 bool StagingBuffer::fillBuf(const StagingBufferRef& ref, size_t offset, size_t size, uint8_t c) {
     CHECK_REF(ref, return false);
 
-    if (m_stage_raw == nullptr) {
-        mapStageBuf();
-    }
-    VkDeviceSize size_     = std::min(ref.size - offset, size);
-    uint8_t*     raw       = (uint8_t*)m_stage_raw;
-    uint8_t*     raw_begin = raw + ref.offset + offset;
-    std::fill(raw_begin, raw_begin + size_, c);
-    markDirty(ref.offset + offset, size_);
+    size = std::min<VkDeviceSize>(ref.size - offset, size);
+    std::fill_n(m_stage_buf.mappedData() + ref.offset + offset, size, c);
+    markDirty(ref.offset + offset, size);
     return true;
 }
 
@@ -315,15 +290,7 @@ bool StagingBuffer::recordUpload(vvk::CommandBuffer& cmd) {
         return true;
     }
     coalesceDirtyRanges();
-    if (m_stage_raw != nullptr) {
-        m_stage_buf.handle.UnMapMemory();
-        m_stage_raw = nullptr;
-    }
     for (const auto& range : m_dirty_ranges) {
-        VVK_CHECK_BOOL_RE(vmaFlushAllocation(m_device.vma_allocator(),
-                                             m_stage_buf.handle.Allocation(),
-                                             range.offset,
-                                             range.size));
         RecordCopyBufferRange(m_gpu_buf, m_stage_buf, range.offset, range.size, cmd);
     }
     m_dirty_ranges.clear();

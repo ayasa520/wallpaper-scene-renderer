@@ -638,7 +638,6 @@ struct VideoTextureCache::Entry {
     video::FrameFormat format;
     GstVideoFormat pixel_format { GST_VIDEO_FORMAT_RGBA };
     VmaBufferParameters staging;
-    void* staging_mapped { nullptr };
     bool     paused { false };
     bool     stopped { false };
     bool     loop { true };
@@ -675,7 +674,6 @@ struct VideoTextureCache::Entry {
     }
 
     ~Entry() {
-        if (staging_mapped) staging.handle.UnMapMemory();
         gst_clear_buffer(&va_source);
         stopPipeline();
     }
@@ -974,20 +972,15 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
     const auto& decoder = entry.plan.current();
 
     if (decoder.transfer == video::Transfer::System) {
-        if (!entry.staging_mapped) {
+        if (!entry.staging.handle) {
             const auto size = static_cast<std::size_t>(entry.width) * entry.height * 4;
-            if (!CreateStagingBuffer(m_device.vma_allocator(), size, entry.staging) ||
-                entry.staging.handle.MapMemory(&entry.staging_mapped) != VK_SUCCESS)
-                return false;
+            if (!CreateStagingBuffer(m_device.vma_allocator(), size, entry.staging)) return false;
         }
 
         const video::FrameFormat::Target target {
             entry.pixel_format, static_cast<int>(entry.width), static_cast<int>(entry.height)
         };
-        if (!entry.format.convert(buffer, entry.staging_mapped, target)) return false;
-        if (vmaFlushAllocation(m_device.vma_allocator(), entry.staging.handle.Allocation(),
-                               0, entry.staging.req_size) != VK_SUCCESS)
-            return false;
+        if (!entry.format.convert(buffer, entry.staging.mappedData(), target)) return false;
         entry.uploaded();
         return true;
     }
