@@ -49,7 +49,7 @@ inline void SetAttachmentLoadOp(BlendMode bm, VkAttachmentLoadOp& load_op) {
     }
 }
 
-inline TextureKey ToTexKey(wallpaper::SceneRenderTarget rt) {
+inline TextureKey ToTexKey(const wallpaper::SceneRenderTarget& rt) {
     return TextureKey {
         .width        = rt.width,
         .height       = rt.height,

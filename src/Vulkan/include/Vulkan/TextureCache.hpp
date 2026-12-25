@@ -75,12 +75,8 @@ public:
     ImageSlotsRef                    CreateTex(Image&);
     std::optional<ImageSlotsRef>     FindTex(std::string_view key) const;
 
-    std::optional<ImageParameters> Query(std::string_view key, TextureKey content_hash,
+    std::optional<ImageParameters> Query(const std::string& key, const TextureKey& target,
                                          bool persist = false);
-    // A generation identifies a physical allocation for the lifetime of this cache.
-    // Pass recreation and pooled reuse retain it; replacement assigns a new value even
-    // if the driver reuses a handle. Query must establish the key before this lookup.
-    uint64_t RenderTargetGeneration(std::string_view key) const;
 
     void RecordUploads(vvk::CommandBuffer&);
     void RetireCompletedUploads();
@@ -108,11 +104,9 @@ private:
     Map<std::string, ImageCacheRevision>  m_tex_revision_map;
 
     struct QueryTex {
-        idx                index { 0 };
         bool               share_ready { false };
         bool               persist { false };
         TextureKey         content_key;
-        TexHash            content_hash { 0 };
         uint64_t           generation { 0 };
         std::shared_ptr<const VmaImageParameters> image;
         Set<std::string>   query_keys;

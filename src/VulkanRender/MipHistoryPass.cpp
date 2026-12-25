@@ -55,7 +55,7 @@ void MipHistoryPass::Bind(Scene& scene, const Device& device, RenderingResources
         return;
     }
     m_target = *image;
-    const uint64_t generation = device.tex_cache().RenderTargetGeneration(m_desc.target);
+    const uint64_t generation = m_target.allocation_generation;
     auto& history = rr.mip_history;
     const bool replaced = history.generation != generation;
     if (replaced) {

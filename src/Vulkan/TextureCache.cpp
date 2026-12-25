@@ -516,8 +516,7 @@ ImageSlotsRef TextureCache::CreateTex(Image& image) {
 }
 
 std::optional<ImageSlotsRef> TextureCache::FindTex(std::string_view key) const {
-    const std::string key_string(key);
-    const auto        texture_it = m_tex_map.find(key_string);
+    const auto texture_it = m_tex_map.find(key);
     if (texture_it == m_tex_map.end()) return std::nullopt;
     if (!TextureSlotsResident(texture_it->second)) return std::nullopt;
     return ImageSlotsRef(texture_it->second);
@@ -668,145 +667,89 @@ void TextureCache::RetireUnusedRenderTargets() {
     }
 }
 
-std::optional<ImageParameters> TextureCache::Query(std::string_view key, TextureKey content_hash,
-                                                   bool persist) {
-    const std::string key_string(key);
-    const TexHash     tex_hash = TextureKey::HashValue(content_hash);
-    const auto image_for_query = [](const QueryTex& query) {
+std::optional<ImageParameters> TextureCache::Query(const std::string& key,
+                                                   const TextureKey& target, bool persist) {
+    const auto bind = [persist](QueryTex& query) {
+        query.share_ready = false;
+        query.persist     = persist;
         ImageParameters image(query.image);
-        image.allocation_revision = query.content_key.allocation_revision;
+        image.allocation_revision   = query.content_key.allocation_revision;
         image.allocation_generation = query.generation;
         return image;
     };
-    auto queue_initial_clear = [&](const std::shared_ptr<const VmaImageParameters>& image) {
-        if (content_hash.usage == TexUsage::DEPTH) return;
-        // The render target may be sampled by a feedback pass before a writer touches it. Keep the
-        // deterministic transparent-black bootstrap, but record it into the renderer's next frame
-        // command buffer so visibility changes do not force a synchronous DeviceWaitIdle.
-        purgeQueuedWorkForKey(key_string);
-        m_pending_render_target_clears.push_back(TextureCachePendingRenderTargetClear {
-            .key   = key_string,
-            .image = ImageParameters(image),
-        });
-        TraceTextureUpload("queue-clear", key, ImageParameters(image), VK_IMAGE_LAYOUT_UNDEFINED);
-        LOG_INFO("TextureCacheInitialClearQueued: key='%s' render-target=%dx%d mip-levels=%u "
-                 "transparent-black=true",
-                 key_string.c_str(),
-                 content_hash.width,
-                 content_hash.height,
-                 content_hash.mipmap_level);
-    };
 
-    if (exists(m_query_map, key_string)) {
-        auto* query = m_query_map.find(key_string)->second;
+    QueryTex* replace = nullptr;
+    if (const auto it = m_query_map.find(key); it != m_query_map.end()) {
+        auto* query = it->second;
+        if (query->content_key == target) return bind(*query);
 
-        if (!(query->content_key == content_hash)) {
-            // Resource-only render graph refreshes must behave like particle updates: keep the
-            // graph and unrelated GPU resources alive, then resize only the specific offscreen
-            // image whose render-target contract changed. The old cache returned stale images for
-            // an existing key until the entire cache was cleared, which made minute-level text
-            // bridge updates recreate every scene texture and caused visible hitches.
-            LOG_INFO("TextureCache: resize cached render target key='%s' previousHash=%zu nextHash=%zu "
-                     "previousSize=[%u, %u] nextSize=[%d, %d] previousRevision=%llu nextRevision=%llu",
-                     key_string.c_str(),
-                     query->content_hash,
-                     tex_hash,
-                     query->image->extent.width,
-                     query->image->extent.height,
-                     content_hash.width,
-                     content_hash.height,
-                     static_cast<unsigned long long>(query->content_key.allocation_revision),
-                     static_cast<unsigned long long>(content_hash.allocation_revision));
+        LOG_INFO("TextureCache: resize cached render target key='%s' previousHash=%zu nextHash=%zu "
+                 "previousSize=[%u, %u] nextSize=[%d, %d] previousRevision=%llu nextRevision=%llu",
+                 key.c_str(), TextureKey::HashValue(query->content_key), TextureKey::HashValue(target),
+                 query->image->extent.width, query->image->extent.height, target.width, target.height,
+                 static_cast<unsigned long long>(query->content_key.allocation_revision),
+                 static_cast<unsigned long long>(target.allocation_revision));
 
-            if (query->query_keys.size() > 1) {
-                // A reusable image can be shared by multiple logical render-target keys. When only
-                // one key changes size, detach that key into a fresh cache entry so the remaining
-                // users keep sampling their still-valid image instead of being silently resized.
-                query->query_keys.erase(key_string);
-                m_query_map.erase(key_string);
-            } else {
-                if (auto opt = CreateTex(content_hash); opt.has_value()) {
-                    // A replaced allocation remains alive through any prepared consumer that
-                    // still holds it while the graph's other bindings are being refreshed.
-                    query->image = std::make_shared<VmaImageParameters>(std::move(opt.value()));
-                    query->generation   = ++m_render_target_generation;
-                    query->content_key  = content_hash;
-                    query->content_hash = tex_hash;
-                    query->share_ready  = false;
-                    query->persist      = persist;
-                    query->query_keys.clear();
-                    query->query_keys.insert(key_string);
-                    m_query_map[key_string] = query;
-                    queue_initial_clear(query->image);
-                    TraceRenderTargetAllocation("replace", key, *query->image, query->generation,
-                                                query->persist);
-                    return image_for_query(*query);
-                }
-                return std::nullopt;
-            }
+        // A resized name may leave other passes using the original allocation. Only an
+        // exclusively bound name can keep its entry and replace the image in place.
+        if (query->query_keys.size() == 1) {
+            replace = query;
         } else {
-            query->share_ready = false;
-            query->persist     = persist;
-
-            return image_for_query(*query);
+            query->query_keys.erase(key);
+            m_query_map.erase(it);
         }
-    };
-
-    for (auto& query : m_query_texs) {
-        if (! (query->share_ready)) continue;
-        if (!(query->content_key == content_hash)) continue;
-
-        query->share_ready = false;
-        query->persist     = persist;
-        query->query_keys.insert(key_string);
-
-        m_query_map[key_string] = &(*query);
-
-        TraceRenderTargetAllocation("share", key, *query->image, query->generation, query->persist);
-        return image_for_query(*query);
     }
 
-    auto image = CreateTex(content_hash);
-    if (!image.has_value()) return std::nullopt;
-    m_query_texs.emplace_back(std::make_unique<QueryTex>());
-    auto& query                   = *m_query_texs.back();
-    m_query_map[key_string] = &query;
+    if (!replace) {
+        for (auto& query : m_query_texs) {
+            if (!query->share_ready || !(query->content_key == target)) continue;
 
-    query.index        = (idx)m_query_texs.size() - 1;
-    query.content_key  = content_hash;
-    query.content_hash = tex_hash;
-    query.query_keys.insert(key_string);
-    query.persist = persist;
-    query.image = std::make_shared<VmaImageParameters>(std::move(image.value()));
-    query.generation = ++m_render_target_generation;
-    queue_initial_clear(query.image);
-    TraceRenderTargetAllocation("create", key, *query.image, query.generation, query.persist);
-    return image_for_query(query);
-}
+            query->query_keys.insert(key);
+            m_query_map.emplace(key, query.get());
+            TraceRenderTargetAllocation("share", key, *query->image, query->generation, persist);
+            return bind(*query);
+        }
+    }
 
-uint64_t TextureCache::RenderTargetGeneration(std::string_view key) const {
-    return m_query_map.at(std::string(key))->generation;
+    auto image = CreateTex(target);
+    if (!image) return std::nullopt;
+    auto* query = replace;
+    if (!query) {
+        query = m_query_texs.emplace_back(std::make_unique<QueryTex>()).get();
+        query->query_keys.insert(key);
+        m_query_map.emplace(key, query);
+    }
+    query->content_key = target;
+    query->image       = std::make_shared<VmaImageParameters>(std::move(*image));
+    query->generation  = ++m_render_target_generation;
+
+    // Feedback passes can sample an allocation before its first writer. Queue the
+    // transparent initial clear in the next frame, alongside other pending uploads.
+    if (target.usage != TexUsage::DEPTH) {
+        purgeQueuedWorkForKey(key);
+        const auto& clear = m_pending_render_target_clears.emplace_back(
+            TextureCachePendingRenderTargetClear { key, ImageParameters(query->image) });
+        TraceTextureUpload("queue-clear", key, clear.image, VK_IMAGE_LAYOUT_UNDEFINED);
+        LOG_INFO("TextureCacheInitialClearQueued: key='%s' render-target=%dx%d mip-levels=%u "
+                 "transparent-black=true",
+                 key.c_str(), target.width, target.height, target.mipmap_level);
+    }
+    TraceRenderTargetAllocation(replace ? "replace" : "create", key, *query->image,
+                                query->generation, persist);
+    return bind(*query);
 }
 
 void TextureCache::MarkShareReady(std::string_view key) {
-    const std::string key_string(key);
-    const auto query_it = m_query_map.find(key_string);
+    const auto query_it = m_query_map.find(key);
     if (query_it == m_query_map.end()) return;
 
-    // Copy the cached QueryTex pointer before erasing the lookup entry. Holding a reference to the
-    // map value across `erase()` leaves a dangling reference, and minute-rollover text bridge
-    // refreshes hit that path when the final effect pass releases the resized clock source.
     auto* query = query_it->second;
-    if (query == nullptr) {
-        m_query_map.erase(query_it);
-        return;
-    }
     if (query->persist) return;
 
     // A texture entry is reusable only after every logical key that still references it has reached
     // its last read. This makes per-key resize safe for shared render targets while preserving the
     // old transient-reuse behavior for unshared effect outputs.
-    query->query_keys.erase(key_string);
+    query->query_keys.erase(query_it->first);
     m_query_map.erase(query_it);
     query->share_ready = query->query_keys.empty();
 }
