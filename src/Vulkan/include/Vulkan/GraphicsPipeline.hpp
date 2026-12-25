@@ -3,6 +3,7 @@
 #include "Core/MapSet.hpp"
 #include "Spv.hpp"
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 
@@ -25,7 +26,7 @@ struct CachedGraphicsPipelineState {
     vvk::Pipeline       handle;
     vvk::PipelineLayout layout;
     vvk::RenderPass     pass;
-    std::vector<vvk::DescriptorSetLayout> descriptor_layouts;
+    vvk::DescriptorSetLayout descriptor_layout;
 
     void abandon() noexcept;
 };
@@ -54,17 +55,10 @@ struct PipelineParameters {
     // mirroring game-engine PSO caches where visibility/resource residency is separate from
     // pipeline lifetime.
     std::string cache_key;
-    std::vector<VkDescriptorSetLayout> descriptor_layouts;
     std::shared_ptr<CachedGraphicsPipelineState> cached_state;
 
     void bindCachedState(std::shared_ptr<CachedGraphicsPipelineState>);
     void resetCachedState();
-};
-
-struct DescriptorSetInfo {
-    bool push_descriptor { false };
-
-    std::vector<VkDescriptorSetLayoutBinding> bindings;
 };
 
 class Device;
@@ -72,34 +66,24 @@ class Device;
 class GraphicsPipeline : NoCopy, NoMove {
 public:
     GraphicsPipeline();
-    ~GraphicsPipeline();
 
-    void toDefault();
     bool create(const Device&, vvk::RenderPass&, PipelineParameters&,
+                std::span<const VkDescriptorSetLayoutBinding> descriptors,
                 GraphicsPipelineStateCache* cache = nullptr);
 
     VkPipelineMultisampleStateCreateInfo   multisample {};
     VkPipelineRasterizationStateCreateInfo raster {};
     VkPipelineDepthStencilStateCreateInfo  depth {};
 
-    ShaderSpv*  getShaderSpv(VkShaderStageFlagBits) const;
-    const auto& pass() const { return m_pass; }
-
     GraphicsPipeline& setColorBlendStates(std::span<const VkPipelineColorBlendAttachmentState>);
-    GraphicsPipeline& setLogicOp(bool enable, VkLogicOp);
-
-    // required after default
-    GraphicsPipeline& setRenderPass(vvk::RenderPass);
-    GraphicsPipeline& addDescriptorSetInfo(std::span<const DescriptorSetInfo>);
     GraphicsPipeline& addStage(Uni_ShaderSpv&&);
     GraphicsPipeline& addInputAttributeDescription(std::span<const VkVertexInputAttributeDescription>);
     GraphicsPipeline& addInputBindingDescription(std::span<const VkVertexInputBindingDescription>);
     GraphicsPipeline& setTopology(VkPrimitiveTopology);
 
 private:
-    std::string buildCacheKey(std::string_view compatibility_key) const;
-
-    vvk::RenderPass m_pass;
+    std::string buildCacheKey(std::string_view compatibility_key,
+                              std::span<const VkDescriptorSetLayoutBinding> descriptors) const;
 
     VkPipelineInputAssemblyStateCreateInfo         m_input_assembly {};
     std::vector<VkVertexInputBindingDescription>   m_input_bind_descriptions;
@@ -107,9 +91,7 @@ private:
 
     VkPipelineViewportStateCreateInfo                m_view;
     VkPipelineColorBlendStateCreateInfo              m_color;
-    std::vector<VkDynamicState>                      m_dynamic_states;
     std::vector<VkPipelineColorBlendAttachmentState> m_color_attachments;
-    std::vector<DescriptorSetInfo>                   m_descriptor_set_infos;
     Map<VkShaderStageFlagBits, Uni_ShaderSpv>        m_stage_spv_map;
 };
 

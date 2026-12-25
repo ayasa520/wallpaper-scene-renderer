@@ -134,7 +134,6 @@ struct ShaderDrawPipelineContext {
     const ShaderDrawData& data;
     const SceneMesh&      mesh;
     const SceneMaterial&  material;
-    const DescriptorSetInfo& descriptor_info;
     const std::vector<VkVertexInputBindingDescription>& binding_descriptions;
     const std::vector<VkVertexInputAttributeDescription>& attribute_descriptions;
     const ShaderDrawRenderState& render_state;

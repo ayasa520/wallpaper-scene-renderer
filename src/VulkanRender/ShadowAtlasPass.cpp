@@ -281,9 +281,7 @@ bool ShadowAtlasPass::ensurePipeline(const Device& device, RenderingResources& r
         });
     }
 
-    DescriptorSetInfo descriptor_info;
-    descriptor_info.push_descriptor = true;
-    descriptor_info.bindings        = {
+    constexpr std::array descriptors {
         VkDescriptorSetLayoutBinding {
             .binding         = 0,
             .descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -294,7 +292,6 @@ bool ShadowAtlasPass::ensurePipeline(const Device& device, RenderingResources& r
 
     PipelineParameters params;
     GraphicsPipeline   pipeline;
-    pipeline.toDefault();
     // The atlas stores reversed depth (near = 1, far = 0) like the scene, so the nearest caster
     // wins with GREATER against a 0-cleared tile.
     pipeline.depth.depthTestEnable  = VK_TRUE;
@@ -308,8 +305,7 @@ bool ShadowAtlasPass::ensurePipeline(const Device& device, RenderingResources& r
     pipeline.raster.depthBiasSlopeFactor = -4.0f;
     params.debug_name = "ShadowAtlas";
     params.cache_key  = "ShadowAtlas|d32|greater|slope-bias|no-color|" + key;
-    pipeline.addDescriptorSetInfo(spanone { descriptor_info })
-        .setColorBlendStates(std::span<const VkPipelineColorBlendAttachmentState>())
+    pipeline.setColorBlendStates(std::span<const VkPipelineColorBlendAttachmentState>())
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .addInputBindingDescription(spanone { bind })
         .addInputAttributeDescription(attrs);
@@ -317,7 +313,7 @@ bool ShadowAtlasPass::ensurePipeline(const Device& device, RenderingResources& r
         if (! spv) return false;
         pipeline.addStage(std::make_unique<ShaderSpv>(*spv));
     }
-    if (! pipeline.create(device, pass, params, rr.pipeline_cache.get())) {
+    if (! pipeline.create(device, pass, params, descriptors, rr.pipeline_cache.get())) {
         LOG_ERROR("ShadowAtlas: pipeline create failed %s", key.c_str());
         return false;
     }

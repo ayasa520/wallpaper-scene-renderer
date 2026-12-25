@@ -210,13 +210,11 @@ bool MaskedDrawRenderer::prepareProgram(const Device& device, RenderingResources
         if (!pass) return false;
 
         GraphicsPipeline pipeline;
-        pipeline.toDefault();
         pipeline.multisample.rasterizationSamples = invocation.sample_count;
         pipeline.multisample.alphaToCoverageEnable =
             invocation.alpha_to_coverage && invocation.sample_count > VK_SAMPLE_COUNT_1_BIT;
         ApplyShaderDrawMaterialPipelineState(material, invocation, pipeline);
-        pipeline.addDescriptorSetInfo(spanone {contract.descriptors})
-            .setColorBlendStates(spanone {blend})
+        pipeline.setColorBlendStates(spanone {blend})
             .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
             .addInputBindingDescription(contract.bindings)
             .addInputAttributeDescription(contract.attributes);
@@ -228,7 +226,7 @@ bool MaskedDrawRenderer::prepareProgram(const Device& device, RenderingResources
             : "MaskedDrawClipped|" + ShaderDrawPipelineCompatibilityKey(load, false,
                 VK_ATTACHMENT_LOAD_OP_DONT_CARE, attachment, invocation.sample_count,
                 invocation.resolve_msaa);
-        if (!pipeline.create(device, *pass, prepared, resources.pipeline_cache.get())) return false;
+        if (!pipeline.create(device, *pass, prepared, contract.descriptors, resources.pipeline_cache.get())) return false;
         if (wallpaper::diagnostics::Options().trace_masked_draw) {
             LOG_INFO("MaskedDrawPipeline: layer=%d node='%s' role=%s blend=%d pipeline=%p "
                      "render-pass=%p shared-depth=%s test=%s write=%s compare=%u "

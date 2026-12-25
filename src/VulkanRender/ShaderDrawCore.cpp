@@ -1090,7 +1090,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
     }
 
     std::vector<Uni_ShaderSpv> spvs;
-    DescriptorSetInfo          descriptor_info;
+    std::vector<VkDescriptorSetLayoutBinding> descriptors;
     ShaderReflected            ref;
     {
         SceneShader& shader = *(mesh.Material()->customShader.shader);
@@ -1100,25 +1100,8 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
             return false;
         }
 
-        auto& bindings = descriptor_info.bindings;
-        bindings.resize(ref.binding_map.size());
-
-        /*
-        LOG_INFO("----shader------");
-        LOG_INFO("%s", shader.name.c_str());
-        LOG_INFO("--inputs:");
-        for (auto& i : ref.input_location_map) {
-            LOG_INFO("%d %s", i.second, i.first.c_str());
-        }
-        LOG_INFO("--bindings:");
-        */
-
-        std::transform(
-            ref.binding_map.begin(), ref.binding_map.end(), bindings.begin(), [](auto& item) {
-                // LOG_INFO("%d %s", item.second.binding, item.first.c_str());
-                return item.second;
-            });
-
+        descriptors.reserve(ref.binding_map.size());
+        for (const auto& [name, binding] : ref.binding_map) descriptors.push_back(binding);
         PopulateTextureBindingsFromReflection(m_desc, ref, m_desc.vk_textures.size());
     }
 
@@ -1240,9 +1223,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
         if (! opt.has_value()) return false;
         auto& pass = opt.value();
 
-        descriptor_info.push_descriptor = true;
         GraphicsPipeline pipeline;
-        pipeline.toDefault();
         pipeline.multisample.rasterizationSamples = m_desc.sample_count;
         pipeline.multisample.alphaToCoverageEnable =
             m_desc.alpha_to_coverage && m_desc.sample_count > VK_SAMPLE_COUNT_1_BIT;
@@ -1251,8 +1232,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
             "CustomShaderPass[node=" +
             (m_desc.draw.Valid() ? m_desc.draw.Name() : std::string("(null)")) +
             ",output=" + m_desc.output + "]";
-        pipeline.addDescriptorSetInfo(spanone { descriptor_info })
-            .setColorBlendStates(spanone { render_state.color_blend })
+        pipeline.setColorBlendStates(spanone { render_state.color_blend })
             .setTopology(ToTopology(mesh))
             .addInputBindingDescription(bind_descriptions)
             .addInputAttributeDescription(attr_descriptions);
@@ -1265,7 +1245,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
             attachment,
             m_desc.sample_count,
             m_desc.resolve_msaa);
-        if (! pipeline.create(device, pass, m_desc.pipeline, rr.pipeline_cache.get())) return false;
+        if (! pipeline.create(device, pass, m_desc.pipeline, descriptors, rr.pipeline_cache.get())) return false;
 
         if (m_extension != nullptr &&
             ! m_extension->preparePipelines(
@@ -1275,7 +1255,6 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
                     .data                   = m_desc,
                     .mesh                   = mesh,
                     .material               = *mesh.Material(),
-                    .descriptor_info        = descriptor_info,
                     .binding_descriptions   = bind_descriptions,
                     .attribute_descriptions = attr_descriptions,
                     .render_state           = render_state,
@@ -1585,7 +1564,7 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
     if (m_extension != nullptr && ! m_extension->configure(device, m_desc, mesh)) return false;
 
     std::vector<Uni_ShaderSpv> spvs;
-    DescriptorSetInfo          descriptor_info;
+    std::vector<VkDescriptorSetLayoutBinding> descriptors;
     ShaderReflected            ref;
     {
         SceneShader& shader = *(mesh.Material()->customShader.shader);
@@ -1594,12 +1573,8 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
             return false;
         }
 
-        auto& bindings = descriptor_info.bindings;
-        bindings.resize(ref.binding_map.size());
-        std::transform(
-            ref.binding_map.begin(), ref.binding_map.end(), bindings.begin(), [](auto& item) {
-                return item.second;
-            });
+        descriptors.reserve(ref.binding_map.size());
+        for (const auto& [name, binding] : ref.binding_map) descriptors.push_back(binding);
         PopulateTextureBindingsFromReflection(m_desc, ref, mesh.Material()->textures.size());
     }
 
@@ -1649,9 +1624,7 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
     if (! opt.has_value()) return false;
     auto& pass = opt.value();
 
-    descriptor_info.push_descriptor = true;
     GraphicsPipeline pipeline;
-    pipeline.toDefault();
     pipeline.multisample.rasterizationSamples = m_desc.sample_count;
     pipeline.multisample.alphaToCoverageEnable =
         m_desc.alpha_to_coverage && m_desc.sample_count > VK_SAMPLE_COUNT_1_BIT;
@@ -1667,14 +1640,13 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
         attachment,
         m_desc.sample_count,
         m_desc.resolve_msaa);
-    pipeline.addDescriptorSetInfo(spanone { descriptor_info })
-        .setColorBlendStates(spanone { render_state.color_blend })
+    pipeline.setColorBlendStates(spanone { render_state.color_blend })
         .setTopology(ToTopology(mesh))
         .addInputBindingDescription(bind_descriptions)
         .addInputAttributeDescription(attr_descriptions);
     for (auto& spv : spvs) pipeline.addStage(std::move(spv));
 
-    return pipeline.create(device, pass, m_desc.pipeline, rr.pipeline_cache.get());
+    return pipeline.create(device, pass, m_desc.pipeline, descriptors, rr.pipeline_cache.get());
 }
 
 bool ShaderDrawCore::refreshResources(Scene& scene, const Device& device,

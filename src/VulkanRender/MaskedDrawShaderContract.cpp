@@ -26,9 +26,9 @@ bool ReflectMaskedDrawShaderContract(const SceneMesh& mesh, const SceneMaterial&
                   material.name.c_str(), reflection.blocks.size());
         return false;
     }
-    contract.descriptors.push_descriptor = true;
+    contract.descriptors.reserve(reflection.binding_map.size());
     for (const auto& [name, binding] : reflection.binding_map) {
-        contract.descriptors.bindings.push_back(binding);
+        contract.descriptors.push_back(binding);
         if (binding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
             contract.uniform_binding = binding.binding;
         }

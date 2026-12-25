@@ -286,9 +286,7 @@ bool CreateTextPipelinesForPrimitive(const Device&                         devic
     const auto compiled_shaders = CompileTextShaders();
     if (!compiled_shaders.has_value()) return false;
 
-    DescriptorSetInfo descriptor_info;
-    descriptor_info.push_descriptor = true;
-    descriptor_info.bindings = {
+    constexpr std::array descriptors {
         VkDescriptorSetLayoutBinding {
             .binding = 0,
             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -334,15 +332,13 @@ bool CreateTextPipelinesForPrimitive(const Device&                         devic
     }
 
     GraphicsPipeline pipeline;
-    pipeline.toDefault();
     pipeline.multisample.rasterizationSamples =
         sample_count > VK_SAMPLE_COUNT_1_BIT ? sample_count : VK_SAMPLE_COUNT_1_BIT;
     // Both ordinary translucent and additive glyph coverage are read-only depth consumers.
     // Enabling owner testing must not turn transparent atlas texels into depth writers.
     pipeline.depth.depthWriteEnable = false;
     pipeline.depth.depthCompareOp = VK_COMPARE_OP_GREATER;
-    pipeline.addDescriptorSetInfo(std::span<const DescriptorSetInfo>(&descriptor_info, 1))
-        .setColorBlendStates(std::span<const VkPipelineColorBlendAttachmentState>(&blend_state, 1))
+    pipeline.setColorBlendStates(std::span<const VkPipelineColorBlendAttachmentState>(&blend_state, 1))
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .addInputBindingDescription(
             std::span<const VkVertexInputBindingDescription>(&vertex_layout->binding, 1))
@@ -366,7 +362,7 @@ bool CreateTextPipelinesForPrimitive(const Device&                         devic
         parameters.cache_key = TextPipelineCompatibilityKey(
             clear_before_draw, blend_mode, alpha_write_policy, sample_count, resolve_msaa,
             shared_depth);
-        return pipeline.create(device, *render_pass, parameters, rr.pipeline_cache.get());
+        return pipeline.create(device, *render_pass, parameters, descriptors, rr.pipeline_cache.get());
     };
     if (!create_pipeline(glyph_depth_test, debug_name, glyph_pipeline)) return false;
     // A background can retain either depth selection while the owner changes glyph testing.

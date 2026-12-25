@@ -54,14 +54,12 @@ bool MaskedDrawComposite::prepare(const Device& device, RenderingResources& reso
     std::vector<Uni_ShaderSpv> stages;
     if (!CompileAndLinkShaderUnits(units, options, stages)) return false;
 
-    DescriptorSetInfo descriptors;
-    descriptors.push_descriptor = true;
-    descriptors.bindings.push_back({
+    constexpr VkDescriptorSetLayoutBinding descriptor {
         .binding = 0,
         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         .descriptorCount = 1,
         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-    });
+    };
 
     // Each source has already undergone its own alpha blending into an R8 image.
     // Multiplication must read that completed coverage and the retained destination
@@ -82,14 +80,12 @@ bool MaskedDrawComposite::prepare(const Device& device, RenderingResources& reso
     if (!pass) return false;
 
     GraphicsPipeline pipeline;
-    pipeline.toDefault();
-    pipeline.addDescriptorSetInfo(spanone {descriptors})
-        .setColorBlendStates(spanone {blend})
+    pipeline.setColorBlendStates(spanone {blend})
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     for (auto& stage : stages) pipeline.addStage(std::move(stage));
     m_pipeline.debug_name = "MaskedDrawComposite";
     m_pipeline.cache_key = "MaskedDrawComposite|format=r8|load=load|samples=1";
-    return pipeline.create(device, *pass, m_pipeline, resources.pipeline_cache.get());
+    return pipeline.create(device, *pass, m_pipeline, spanone { descriptor }, resources.pipeline_cache.get());
 }
 
 void MaskedDrawComposite::record(RenderingResources& resources, VkFramebuffer framebuffer,

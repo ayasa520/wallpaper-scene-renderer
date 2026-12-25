@@ -167,9 +167,7 @@ bool VolumetricsSingleFillPass::ensurePipeline(const Device& device, RenderingRe
         },
     };
 
-    DescriptorSetInfo descriptor_info;
-    descriptor_info.push_descriptor = true;
-    descriptor_info.bindings        = {
+    constexpr std::array descriptors {
         VkDescriptorSetLayoutBinding {
             .binding         = 0,
             .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -179,15 +177,13 @@ bool VolumetricsSingleFillPass::ensurePipeline(const Device& device, RenderingRe
     };
 
     GraphicsPipeline pipeline;
-    pipeline.toDefault();
     m_pipeline.debug_name = "VolumetricsSingleFill";
     m_pipeline.cache_key  = "VolumetricsSingleFill|rgba8|nearest-depth-blit";
-    pipeline.addDescriptorSetInfo(spanone { descriptor_info })
-        .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)
+    pipeline.setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)
         .addInputBindingDescription(spanone { bind })
         .addInputAttributeDescription(attr);
     for (auto& spv : spvs) pipeline.addStage(std::move(spv));
-    if (! pipeline.create(device, pass, m_pipeline, rr.pipeline_cache.get())) {
+    if (! pipeline.create(device, pass, m_pipeline, descriptors, rr.pipeline_cache.get())) {
         LOG_ERROR("VolumetricsSingleFill: pipeline create failed");
         return false;
     }

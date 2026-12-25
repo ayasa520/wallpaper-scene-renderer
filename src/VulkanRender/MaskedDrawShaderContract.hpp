@@ -16,7 +16,7 @@ namespace wallpaper::vulkan
 
 struct MaskedDrawShaderContract {
     ShaderReflected reflection;
-    DescriptorSetInfo descriptors;
+    std::vector<VkDescriptorSetLayoutBinding> descriptors;
     std::vector<VkVertexInputBindingDescription> bindings;
     std::vector<VkVertexInputAttributeDescription> attributes;
     std::array<int32_t, WE_GLTEX_NAMES.size()> texture_bindings;
