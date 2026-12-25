@@ -630,6 +630,9 @@ void VulkanRender::Impl::DestroyRenderingResource(RenderingResources& rr) {}
 void VulkanRender::Impl::drawFrame(Scene& scene) {
     if (m_device_faulted) return;
     if (! (m_inited && m_pass_loaded)) return;
+    // Polling video can overwrite a CUDA transfer buffer or retire the VA
+    // surface still read by the last offscreen command buffer.
+    if (!drainOffscreenFrame()) return;
     // The QuickJS host records getVideoTexture().play()/pause() decisions on Scene before the
     // renderer polls GStreamer. Applying them here keeps hidden authored videos from decoding
     // while prepared passes can still reuse the last uploaded frame when they are invisible.
@@ -861,9 +864,6 @@ bool VulkanRender::Impl::drainOffscreenFrame() {
 void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
     RenderingResources& rr = m_rendering_resources;
     if (!m_ex_swapchain) {
-        return;
-    }
-    if (!drainOffscreenFrame()) {
         return;
     }
     m_gpu_profiler.collect(*m_device);

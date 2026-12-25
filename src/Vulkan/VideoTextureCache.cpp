@@ -902,61 +902,6 @@ CreateVideoImage(const Device& device, uint32_t width, uint32_t height, const Te
     return std::nullopt;
 }
 
-VkResult TransitionImageLayout(const vvk::Queue& queue, vvk::CommandBuffer& cmd,
-                               const ImageParameters& image, VkImageLayout old_layout,
-                               VkImageLayout new_layout) {
-    VkResult result;
-    do {
-        result = cmd.Begin(VkCommandBufferBeginInfo {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-            .pNext = nullptr,
-            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        });
-        if (result != VK_SUCCESS) break;
-
-        VkImageMemoryBarrier barrier {
-            .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext            = nullptr,
-            .oldLayout        = old_layout,
-            .newLayout        = new_layout,
-            .image            = image.handle,
-            .subresourceRange =
-                VkImageSubresourceRange {
-                    .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                    .baseMipLevel   = 0,
-                    .levelCount     = 1,
-                    .baseArrayLayer = 0,
-                    .layerCount     = 1,
-                },
-        };
-        barrier.srcAccessMask = old_layout == VK_IMAGE_LAYOUT_UNDEFINED
-            ? VkAccessFlags {}
-            : VkAccessFlags(VK_ACCESS_MEMORY_READ_BIT);
-        barrier.dstAccessMask = new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-            ? VkAccessFlags(VK_ACCESS_SHADER_READ_BIT)
-            : VkAccessFlags(VK_ACCESS_TRANSFER_WRITE_BIT);
-        cmd.PipelineBarrier(old_layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-                                                                    : VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
-                                : VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            VK_DEPENDENCY_BY_REGION_BIT,
-                            barrier);
-
-        result = cmd.End();
-        if (result != VK_SUCCESS) break;
-
-        VkSubmitInfo submit {
-            .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .pNext              = nullptr,
-            .commandBufferCount = 1,
-            .pCommandBuffers    = cmd.address(),
-        };
-        result = queue.Submit(submit);
-    } while (false);
-    return result;
-}
-
 std::optional<uint32_t> FindMemoryType(const vvk::PhysicalDevice& gpu,
                                        uint32_t memory_type_bits,
                                        VkMemoryPropertyFlags preferred_flags) {
@@ -1525,15 +1470,13 @@ struct VideoTextureCache::Entry {
     std::string key;
     std::vector<uint8_t> encoded;
     VmaImageParameters image;
-    VmaBufferParameters staging;
     CudaExternalBuffer cuda_rgba_buffer;
     DmabufImportedImage va_imported_image;
-    uint8_t* staging_mapped { nullptr };
+    GstBuffer* va_source { nullptr };
     uint32_t width { 0 };
     uint32_t height { 0 };
-    bool     dirty { false };
-    bool     cuda_rgba_dirty { false };
-    bool     va_dmabuf_dirty { false };
+    bool     initialized { false };
+    bool     upload_pending { false };
     bool     warned_size_mismatch { false };
     bool     warned_unexpected_format { false };
     bool     warned_cuda_interop_failed { false };
@@ -1583,7 +1526,7 @@ struct VideoTextureCache::Entry {
             cuda_module = nullptr;
             cuda_kernel = nullptr;
         }
-        if (staging_mapped != nullptr) staging.handle.UnMapMemory();
+        gst_clear_buffer(&va_source);
         if (pipeline != nullptr) (void)gst_element_set_state(pipeline, GST_STATE_NULL);
         if (bus != nullptr) gst_object_unref(bus);
         if (appsink_elem != nullptr) gst_object_unref(appsink_elem);
@@ -1594,10 +1537,7 @@ struct VideoTextureCache::Entry {
 };
 
 VideoTextureCache::VideoTextureCache(const Device& device, VideoTextureDecoderSettings settings)
-    : m_device(device), m_settings(settings) {
-    if (! gst_is_initialized()) gst_init(nullptr, nullptr);
-    ConfigureDecoderRanks(MakeDecoderSettings(m_settings));
-}
+    : m_device(device), m_settings(std::move(settings)) {}
 
 VideoTextureCache::~VideoTextureCache() = default;
 
@@ -1615,12 +1555,6 @@ const VideoTextureCache::Entry* VideoTextureCache::find(std::string_view key) co
             return entry != nullptr && entry->key == key;
         });
     return it == m_entries.end() ? nullptr : it->get();
-}
-
-void VideoTextureCache::allocateCmd() {
-    const auto& pool = m_device.cmd_pool();
-    VVK_CHECK(pool.Allocate(1, VK_COMMAND_BUFFER_LEVEL_PRIMARY, m_cmds));
-    m_cmd = vvk::CommandBuffer(m_cmds[0], m_device.handle().Dispatch());
 }
 
 void VideoTextureCache::stopPipeline(Entry& entry) {
@@ -1996,7 +1930,10 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
                 entry.warned_size_mismatch = true;
             }
             entry.va_imported_image = std::move(imported.value());
-            entry.va_dmabuf_dirty = true;
+            // An imported fd keeps the allocation alive but does not reserve the
+            // surface in the decoder's pool. Hold the source through the copy.
+            gst_buffer_replace(&entry.va_source, buffer);
+            entry.upload_pending = true;
             entry.uploaded_sample_count++;
             entry.eos_loop_waiting_for_sample = false;
             entry.eos_loop_rebuild_attempted = false;
@@ -2149,7 +2086,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
             return false;
         }
 
-        entry.cuda_rgba_dirty = true;
+        entry.upload_pending = true;
         entry.uploaded_sample_count++;
         entry.eos_loop_waiting_for_sample = false;
         entry.eos_loop_rebuild_attempted = false;
@@ -2201,6 +2138,12 @@ ImageSlotsRef VideoTextureCache::Acquire(std::string_view key,
     entry->height = static_cast<uint32_t>(std::max(
         1, texture.mapHeight > 0 ? texture.mapHeight
                                  : (texture.height > 0 ? texture.height : image.slots[0].height)));
+    // Most scenes have no video textures. Avoid probing the driver and scanning
+    // GStreamer plugins until the first embedded video actually needs a decoder.
+    if (m_entries.empty()) {
+        if (!gst_is_initialized()) gst_init(nullptr, nullptr);
+        ConfigureDecoderRanks(MakeDecoderSettings(m_settings));
+    }
     const auto codec = ProbeVideoTextureCodec(entry->key, entry->encoded);
     if (!codec) return {};
     const auto decoder_selection =
@@ -2229,35 +2172,6 @@ ImageSlotsRef VideoTextureCache::Acquire(std::string_view key,
         LOG_ERROR("create video texture image for '%s' failed", entry->key.c_str());
         return {};
     }
-
-    if (! CreateStagingBuffer(m_device.vma_allocator(),
-                              static_cast<size_t>(entry->width) * entry->height * 4u,
-                              entry->staging)) {
-        LOG_ERROR("create video staging buffer for '%s' failed", entry->key.c_str());
-        return {};
-    }
-    {
-        void* mapped = nullptr;
-        if (entry->staging.handle.MapMemory(&mapped) == VK_SUCCESS) {
-            entry->staging_mapped = static_cast<uint8_t*>(mapped);
-            std::memset(entry->staging_mapped, 0, entry->staging.req_size);
-            (void)vmaFlushAllocation(m_device.vma_allocator(),
-                                     entry->staging.handle.Allocation(),
-                                     0,
-                                     entry->staging.req_size);
-        }
-    }
-
-    if (! m_cmd) allocateCmd();
-    if (TransitionImageLayout(m_device.graphics_queue().handle,
-                              m_cmd,
-                              ImageParameters(entry->image),
-                              VK_IMAGE_LAYOUT_UNDEFINED,
-                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) != VK_SUCCESS) {
-        LOG_ERROR("transition video texture '%s' image layout failed", entry->key.c_str());
-        return {};
-    }
-    VVK_CHECK(m_device.handle().WaitIdle());
 
     if (initial_state == VideoTexturePlaybackState::Stopped) {
         entry->paused = true;
@@ -2474,11 +2388,14 @@ void VideoTextureCache::PublishRuntimeStates(
 void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
     for (auto& entry_ptr : m_entries) {
         auto& entry = *entry_ptr;
-        if (entry.pipeline_failed) continue;
+        if (entry.initialized && !entry.upload_pending) continue;
 
-        if (! entry.dirty && ! entry.cuda_rgba_dirty && ! entry.va_dmabuf_dirty) continue;
-        const bool use_cuda_rgba = entry.cuda_rgba_dirty && entry.cuda_rgba_buffer.buffer != VK_NULL_HANDLE;
-        const bool use_va_dmabuf = entry.va_dmabuf_dirty && entry.va_imported_image.image != VK_NULL_HANDLE;
+        // The first draw already records all texture uploads before sampling.
+        // Transition here so acquiring a video needs no separate queue submit
+        // or device-wide wait. A stopped video starts with transparent pixels.
+        const bool use_cuda_rgba = entry.upload_pending && IsNvidiaCudaPath(entry.transfer_path);
+        const bool use_va_dmabuf = entry.upload_pending &&
+                                    entry.transfer_path == VideoTextureTransferPath::VaMemoryBgra;
 
         if (use_cuda_rgba) {
             VkBufferMemoryBarrier cuda_to_transfer {
@@ -2526,9 +2443,10 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
         VkImageMemoryBarrier to_transfer {
             .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .pNext            = nullptr,
-            .srcAccessMask    = VK_ACCESS_SHADER_READ_BIT,
+            .srcAccessMask    = entry.initialized ? VkAccessFlags(VK_ACCESS_SHADER_READ_BIT) : 0u,
             .dstAccessMask    = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .oldLayout        = entry.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                  : VK_IMAGE_LAYOUT_UNDEFINED,
             .newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .image            = *entry.image.handle,
             .subresourceRange =
@@ -2540,12 +2458,17 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                     .layerCount     = 1,
                 },
         };
-        cmd.PipelineBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        cmd.PipelineBarrier(entry.initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                                              : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                             VK_PIPELINE_STAGE_TRANSFER_BIT,
                             VK_DEPENDENCY_BY_REGION_BIT,
                             to_transfer);
 
-        if (use_va_dmabuf) {
+        if (!entry.upload_pending) {
+            constexpr VkClearColorValue transparent {};
+            cmd.ClearColorImage(*entry.image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                &transparent, to_transfer.subresourceRange);
+        } else if (use_va_dmabuf) {
             VkImageCopy copy {
                 .srcSubresource =
                     VkImageSubresourceLayers {
@@ -2592,7 +2515,7 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                 .imageExtent = VkExtent3D { entry.width, entry.height, 1 },
             };
             VkBufferImageCopy copy_regions[] { copy };
-            cmd.CopyBufferToImage(use_cuda_rgba ? entry.cuda_rgba_buffer.buffer : *entry.staging.handle,
+            cmd.CopyBufferToImage(entry.cuda_rgba_buffer.buffer,
                                   *entry.image.handle,
                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                   copy_regions);
@@ -2612,9 +2535,8 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             VK_DEPENDENCY_BY_REGION_BIT,
                             to_shader);
-        entry.dirty = false;
-        entry.cuda_rgba_dirty = false;
-        entry.va_dmabuf_dirty = false;
+        entry.initialized = true;
+        entry.upload_pending = false;
     }
 }
 
@@ -2648,7 +2570,6 @@ std::size_t VideoTextureCache::GetTrackedBytes() const {
     for (const auto& entry : m_entries) {
         if (! entry) continue;
         if (entry->image.handle) total += static_cast<std::size_t>(entry->image.handle.AllocationSize());
-        if (entry->staging.handle) total += static_cast<std::size_t>(entry->staging.handle.AllocationSize());
         if (entry->cuda_rgba_buffer.buffer != VK_NULL_HANDLE) {
             total += static_cast<std::size_t>(entry->cuda_rgba_buffer.size);
         }

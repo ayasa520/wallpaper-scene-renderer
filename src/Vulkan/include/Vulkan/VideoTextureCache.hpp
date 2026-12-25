@@ -67,7 +67,6 @@ private:
 
     Entry*       find(std::string_view key);
     const Entry* find(std::string_view key) const;
-    void         allocateCmd();
     bool         startPipeline(Entry&);
     void         stopPipeline(Entry&);
     bool         restartPipeline(Entry&);
@@ -82,8 +81,6 @@ private:
 
     const Device& m_device;
     VideoTextureDecoderSettings m_settings;
-    vvk::CommandBuffers m_cmds;
-    vvk::CommandBuffer  m_cmd;
     std::vector<std::unique_ptr<Entry>> m_entries;
     bool m_globally_paused { false };
     // Keep completion identities unique across decoder retirement and recreation within this
