@@ -522,7 +522,7 @@ public:
         int SampleCount(bool has_3d_models) const {
             const int q = has_3d_models ? quality : 0;
             if (q <= 0) return 1;
-            if (device_samples > 1) return device_samples;
+            if (device_samples > 0) return device_samples;
             return RequestedSampleCount(q);
         }
     };

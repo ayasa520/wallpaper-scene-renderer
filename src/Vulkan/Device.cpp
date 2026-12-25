@@ -17,6 +17,8 @@ void EnumateDeviceExts(const vvk::PhysicalDevice& gpu, wallpaper::Set<std::strin
     for (auto& ext : properties) {
         set.insert(ext.extensionName);
     }
+    if (!set.contains(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME))
+        set.erase(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
 }
 
 } // namespace

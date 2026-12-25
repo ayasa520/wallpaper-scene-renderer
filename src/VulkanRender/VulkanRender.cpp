@@ -68,10 +68,9 @@ constexpr std::array base_device_exts {
     // be enabled explicitly (VUID-vkCreateDevice-ppEnabledExtensionNames-01387).
     Extension { false, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME },
     Extension { false, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME },
-    // Vulkan 1.1 exposes depth attachment resolves through these two extensions.
-    // The scene-depth consumer requires their SAMPLE_ZERO resolve mode.
-    Extension { true, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME },
-    Extension { true, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME },
+    // Only multisampled model depth needs a separate resolve pass.
+    Extension { false, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME },
+    Extension { false, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME },
     Extension { true, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME },
     Extension { true, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME },
     Extension { true, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME },

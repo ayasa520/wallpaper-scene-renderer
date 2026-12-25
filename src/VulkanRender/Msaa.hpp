@@ -39,9 +39,15 @@ namespace vulkan
 {
 
 inline VkSampleCountFlagBits MsaaSupportedSampleCount(const Device& device, int requested) {
-    if (requested <= 1) return VK_SAMPLE_COUNT_1_BIT;
-    const VkSampleCountFlags bits = device.limits().framebufferColorSampleCounts &
-                                    device.limits().framebufferDepthSampleCounts;
+    // Scene color and depth are both sampled attachments. A single-sample
+    // depth image can be read directly when a hardware resolve is unavailable.
+    if (requested <= 1 || !device.supportExt(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME))
+        return VK_SAMPLE_COUNT_1_BIT;
+    const auto& limits = device.limits();
+    const VkSampleCountFlags bits = limits.framebufferColorSampleCounts &
+                                    limits.framebufferDepthSampleCounts &
+                                    limits.sampledImageColorSampleCounts &
+                                    limits.sampledImageDepthSampleCounts;
     for (int n = requested; n > 1; n >>= 1) {
         const auto flag = static_cast<VkSampleCountFlagBits>(n);
         if ((bits & static_cast<VkSampleCountFlags>(flag)) ==
