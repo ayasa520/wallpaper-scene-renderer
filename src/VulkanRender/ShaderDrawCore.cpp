@@ -866,7 +866,7 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
             if (scene.dirtyImportedTextureKeys.count(tex_name) == 0) {
                 if (auto cached_slots = device.tex_cache().FindTex(tex_name);
                     cached_slots.has_value()) {
-                    desc.vk_textures[i] = *cached_slots;
+                    desc.vk_textures[i] = std::move(*cached_slots);
                     continue;
                 }
             } else {
@@ -884,7 +884,7 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
                                                             : nullptr);
             }
             if (image) {
-                if (scene.textures.count(tex_name) != 0 && scene.textures.at(tex_name).isVideo) {
+                if (texture_it != scene.textures.end() && texture_it->second.isVideo) {
                     const auto paused_it = scene.videoTexturePaused.find(tex_name);
                     const bool stopped   = scene.videoTextureStopped.count(tex_name) != 0;
                     // Hidden video passes are kept prepared so visibility flips are cheap, but the
@@ -900,7 +900,7 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
                             : (initially_paused ? wallpaper::VideoTexturePlaybackState::Paused
                                                 : wallpaper::VideoTexturePlaybackState::Playing);
                     img_slots = device.video_tex_cache().Acquire(
-                        tex_name, scene.textures.at(tex_name), *image, initial_state);
+                        tex_name, texture_it->second, *image, initial_state);
                 } else {
                     img_slots = device.tex_cache().CreateTex(*image);
                     if (static_scene_texture) {
@@ -913,7 +913,7 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
                 continue;
             }
         }
-        desc.vk_textures[i] = img_slots;
+        desc.vk_textures[i] = std::move(img_slots);
     }
 
     auto&      tex_name  = desc.output;
@@ -1738,7 +1738,7 @@ bool ShaderDrawCore::refreshImportedTextureBindings(Scene& scene, const Device& 
         const auto& texture_key = m_desc.textures[texture_index];
         if (scene.dirtyImportedTextureResourceKeys.count(texture_key) == 0) continue;
 
-        const auto cached_slots = device.tex_cache().FindTex(texture_key);
+        auto cached_slots = device.tex_cache().FindTex(texture_key);
         if (!cached_slots.has_value() || cached_slots->slots.empty()) {
             LOG_ERROR("ImportedTexturePassRebind: cached texture missing layer=%d node='%s' "
                       "output='%s' slot=%zu key='%s'",
@@ -1753,7 +1753,7 @@ bool ShaderDrawCore::refreshImportedTextureBindings(Scene& scene, const Device& 
         if (m_desc.vk_textures.size() < m_desc.textures.size()) {
             m_desc.vk_textures.resize(m_desc.textures.size());
         }
-        m_desc.vk_textures[texture_index] = *cached_slots;
+        m_desc.vk_textures[texture_index] = std::move(*cached_slots);
     }
 
     bool extension_affected = false;

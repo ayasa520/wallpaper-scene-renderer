@@ -131,18 +131,7 @@ ExImageParameters& ExImageParameters::operator=(ExImageParameters&& o) noexcept 
     return *this;
 }
 
-ImageSlots::ImageSlots()  = default;
-ImageSlots::~ImageSlots() = default;
-ImageSlots::ImageSlots(ImageSlots&& o) noexcept: slots(std::move(o.slots)) {}
-ImageSlots& ImageSlots::operator=(ImageSlots&& o) noexcept {
-    slots = std::move(o.slots);
-    return *this;
-}
-
-ImageSlotsRef::ImageSlotsRef()  = default;
-ImageSlotsRef::~ImageSlotsRef() = default;
-ImageSlotsRef::ImageSlotsRef(const ImageSlots& o)
-    : slots(std::vector<ImageParameters>(o.slots.begin(), o.slots.end())) {}
+ImageSlotsRef::ImageSlotsRef(const ImageSlots& o): slots(o.slots.begin(), o.slots.end()) {}
 
 } // namespace vulkan
 } // namespace wallpaper

@@ -108,13 +108,12 @@ struct ImageParameters {
     }
 };
 
-struct ImageSlots : NoCopy {
+struct ImageSlots {
     std::vector<VmaImageParameters> slots;
 
-    ImageSlots();
-    ~ImageSlots();
-    ImageSlots(ImageSlots&& o) noexcept;
-    ImageSlots& operator=(ImageSlots&& o) noexcept;
+    ImageSlots() = default;
+    ImageSlots(ImageSlots&&) noexcept = default;
+    ImageSlots& operator=(ImageSlots&&) noexcept = default;
 };
 
 struct ImageSlotsRef {
@@ -126,8 +125,7 @@ struct ImageSlotsRef {
         if (active > 0 && active >= std::ssize(slots)) return slots[0];
         return slots[(usize)active];
     }
-    ImageSlotsRef();
-    ~ImageSlotsRef();
+    ImageSlotsRef() = default;
     ImageSlotsRef(const ImageSlots&);
 };
 

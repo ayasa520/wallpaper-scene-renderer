@@ -109,7 +109,7 @@ bool MaskedDrawRenderer::refreshTextures(Scene& scene, const Device& device,
         const auto& name = groups[i].maskTexture;
         if (scene.dirtyImportedTextureKeys.count(name) == 0) {
             if (auto cached = device.tex_cache().FindTex(name); cached.has_value()) {
-                m_textures[i] = *cached;
+                m_textures[i] = std::move(*cached);
                 continue;
             }
         } else {
