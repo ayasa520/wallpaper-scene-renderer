@@ -72,6 +72,8 @@ struct ShaderDrawRequest {
 struct ShaderDrawState {
     std::vector<ImageSlotsRef> vk_textures;
     std::vector<i32>           vk_tex_binding;
+    std::vector<VkImageMemoryBarrier> input_barriers;
+    VkPipelineStageFlags input_stages {};
     ImageParameters            vk_output;
     ImageParameters            vk_resolve;
     VkSampleCountFlagBits      sample_count { VK_SAMPLE_COUNT_1_BIT };

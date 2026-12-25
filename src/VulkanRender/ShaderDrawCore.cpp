@@ -808,6 +808,8 @@ VkDeviceSize GrowDynamicSuballocationSize(VkDeviceSize current_size,
 bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& device,
                                      ShaderDrawData& desc) {
     desc.vk_textures.resize(desc.textures.size());
+    desc.input_barriers.clear();
+    desc.input_stages = 0;
     for (wallpaper::usize i = 0; i < desc.textures.size(); i++) {
         auto& tex_name = desc.textures[i];
         if (tex_name.empty()) {
@@ -835,8 +837,30 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
                 desc.vk_textures[i] = {};
                 continue;
             }
-            img_slots.slots.clear();
-            img_slots.slots.push_back(opt.value());
+            // Only graph targets are written as attachments. File textures
+            // and decoded frames already become shader-readable in their
+            // upload commands. Rebuild these dependencies with the bindings
+            // whenever a resize or graph change replaces a physical image.
+            const bool depth = rt.comparisonDepth || tex_name == wallpaper::SpecTex_ShadowAtlas;
+            desc.input_stages |= depth ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+                                       : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            desc.input_barriers.push_back({
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+                                       : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = opt->handle,
+                .subresourceRange = {
+                    .aspectMask = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                    .levelCount = VK_REMAINING_MIP_LEVELS,
+                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
+                },
+            });
+            img_slots.slots.push_back(std::move(*opt));
         } else if (wallpaper::IsSpecTex(tex_name)) {
             LOG_ERROR("CustomShaderPassRefresh: missing input render target node='%s' "
                       "output='%s' slot=%zu texture='%s'",
@@ -1948,14 +1972,6 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
 
     auto&                   cmd    = rr.command;
     auto&                   outext = m_desc.vk_output.extent;
-    const auto is_comparison_depth = [&](usize i) {
-        if (i >= m_desc.textures.size()) return false;
-        const auto& name = m_desc.textures[i];
-        if (name == SpecTex_ShadowAtlas) return true;
-        if (m_desc.scene == nullptr) return false;
-        const auto it = m_desc.scene->renderTargets.find(name);
-        return it != m_desc.scene->renderTargets.end() && it->second.comparisonDepth;
-    };
     DrawDescriptors descriptors;
     for (usize i = 0; i < m_desc.vk_textures.size(); ++i) {
         const int binding = m_desc.vk_tex_binding[i];
@@ -1968,40 +1984,9 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
     }
     descriptors.bind(rr, m_desc.pipeline);
 
-    for (usize i = 0; i < m_desc.vk_textures.size(); i++) {
-        auto& slot = m_desc.vk_textures[i];
-        if (slot.slots.empty()) continue;
-        auto& img = slot.getActive();
-        const bool comparison_depth = is_comparison_depth(i);
-        VkImageSubresourceRange srang {
-            .aspectMask     = comparison_depth ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                               : VK_IMAGE_ASPECT_COLOR_BIT,
-            .baseMipLevel   = 0,
-            .levelCount     = VK_REMAINING_ARRAY_LAYERS,
-            .baseArrayLayer = 0,
-            .layerCount     = VK_REMAINING_MIP_LEVELS,
-        };
-
-        VkImageMemoryBarrier imb {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            // Color inputs wait on the previous color-attachment write. The shadow atlas is a
-            // depth comparison target written by late fragment tests, then sampled with
-            // texSample2DCompare.
-            .srcAccessMask    = comparison_depth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
-                                                 : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            .dstAccessMask    = VK_ACCESS_SHADER_READ_BIT,
-            .oldLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .image            = img.handle,
-            .subresourceRange = srang,
-        };
-
-        cmd.PipelineBarrier(comparison_depth ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
-                                             : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                            VK_DEPENDENCY_BY_REGION_BIT,
-                            imb);
+    if (!m_desc.input_barriers.empty()) {
+        cmd.PipelineBarrier(m_desc.input_stages, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_DEPENDENCY_BY_REGION_BIT, {}, {}, m_desc.input_barriers);
     }
 
     m_desc.depth_clear_value.depthStencil = { m_desc.depth_clear, 0 };
@@ -2141,6 +2126,7 @@ void ShaderDrawCore::destroy(RenderingResources& rr) {
     m_desc.fb.reset();
     m_desc.vk_textures.clear();
     m_desc.vk_tex_binding.clear();
+    m_desc.input_barriers.clear();
     m_desc.vk_output              = {};
     m_desc.vk_resolve             = {};
     m_desc.depth_stencil_image_ref = nullptr;
