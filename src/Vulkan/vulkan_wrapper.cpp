@@ -532,10 +532,10 @@ void PhysicalDevice::GetFormatProperties2(VkFormat format, VkFormatProperties2& 
     dld->vkGetPhysicalDeviceFormatProperties2(handle, format, &properties);
 }
 
-std::vector<VkDrmFormatModifierProperties2EXT>
-PhysicalDevice::GetDrmFormatModifierProperties2(VkFormat format) const {
-    VkDrmFormatModifierPropertiesList2EXT modifier_list {
-        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT,
+std::vector<VkDrmFormatModifierPropertiesEXT>
+PhysicalDevice::GetDrmFormatModifierProperties(VkFormat format) const {
+    VkDrmFormatModifierPropertiesListEXT modifier_list {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
     };
     VkFormatProperties2 properties {
         .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
@@ -545,7 +545,7 @@ PhysicalDevice::GetDrmFormatModifierProperties2(VkFormat format) const {
     if (modifier_list.drmFormatModifierCount == 0)
         return {};
 
-    std::vector<VkDrmFormatModifierProperties2EXT> modifiers(modifier_list.drmFormatModifierCount);
+    std::vector<VkDrmFormatModifierPropertiesEXT> modifiers(modifier_list.drmFormatModifierCount);
     modifier_list.pDrmFormatModifierProperties = modifiers.data();
     GetFormatProperties2(format, properties);
     return modifiers;

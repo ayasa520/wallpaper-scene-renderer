@@ -414,7 +414,7 @@ public:
 
     VkFormatProperties GetFormatProperties(VkFormat) const noexcept;
     void GetFormatProperties2(VkFormat, VkFormatProperties2&) const noexcept;
-    std::vector<VkDrmFormatModifierProperties2EXT> GetDrmFormatModifierProperties2(VkFormat) const;
+    std::vector<VkDrmFormatModifierPropertiesEXT> GetDrmFormatModifierProperties(VkFormat) const;
 
     VkResult EnumerateDeviceExtensionProperties(std::vector<VkExtensionProperties>&) const;
 

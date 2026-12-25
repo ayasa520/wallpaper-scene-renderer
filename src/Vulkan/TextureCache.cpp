@@ -97,10 +97,9 @@ void TraceRenderTargetAllocation(const char* action, std::string_view key,
 }
 
 constexpr uint32_t kDefaultDmabufFourcc = DRM_FORMAT_ABGR8888;
-constexpr VkFormatFeatureFlags2 kRequiredDmabufFeatures =
-    static_cast<VkFormatFeatureFlags2>(VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) |
-    static_cast<VkFormatFeatureFlags2>(VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) |
-    static_cast<VkFormatFeatureFlags2>(VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+constexpr VkFormatFeatureFlags kRequiredDmabufFeatures =
+    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 
 std::vector<uint64_t> FilterSupportedDrmModifiers(const vvk::PhysicalDevice& gpu,
                                                   VkFormat                   format,
@@ -108,7 +107,7 @@ std::vector<uint64_t> FilterSupportedDrmModifiers(const vvk::PhysicalDevice& gpu
     if (preferred_modifiers.empty())
         return {};
 
-    const auto supported_modifiers = gpu.GetDrmFormatModifierProperties2(format);
+    const auto supported_modifiers = gpu.GetDrmFormatModifierProperties(format);
     std::vector<uint64_t> usable_modifiers;
     usable_modifiers.reserve(preferred_modifiers.size());
 
@@ -116,7 +115,7 @@ std::vector<uint64_t> FilterSupportedDrmModifiers(const vvk::PhysicalDevice& gpu
         const auto it =
             std::find_if(supported_modifiers.begin(),
                          supported_modifiers.end(),
-                         [preferred_modifier](const VkDrmFormatModifierProperties2EXT& candidate) {
+                         [preferred_modifier](const VkDrmFormatModifierPropertiesEXT& candidate) {
                              return candidate.drmFormatModifier == preferred_modifier &&
                                  (candidate.drmFormatModifierTilingFeatures &
                                   kRequiredDmabufFeatures) == kRequiredDmabufFeatures;
