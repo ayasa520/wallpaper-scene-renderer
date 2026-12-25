@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -66,7 +67,12 @@ void ConfigureParticleMesh(SceneMesh& mesh, uint32_t count, const ParticleRender
                                   : WE_IN_TEXCOORDC2;
     attrs.push_back({ uv.data(), VertexType::FLOAT2 });
     mesh.AddVertexArray(SceneVertexArray(attrs, static_cast<size_t>(count) * 4));
-    mesh.AddIndexArray(SceneIndexArray(count));
+    // Every quad has six indices. SceneIndexArray allocates three 32-bit
+    // words per unit, enough for one 16-bit quad or half of a 32-bit quad.
+    constexpr size_t max_short_quads = (std::numeric_limits<uint16_t>::max() + 1u) / 4;
+    const bool wide = count > max_short_quads;
+    mesh.SetIndexElementBytes(wide ? 4 : 2);
+    mesh.AddIndexArray(SceneIndexArray(static_cast<size_t>(count) * (wide ? 2 : 1)));
     mesh.SetPrimitive(MeshPrimitive::TRIANGLE);
 }
 

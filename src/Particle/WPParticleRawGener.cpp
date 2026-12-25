@@ -3,7 +3,6 @@
 #include <Eigen/Dense>
 #include <algorithm>
 #include <array>
-#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -306,56 +305,27 @@ bool GenSpriteParticleData(std::span<const std::unique_ptr<ParticleInstance>> in
     });
 }
 
-class ParticleQuadIndexWriter {
-public:
-    ParticleQuadIndexWriter(SceneIndexArray& indices, ParticleRenderDiagnostics diagnostics)
-        : indices_(indices), diagnostics_(diagnostics) {}
-
-    bool SetQuadCount(size_t quad_count) {
-        constexpr size_t kIndicesPerQuad = 6;
-        constexpr size_t kVerticesPerQuad = 4;
-        constexpr size_t kMaxQuadCount =
-            (static_cast<size_t>(std::numeric_limits<uint16_t>::max()) + 1) /
-            kVerticesPerQuad;
-        const size_t capacity = indices_.PackedUint16CapacityCount() / kIndicesPerQuad;
-        if (quad_count > kMaxQuadCount || quad_count > capacity) {
-            LOG_ERROR("particle quad index capacity exceeded object='%.*s' material='%.*s' "
-                      "renderer=%s expansion=%s requested=%zu capacity=%zu uint16-limit=%zu",
-                      static_cast<int>(diagnostics_.object_name.size()),
-                      diagnostics_.object_name.data(),
-                      static_cast<int>(diagnostics_.material_name.size()),
-                      diagnostics_.material_name.data(),
-                      diagnostics_.renderer_name,
-                      diagnostics_.expansion_name,
-                      quad_count,
-                      capacity,
-                      kMaxQuadCount);
-            return false;
-        }
-
-        const size_t initialized_quad_count =
-            indices_.PackedUint16DataCount() / kIndicesPerQuad;
-        for (size_t quad = initialized_quad_count; quad < quad_count; quad++) {
-            const uint16_t base = static_cast<uint16_t>(quad * kVerticesPerQuad);
-            const std::array<uint16_t, kIndicesPerQuad> values {
-                base,
-                static_cast<uint16_t>(base + 1),
-                static_cast<uint16_t>(base + 3),
-                static_cast<uint16_t>(base + 1),
-                static_cast<uint16_t>(base + 2),
-                static_cast<uint16_t>(base + 3),
-            };
-            indices_.AssignHalf(quad * kIndicesPerQuad, values);
-        }
-
-        indices_.SetPackedUint16RenderDataCount(quad_count * kIndicesPerQuad);
-        return true;
+// The mesh allocates index and vertex storage for the same number of quads.
+// Extend the persistent index prefix only when the live vertex count reaches a
+// new high. Shrinking the draw leaves those indices available for later frames.
+template<typename Index>
+void SetParticleQuadCount(SceneIndexArray& indices, size_t count) {
+    constexpr size_t per_quad = 6;
+    const size_t initialized = indices.DataSizeOf() / (sizeof(Index) * per_quad);
+    for (size_t quad = initialized; quad < count; ++quad) {
+        const auto base = quad * 4;
+        const std::array<Index, per_quad> values {
+            static_cast<Index>(base),     static_cast<Index>(base + 1),
+            static_cast<Index>(base + 3), static_cast<Index>(base + 1),
+            static_cast<Index>(base + 2), static_cast<Index>(base + 3),
+        };
+        if constexpr (sizeof(Index) == 2)
+            indices.AssignHalf(quad * per_quad, values);
+        else
+            indices.Assign(quad * per_quad, values);
     }
-
-private:
-    SceneIndexArray&          indices_;
-    ParticleRenderDiagnostics diagnostics_;
-};
+    indices.SetRenderDataCount(count * per_quad * sizeof(Index) / sizeof(uint32_t));
+}
 
 bool GenRopeParticleData(const ParticleInstance& instance, bool thick_format,
                          ParticleVertexWriter& writer, float alpha_multiplier) {
@@ -531,7 +501,7 @@ bool GenRopeTrailData(std::span<const std::unique_ptr<ParticleInstance>> instanc
 void ResetParticleOutput(SceneMesh& mesh) noexcept {
     if (mesh.VertexCount() > 0) mesh.GetVertexArray(0).ResetSize();
     if (mesh.IndexCount() > 0) {
-        mesh.GetIndexArray(0).SetPackedUint16RenderDataCount(0);
+        mesh.GetIndexArray(0).SetRenderDataCount(0);
     }
 }
 
@@ -625,25 +595,13 @@ void WPParticleRawGener::GenGLData(std::span<const std::unique_ptr<ParticleInsta
 
     if (plan.expansion == ParticleExpansionMode::IndexedQuad) {
         constexpr size_t kVerticesPerQuad = 4;
-        if (writer.Written() % kVerticesPerQuad != 0) {
-            LOG_ERROR("particle quad vertex invariant violated object='%.*s' material='%.*s' "
-                      "renderer=%s expansion=%s vertices=%zu",
-                      static_cast<int>(diagnostics.object_name.size()),
-                      diagnostics.object_name.data(),
-                      static_cast<int>(diagnostics.material_name.size()),
-                      diagnostics.material_name.data(),
-                      diagnostics.renderer_name,
-                      diagnostics.expansion_name,
-                      writer.Written());
-            ResetParticleOutput(mesh);
-            return;
-        }
-
         // Index activation happens only after all vertices have been generated successfully. This
         // ordering keeps the indexed draw prefix and the vertex prefix transactional for the frame.
-        ParticleQuadIndexWriter index_writer(mesh.GetIndexArray(0), diagnostics);
-        if (! index_writer.SetQuadCount(writer.Written() / kVerticesPerQuad)) {
-            ResetParticleOutput(mesh);
-        }
+        const auto quads = writer.Written() / kVerticesPerQuad;
+        auto& indices = mesh.GetIndexArray(0);
+        if (mesh.IndexElementBytes() == 4)
+            SetParticleQuadCount<uint32_t>(indices, quads);
+        else
+            SetParticleQuadCount<uint16_t>(indices, quads);
     }
 }
