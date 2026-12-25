@@ -1,4 +1,5 @@
 #pragma once
+#include "Core/MapSet.hpp"
 #include "Instance.hpp"
 #include "ShaderComp.hpp"
 
@@ -19,7 +20,7 @@ struct ShaderReflected {
         uint        size;
         std::string name;
 
-        Map<std::string, BlockedUniform> member_map;
+        StringMap<BlockedUniform> member_map;
     };
     std::vector<Block> blocks;
 

@@ -39,6 +39,8 @@ public:
     bool allocateSubRef(VkDeviceSize size, StagingBufferRef&, VkDeviceSize alignment = 1);
     void unallocateSubRef(StagingBufferRef&);
     bool writeToBuf(const StagingBufferRef&, std::span<const uint8_t>, size_t offset = 0);
+    bool writeStridedFloats(const StagingBufferRef&, std::span<const float>, size_t offset,
+                            size_t stride);
     bool fillBuf(const StagingBufferRef& ref, size_t offset, size_t size, uint8_t c);
 
     bool recordUpload(vvk::CommandBuffer&);

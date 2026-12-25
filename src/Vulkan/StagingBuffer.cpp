@@ -215,6 +215,22 @@ bool StagingBuffer::writeToBuf(const StagingBufferRef& ref, std::span<const uint
     return true;
 }
 
+bool StagingBuffer::writeStridedFloats(const StagingBufferRef& ref, std::span<const float> data,
+                                       size_t offset, size_t stride) {
+    CHECK_REF(ref, return false);
+    if (stride < sizeof(float) || offset > ref.size || data.size() > (ref.size - offset) / stride)
+        return false;
+
+    // The mapped mirror owns all bytes, including the existing padding between
+    // lanes. Preserve those bytes and schedule one transfer for the entire array.
+    auto* dst = m_stage_buf.mappedData() + ref.offset + offset;
+    for (size_t i = 0; i < data.size(); ++i) {
+        std::memcpy(dst + i * stride, &data[i], sizeof(float));
+    }
+    markDirty(ref.offset + offset, data.size() * stride);
+    return true;
+}
+
 bool StagingBuffer::fillBuf(const StagingBufferRef& ref, size_t offset, size_t size, uint8_t c) {
     CHECK_REF(ref, return false);
 

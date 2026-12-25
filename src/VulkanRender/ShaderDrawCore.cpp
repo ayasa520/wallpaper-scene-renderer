@@ -389,7 +389,6 @@ void wallpaper::vulkan::UpdateShaderDrawUniform(StagingBuffer* buf,
     const auto uni = block.member_map.find(name);
     if (uni == block.member_map.end()) return;
 
-    constexpr auto element_size = sizeof(float);
     const std::span<const uint8_t> value_u8 { reinterpret_cast<const uint8_t*>(value.data()),
                                               value.size_bytes() };
     const size_t offset        = uni->second.offset;
@@ -417,9 +416,7 @@ void wallpaper::vulkan::UpdateShaderDrawUniform(StagingBuffer* buf,
     // the reflected stride instead of writing the packed blob directly.
     if (reflectedSize % value.size() == 0) {
         const size_t stride = reflectedSize / value.size();
-        for (size_t i = 0; i < value.size(); i++) {
-            buf->writeToBuf(bufref, value_u8.subspan(i * element_size, element_size), offset + i * stride);
-        }
+        buf->writeStridedFloats(bufref, value, offset, stride);
         return;
     }
 
@@ -1464,7 +1461,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
         // omits. Initialize the updater from the union, then fan out one current-frame value
         // into each independently reflected layout before the shared staging upload.
         auto exists_unf_op = [&block, extension](std::string_view name) {
-            return (block && exists(block->member_map, name)) ||
+            return (block && block->member_map.contains(name)) ||
                 (extension != nullptr && extension->hasUniform(name));
         };
         shader_updater->InitUniforms(draw, exists_unf_op);
