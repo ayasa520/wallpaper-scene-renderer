@@ -1,6 +1,6 @@
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
 
-add_subdirectory(glad)
+add_subdirectory(glad EXCLUDE_FROM_ALL)
 
 add_library (eigen INTERFACE)
 add_library (Eigen3::Eigen ALIAS eigen)
