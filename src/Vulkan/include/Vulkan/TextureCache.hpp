@@ -72,7 +72,7 @@ public:
     bool ReleaseRenderTarget(std::string_view key);
     void RetireUnusedRenderTargets();
 
-    ImageSlotsRef                    CreateTex(Image&);
+    ImageSlotsRef                    CreateTex(const Image&);
     std::optional<ImageSlotsRef>     FindTex(std::string_view key) const;
 
     std::optional<ImageParameters> Query(const std::string& key, const TextureKey& target,
@@ -97,11 +97,15 @@ private:
         bool operator==(const ImageCacheRevision&) const = default;
     };
 
-    static ImageCacheRevision CacheRevisionFor(const Image& image);
+    struct CachedTexture {
+        ImageSlots         images;
+        ImageCacheRevision revision;
+        TextureFormat      format;
+        TextureSample      sample;
+    };
 
-    const Device&                         m_device;
-    Map<std::string, ImageSlots>          m_tex_map;
-    Map<std::string, ImageCacheRevision>  m_tex_revision_map;
+    const Device&                   m_device;
+    Map<std::string, CachedTexture> m_tex_map;
 
     struct QueryTex {
         bool               share_ready { false };

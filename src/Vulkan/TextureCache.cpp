@@ -28,10 +28,6 @@ namespace wallpaper
 {
 namespace vulkan
 {
-TextureCache::ImageCacheRevision TextureCache::CacheRevisionFor(const Image& image) {
-    return { image.revision, image.textureResolutionEpoch };
-}
-
 VkFormat ToVkType(TextureFormat tf) {
     switch (tf) {
     case TextureFormat::BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
@@ -456,19 +452,17 @@ std::size_t TextureKey::HashValue(const TextureKey& k) {
     return seed;
 }
 
-ImageSlotsRef TextureCache::CreateTex(Image& image) {
-    const auto image_revision = CacheRevisionFor(image);
-    // Dynamic textures (live text glyph pages, script-updated images) re-enter here every frame
-    // with a new revision. Only a key's first residency is reported; revision re-uploads and
-    // slot re-creations for an already-known key stay quiet.
-    const bool first_residency = ! exists(m_tex_map, image.key);
-    if (! first_residency) {
-        auto& cached = m_tex_map.at(image.key);
-        const auto cached_revision_it = m_tex_revision_map.find(image.key);
-        if (cached_revision_it != m_tex_revision_map.end() &&
-            cached_revision_it->second == image_revision) {
-            return cached;
-        }
+ImageSlotsRef TextureCache::CreateTex(const Image& image) {
+    const ImageCacheRevision revision { image.revision, image.textureResolutionEpoch };
+    const auto it = m_tex_map.find(image.key);
+    const bool first_residency = it == m_tex_map.end();
+    if (!first_residency) {
+        auto& cached = it->second;
+        // Glyph pages and imported textures can change their pixel format or
+        // sampler without changing size. Both are fixed at image creation.
+        const bool compatible = cached.format == image.header.format &&
+                                cached.sample == image.header.sample;
+        if (compatible && cached.revision == revision) return cached.images;
 
         // Several CPU revisions can replace a texture while graph activation is
         // still preparing, before RecordUploads records its first GPU transition.
@@ -482,19 +476,18 @@ ImageSlotsRef TextureCache::CreateTex(Image& image) {
         const VkImageLayout incoming_layout = pending_upload != m_pending_image_uploads.end()
             ? pending_upload->old_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         purgeQueuedWorkForKey(image.key);
-        if (CanReuseTextureSlots(cached, image) &&
+        if (compatible && CanReuseTextureSlots(cached.images, image) &&
             QueueImageDataUploads(m_device,
                                   image.key,
                                   image,
-                                  cached,
+                                  cached.images,
                                   incoming_layout,
                                   m_pending_image_uploads)) {
-            m_tex_revision_map[image.key] = image_revision;
-            return cached;
+            cached.revision = revision;
+            return cached.images;
         }
 
-        m_tex_map.erase(image.key);
-        m_tex_revision_map.erase(image.key);
+        m_tex_map.erase(it);
     }
 
     ImageSlots img_slots;
@@ -504,22 +497,23 @@ ImageSlotsRef TextureCache::CreateTex(Image& image) {
             m_device, image.key, image, img_slots, VK_IMAGE_LAYOUT_UNDEFINED, m_pending_image_uploads)) {
         return {};
     }
-    m_tex_map[image.key] = std::move(img_slots);
-    m_tex_revision_map[image.key] = image_revision;
+    const auto entry = m_tex_map.emplace(
+        image.key, CachedTexture { std::move(img_slots), revision, image.header.format,
+                                   image.header.sample }).first;
     if (first_residency) {
         LOG_INFO("TextureCacheUploadQueued: key='%s' slots=%zu revision=%zu",
                  image.key.c_str(),
                  image.slots.size(),
                  static_cast<size_t>(image.revision));
     }
-    return m_tex_map[image.key];
+    return entry->second.images;
 }
 
 std::optional<ImageSlotsRef> TextureCache::FindTex(std::string_view key) const {
     const auto texture_it = m_tex_map.find(key);
     if (texture_it == m_tex_map.end()) return std::nullopt;
-    if (!TextureSlotsResident(texture_it->second)) return std::nullopt;
-    return ImageSlotsRef(texture_it->second);
+    if (!TextureSlotsResident(texture_it->second.images)) return std::nullopt;
+    return ImageSlotsRef(texture_it->second.images);
 }
 
 std::optional<VmaImageParameters> TextureCache::CreateTex(TextureKey tex_key) {
@@ -579,7 +573,6 @@ TextureCache::~TextureCache() {};
 
 void TextureCache::Clear() {
     m_tex_map.clear();
-    m_tex_revision_map.clear();
     m_query_texs.clear();
     m_query_map.clear();
     m_pending_image_uploads.clear();
@@ -594,7 +587,6 @@ bool TextureCache::ReleaseTexture(std::string_view key) {
 
     purgeQueuedWorkForKey(key_string);
     const auto erased = m_tex_map.erase(key_string);
-    m_tex_revision_map.erase(key_string);
     if (erased == 0) return false;
 
     LOG_INFO("TextureCacheRelease: static key='%s' bytes-before=%zu bytes-after=%zu "
@@ -822,8 +814,8 @@ void TextureCache::RetireCompletedUploads() {
 
 std::size_t TextureCache::GetTrackedBytes() const {
     std::size_t total = 0;
-    for (const auto& [_, slots] : m_tex_map) {
-        total += ImageSlotsAllocationBytes(slots);
+    for (const auto& [_, texture] : m_tex_map) {
+        total += ImageSlotsAllocationBytes(texture.images);
     }
     for (const auto& query : m_query_texs) {
         if (! query) continue;
@@ -834,8 +826,8 @@ std::size_t TextureCache::GetTrackedBytes() const {
 
 std::size_t TextureCache::GetTrackedImageCount() const {
     std::size_t total = 0;
-    for (const auto& [_, slots] : m_tex_map) {
-        total += slots.slots.size();
+    for (const auto& [_, texture] : m_tex_map) {
+        total += texture.images.slots.size();
     }
     for (const auto& query : m_query_texs) {
         if (query && query->image->handle) total++;
