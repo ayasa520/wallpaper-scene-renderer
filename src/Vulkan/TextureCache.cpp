@@ -7,17 +7,13 @@
 
 #include "Image.hpp"
 #include "Core/MapSet.hpp"
-#include "Core/ArrayHelper.hpp"
-#include "Utils/AutoDeletor.hpp"
 #include "Utils/Hash.h"
 #include "Utils/Diagnostics.h"
 #include "include/Vulkan/Parameters.hpp"
 #include "vvk/vulkan_wrapper.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <optional>
 
@@ -260,14 +256,12 @@ CreateImage(const Device& device, VkExtent3D extent, u32 miplevel, VkFormat form
     return std::nullopt;
 }
 
-inline void RecordCopyImageData(std::span<const BufferParameters> in_bufs,
-                                std::span<const VkExtent3D> in_exts,
-                                vvk::CommandBuffer& cmd, const ImageParameters& image,
-                                VkImageLayout old_layout) {
+void RecordCopyImageData(vvk::CommandBuffer& cmd, const TextureCachePendingImageUpload& upload) {
+    const auto& image = upload.image;
     VkImageSubresourceRange subresourceRange {
         .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
         .baseMipLevel   = 0,
-        .levelCount     = (uint32_t)in_bufs.size(),
+        .levelCount     = static_cast<uint32_t>(upload.regions.size()),
         .baseArrayLayer = 0,
         .layerCount     = 1,
     };
@@ -277,7 +271,7 @@ inline void RecordCopyImageData(std::span<const BufferParameters> in_bufs,
             .pNext            = nullptr,
             .srcAccessMask    = VK_ACCESS_MEMORY_WRITE_BIT,
             .dstAccessMask    = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout        = old_layout,
+            .oldLayout        = upload.old_layout,
             .newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .image            = image.handle,
             .subresourceRange = subresourceRange,
@@ -287,20 +281,8 @@ inline void RecordCopyImageData(std::span<const BufferParameters> in_bufs,
                             VK_DEPENDENCY_BY_REGION_BIT,
                             in_bar);
     }
-    VkBufferImageCopy copy {
-        .imageSubresource =
-            VkImageSubresourceLayers {
-                .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
-                .baseArrayLayer = 0,
-                .layerCount     = 1,
-            },
-    };
-    for (usize i = 0; i < in_bufs.size(); i++) {
-        copy.imageSubresource.mipLevel = (u32)i;
-        copy.imageExtent               = in_exts[i];
-        cmd.CopyBufferToImage(
-            in_bufs[i].handle, image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copy);
-    }
+    cmd.CopyBufferToImage(*upload.staging.handle, image.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          upload.regions);
     {
         VkImageMemoryBarrier out_bar {
             .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -346,21 +328,32 @@ BuildImageUploadJob(const Device& device, std::string_view key, const Image& ima
     upload.key        = std::string(key);
     upload.image      = ImageParameters(gpu_slot);
     upload.old_layout = old_layout;
-    upload.stage_bufs.reserve(image_slot.mipmaps.size());
-    upload.extents.reserve(image_slot.mipmaps.size());
-
-    for (const auto& mipmap : image_slot.mipmaps) {
-        VmaBufferParameters buf;
-        if (!CreateStagingBuffer(device.vma_allocator(), mipmap.size, buf)) {
-            return std::nullopt;
-        }
-        std::memcpy(buf.mappedData(), mipmap.data.get(), mipmap.size);
-        upload.stage_bufs.emplace_back(std::move(buf));
-        upload.extents.push_back(VkExtent3D {
-            static_cast<u32>(mipmap.width),
-            static_cast<u32>(mipmap.height),
-            1,
+    // All mip levels share one staging allocation and one copy command. Keep
+    // offsets aligned to both four bytes and a whole texel block, including
+    // three-byte RGB pixels and the 8/16-byte BC blocks.
+    const size_t alignment = image.header.format == TextureFormat::RGB8 ? 12 : 16;
+    size_t bytes = 0;
+    upload.regions.reserve(image_slot.mipmaps.size());
+    for (const auto& mip : image_slot.mipmaps) {
+        bytes = (bytes + alignment - 1) / alignment * alignment;
+        upload.regions.push_back(VkBufferImageCopy {
+            .bufferOffset = bytes,
+            .imageSubresource = {
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = static_cast<uint32_t>(upload.regions.size()),
+                .layerCount = 1,
+            },
+            .imageExtent = { static_cast<uint32_t>(mip.width), static_cast<uint32_t>(mip.height), 1 },
         });
+        bytes += static_cast<size_t>(mip.size);
+    }
+
+    if (!CreateStagingBuffer(device.vma_allocator(), bytes, upload.staging)) return std::nullopt;
+    auto* dst = upload.staging.mappedData();
+    for (size_t level = 0; level < image_slot.mipmaps.size(); ++level) {
+        const auto& mip = image_slot.mipmaps[level];
+        std::memcpy(dst + upload.regions[level].bufferOffset, mip.data.get(),
+                    static_cast<size_t>(mip.size));
     }
 
     return upload;
@@ -369,21 +362,16 @@ BuildImageUploadJob(const Device& device, std::string_view key, const Image& ima
 bool QueueImageDataUploads(const Device& device, std::string_view key, const Image& image,
                            const ImageSlots& slots, VkImageLayout old_layout,
                            std::vector<TextureCachePendingImageUpload>& pending_uploads) {
-    std::vector<TextureCachePendingImageUpload> queued_uploads;
-    queued_uploads.reserve(image.slots.size());
+    const auto first = pending_uploads.size();
     for (usize i = 0; i < image.slots.size(); i++) {
         auto upload = BuildImageUploadJob(device, key, image, slots, i, old_layout);
-        if (!upload.has_value()) {
+        if (!upload) {
+            pending_uploads.resize(first);
             return false;
         }
-        queued_uploads.emplace_back(std::move(upload.value()));
+        TraceTextureUpload("queue-image", upload->key, upload->image, upload->old_layout);
+        pending_uploads.emplace_back(std::move(*upload));
     }
-
-    for (auto& upload : queued_uploads) {
-        TraceTextureUpload("queue-image", upload.key, upload.image, upload.old_layout);
-        pending_uploads.emplace_back(std::move(upload));
-    }
-
     return true;
 }
 
@@ -763,19 +751,8 @@ void TextureCache::purgeQueuedWorkForKey(std::string_view key) {
             }
         }
     }
-    m_pending_image_uploads.erase(std::remove_if(m_pending_image_uploads.begin(),
-                                                 m_pending_image_uploads.end(),
-                                                 same_key),
-                                  m_pending_image_uploads.end());
-    m_inflight_image_uploads.erase(std::remove_if(m_inflight_image_uploads.begin(),
-                                                  m_inflight_image_uploads.end(),
-                                                  same_key),
-                                   m_inflight_image_uploads.end());
-    m_pending_render_target_clears.erase(
-        std::remove_if(m_pending_render_target_clears.begin(),
-                       m_pending_render_target_clears.end(),
-                       same_key),
-        m_pending_render_target_clears.end());
+    std::erase_if(m_pending_image_uploads, same_key);
+    std::erase_if(m_pending_render_target_clears, same_key);
 }
 
 void TextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
@@ -787,25 +764,14 @@ void TextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
     }
     m_pending_render_target_clears.clear();
 
-    for (auto& upload : m_pending_image_uploads) {
+    for (const auto& upload : m_pending_image_uploads) {
         TraceTextureUpload("record-image", upload.key, upload.image, upload.old_layout);
-        RecordCopyImageData(
-            transform<VmaBufferParameters>(upload.stage_bufs,
-                                           [](BufferParameters e) {
-                                               return e;
-                                           }),
-            upload.extents,
-            cmd,
-            upload.image,
-            upload.old_layout);
+        RecordCopyImageData(cmd, upload);
     }
-    // Stage buffers must stay alive until the frame submission using this command buffer has
-    // finished. VulkanRender waits and resets the frame fence before starting the next frame, so
-    // RetireCompletedUploads() can drop this vector at the start of the following draw.
-    for (auto& upload : m_pending_image_uploads) {
-        m_inflight_image_uploads.emplace_back(std::move(upload));
-    }
-    m_pending_image_uploads.clear();
+
+    // The frame fence retires the previous batch before recording starts.
+    // Retain all staging allocations until this frame's fence signals.
+    m_inflight_image_uploads.swap(m_pending_image_uploads);
 }
 
 void TextureCache::RetireCompletedUploads() {

@@ -756,7 +756,7 @@ public:
     }
 
     void CopyBufferToImage(VkBuffer src_buffer, VkImage dst_image, VkImageLayout dst_image_layout,
-                           Span<VkBufferImageCopy> regions) const noexcept {
+                           Span<const VkBufferImageCopy> regions) const noexcept {
         dld->vkCmdCopyBufferToImage(
             handle, src_buffer, dst_image, dst_image_layout, regions.size(), regions.data());
     }
@@ -773,7 +773,7 @@ public:
     }
 
     void CopyImageToBuffer(VkImage src_image, VkImageLayout src_layout, VkBuffer dst_buffer,
-                           Span<VkBufferImageCopy> regions) const noexcept {
+                           Span<const VkBufferImageCopy> regions) const noexcept {
         dld->vkCmdCopyImageToBuffer(
             handle, src_image, src_layout, dst_buffer, regions.size(), regions.data());
     }

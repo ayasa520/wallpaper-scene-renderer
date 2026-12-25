@@ -36,8 +36,8 @@ struct TextureCachePendingImageUpload {
     std::string                      key;
     ImageParameters                  image;
     VkImageLayout                    old_layout { VK_IMAGE_LAYOUT_UNDEFINED };
-    std::vector<VmaBufferParameters> stage_bufs;
-    std::vector<VkExtent3D>          extents;
+    VmaBufferParameters             staging;
+    std::vector<VkBufferImageCopy>  regions;
 };
 
 struct TextureCachePendingRenderTargetClear {
