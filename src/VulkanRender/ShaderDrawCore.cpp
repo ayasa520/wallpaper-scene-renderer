@@ -1,4 +1,5 @@
 #include "ShaderDrawCore.hpp"
+#include "DrawDescriptors.hpp"
 #include "Scene/Scene.h"
 #include "Scene/SceneShader.h"
 #include "Scene/SceneTextPrimitive.h"
@@ -1955,46 +1956,17 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
         const auto it = m_desc.scene->renderTargets.find(name);
         return it != m_desc.scene->renderTargets.end() && it->second.comparisonDepth;
     };
-    const auto push_visible_descriptors = [&](VkPipelineLayout layout) {
-        for (usize i = 0; i < m_desc.vk_textures.size(); i++) {
-            const int binding = m_desc.vk_tex_binding[i];
-            if (binding < 0 || m_desc.vk_textures[i].slots.empty()) continue;
-            const auto& image = m_desc.vk_textures[i].getActive();
-            VkDescriptorImageInfo image_info {
-                image.sampler,
-                image.view,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            };
-            VkWriteDescriptorSet write {
-                .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .pNext           = nullptr,
-                .dstSet          = {},
-                .dstBinding      = static_cast<uint32_t>(binding),
-                .descriptorCount = 1,
-                .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                .pImageInfo      = &image_info,
-            };
-            cmd.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, write);
-        }
-        if (m_desc.ubo_buf) {
-            VkDescriptorBufferInfo buffer_info {
-                rr.dyn_buf->gpuBuf(),
-                m_desc.ubo_buf.offset,
-                m_desc.ubo_buf.size,
-            };
-            VkWriteDescriptorSet write {
-                .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .pNext           = nullptr,
-                .dstSet          = {},
-                .dstBinding      = 0,
-                .descriptorCount = 1,
-                .descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                .pBufferInfo     = &buffer_info,
-            };
-            cmd.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, write);
-        }
-    };
-    push_visible_descriptors(*m_desc.pipeline.layout);
+    DrawDescriptors descriptors;
+    for (usize i = 0; i < m_desc.vk_textures.size(); ++i) {
+        const int binding = m_desc.vk_tex_binding[i];
+        if (binding < 0 || m_desc.vk_textures[i].slots.empty()) continue;
+        const auto& image = m_desc.vk_textures[i].getActive();
+        descriptors.image(static_cast<uint32_t>(binding), image.sampler, image.view);
+    }
+    if (m_desc.ubo_buf) {
+        descriptors.uniform(0, rr.dyn_buf->gpuBuf(), m_desc.ubo_buf.offset, m_desc.ubo_buf.size);
+    }
+    descriptors.bind(rr, m_desc.pipeline);
 
     for (usize i = 0; i < m_desc.vk_textures.size(); i++) {
         auto& slot = m_desc.vk_textures[i];
@@ -2086,10 +2058,10 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
                 cmd.DrawIndexed(m_desc.draw_count, 1, 0, 0, 0);
             } else {
                 m_extension->recordIndexed(ShaderDrawRecordContext {
-                    .data                     = m_desc,
-                    .device                   = device,
-                    .resources                = rr,
-                    .push_visible_descriptors = push_visible_descriptors,
+                    .data = m_desc,
+                    .device = device,
+                    .resources = rr,
+                    .visible_descriptors = descriptors,
                 });
             }
         } else {
@@ -2111,10 +2083,10 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
                 cmd.DrawIndexed(m_desc.draw_count, 1, 0, 0, 0);
             } else {
                 m_extension->recordIndexed(ShaderDrawRecordContext {
-                    .data                     = m_desc,
-                    .device                   = device,
-                    .resources                = rr,
-                    .push_visible_descriptors = push_visible_descriptors,
+                    .data = m_desc,
+                    .device = device,
+                    .resources = rr,
+                    .visible_descriptors = descriptors,
                 });
             }
         } else {

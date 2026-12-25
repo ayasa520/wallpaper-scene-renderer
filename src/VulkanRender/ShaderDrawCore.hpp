@@ -138,11 +138,13 @@ struct ShaderDrawPipelineContext {
     const ShaderDrawRenderState& render_state;
 };
 
+class DrawDescriptors;
+
 struct ShaderDrawRecordContext {
     const ShaderDrawData& data;
     const Device&         device;
     RenderingResources&   resources;
-    std::function<void(VkPipelineLayout)> push_visible_descriptors;
+    const DrawDescriptors& visible_descriptors;
 };
 
 std::optional<vvk::RenderPass> CreateShaderDrawRenderPass(

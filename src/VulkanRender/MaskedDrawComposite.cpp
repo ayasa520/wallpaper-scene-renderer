@@ -1,4 +1,5 @@
 #include "MaskedDrawComposite.hpp"
+#include "DrawDescriptors.hpp"
 
 #include "Core/ArrayHelper.hpp"
 #include "ShaderDrawCore.hpp"
@@ -102,18 +103,9 @@ void MaskedDrawComposite::record(RenderingResources& resources, VkFramebuffer fr
     };
     command.BeginRenderPass(begin, VK_SUBPASS_CONTENTS_INLINE);
     command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_pipeline.handle);
-    VkDescriptorImageInfo image {
-        .imageView = source.view,
-        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
-    VkWriteDescriptorSet write {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstBinding = 0,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-        .pImageInfo = &image,
-    };
-    command.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_pipeline.layout, 0, write);
+    DrawDescriptors descriptors;
+    descriptors.image(0, VK_NULL_HANDLE, source.view, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+    descriptors.bind(resources, m_pipeline);
     command.Draw(3, 1, 0, 0);
     command.EndRenderPass();
 }

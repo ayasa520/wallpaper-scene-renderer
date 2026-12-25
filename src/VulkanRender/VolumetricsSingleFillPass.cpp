@@ -1,4 +1,5 @@
 #include "VolumetricsSingleFillPass.hpp"
+#include "DrawDescriptors.hpp"
 
 #include "Core/ArrayHelper.hpp"
 #include "Msaa.hpp"
@@ -395,19 +396,9 @@ void VolumetricsSingleFillPass::execute(const Device& device, RenderingResources
     rr.command.SetViewport(0, viewport);
     rr.command.SetScissor(0, scissor);
 
-    VkDescriptorImageInfo image_info {
-        *m_point_sampler,
-        *depth.view,
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
-    VkWriteDescriptorSet write {
-        .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstBinding      = 0,
-        .descriptorCount = 1,
-        .descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .pImageInfo      = &image_info,
-    };
-    rr.command.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_pipeline.layout, 0, write);
+    DrawDescriptors descriptors;
+    descriptors.image(0, *m_point_sampler, *depth.view);
+    descriptors.bind(rr, m_pipeline);
 
     VkBuffer     gpu = rr.vertex_buf->gpuBuf();
     VkDeviceSize off = m_vertex_buf.offset;

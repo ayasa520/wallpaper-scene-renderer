@@ -1,4 +1,5 @@
 #include "TextPass.hpp"
+#include "DrawDescriptors.hpp"
 
 #include "Scene/Scene.h"
 #include "Scene/SceneNode.h"
@@ -986,40 +987,6 @@ void TextPass::execute(const Device&, RenderingResources& rr) {
     const bool trace_revision = trace_destination &&
         m_traced_atlas_version != primitive->atlas_version;
 
-    auto bind_uniforms = [&](const PipelineParameters& pipeline, const StagingBufferRef& buffer) {
-        VkDescriptorBufferInfo buffer_info {
-            rr.dyn_buf->gpuBuf(),
-            buffer.offset,
-            buffer.size,
-        };
-        VkWriteDescriptorSet write {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstBinding = 0,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            .pBufferInfo = &buffer_info,
-        };
-        rr.command.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline.layout, 0, write);
-    };
-
-    auto bind_texture = [&](const ImageSlotsRef& slots, const PipelineParameters& pipeline) {
-        if (slots.slots.empty()) return;
-        const auto& image = slots.getActive();
-        VkDescriptorImageInfo image_info {
-            image.sampler,
-            image.view,
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        VkWriteDescriptorSet write {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstBinding = 1,
-            .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &image_info,
-        };
-        rr.command.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline.layout, 0, write);
-    };
-
     const VkExtent2D output_extent {
         .width = m_desc.vk_output.extent.width,
         .height = m_desc.vk_output.extent.height,
@@ -1100,8 +1067,13 @@ void TextPass::execute(const Device&, RenderingResources& rr) {
         const auto& uniform_buffer = background ? m_desc.background_ubo_buf :
             color_glyph ? m_desc.color_glyph_ubo_buf : m_desc.ubo_buf;
         rr.command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline.handle);
-        bind_uniforms(pipeline, uniform_buffer);
-        bind_texture(texture, pipeline);
+        DrawDescriptors descriptors;
+        descriptors.uniform(0, rr.dyn_buf->gpuBuf(), uniform_buffer.offset, uniform_buffer.size);
+        if (!texture.slots.empty()) {
+            const auto& image = texture.getActive();
+            descriptors.image(1, image.sampler, image.view);
+        }
+        descriptors.bind(rr, pipeline);
         auto gpu_buf = rr.dyn_buf->gpuBuf();
         for (usize binding_index = 0; binding_index < buffers.vertex_bufs.size(); binding_index++) {
             auto& subref = buffers.vertex_bufs[binding_index];

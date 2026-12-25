@@ -1,4 +1,5 @@
 #include "MaskedDrawRenderer.hpp"
+#include "DrawDescriptors.hpp"
 
 #include "Core/ArrayHelper.hpp"
 #include "Interface/IImageParser.h"
@@ -391,9 +392,9 @@ void MaskedDrawRenderer::recordIndexed(const ShaderDrawRecordContext& context) {
                  target == nullptr && data.depth_stencil_image_ref != nullptr
                      ? reinterpret_cast<void*>(*data.depth_stencil_image_ref->view) : nullptr);
     };
-    const auto push_descriptors = [&](const Program& program, size_t pipeline_index,
+    const auto bind_descriptors = [&](const Program& program, size_t pipeline_index,
                                        size_t group_index, bool mask) {
-        const auto layout = *program.pipelines[pipeline_index].layout;
+        DrawDescriptors descriptors;
         for (size_t slot = 0; slot < program.contract.texture_bindings.size(); ++slot) {
             const auto binding = program.contract.texture_bindings[slot];
             if (binding < 0) continue;
@@ -401,32 +402,14 @@ void MaskedDrawRenderer::recordIndexed(const ShaderDrawRecordContext& context) {
                 mask && slot == MaskMaterials::MaskTextureSlot ? m_textures[group_index].getActive()
                 : !mask && slot == MaskMaterials::CoverageTextureSlot ? ImageParameters(*m_coverage)
                 : data.vk_textures[slot].getActive();
-            VkDescriptorImageInfo image_info {
-                image.sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            };
-            VkWriteDescriptorSet write {
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstBinding = static_cast<uint32_t>(binding),
-                .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                .pImageInfo = &image_info,
-            };
-            command.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, write);
+            descriptors.image(static_cast<uint32_t>(binding), image.sampler, image.view);
         }
         if (!program.uniforms.empty()) {
             const auto& uniform = program.uniforms[mask ? group_index : 0];
-            VkDescriptorBufferInfo buffer_info {
-                context.resources.dyn_buf->gpuBuf(), uniform.offset, uniform.size,
-            };
-            VkWriteDescriptorSet write {
-                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstBinding = program.contract.uniform_binding,
-                .descriptorCount = 1,
-                .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                .pBufferInfo = &buffer_info,
-            };
-            command.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, write);
+            descriptors.uniform(program.contract.uniform_binding, context.resources.dyn_buf->gpuBuf(),
+                                uniform.offset, uniform.size);
         }
+        descriptors.bind(context.resources, program.pipelines[pipeline_index]);
     };
 
     enum class BoundPipeline { Visible, Mask, Clipped };
@@ -442,7 +425,7 @@ void MaskedDrawRenderer::recordIndexed(const ShaderDrawRecordContext& context) {
         if (ordered.groupIndex < 0) {
             if (bound != BoundPipeline::Visible) {
                 command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *data.pipeline.handle);
-                context.push_visible_descriptors(*data.pipeline.layout);
+                context.visible_descriptors.bind(context.resources, data.pipeline);
                 bound = BoundPipeline::Visible;
             }
             trace_range("visible", range, -1, data.draw.Mesh()->Material()->name.c_str(),
@@ -477,7 +460,7 @@ void MaskedDrawRenderer::recordIndexed(const ShaderDrawRecordContext& context) {
                 command.BeginRenderPass(mask_begin, VK_SUBPASS_CONTENTS_INLINE);
                 command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,
                                       *m_mask.pipelines.front().handle);
-                push_descriptors(m_mask, 0, source_index, true);
+                bind_descriptors(m_mask, 0, source_index, true);
                 if (trace) {
                     LOG_INFO("MaskedDrawInputs: sequence=%llu layer=%d node='%s' group=%u "
                              "identity=%llu inverted=%s blend=%d albedo=%p mask=%p "
@@ -550,7 +533,7 @@ void MaskedDrawRenderer::recordIndexed(const ShaderDrawRecordContext& context) {
         if (bound != BoundPipeline::Clipped || bound_clipped != clipped_index) {
             command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,
                                   *m_clipped.pipelines[clipped_index].handle);
-            push_descriptors(m_clipped, clipped_index, group_index, false);
+            bind_descriptors(m_clipped, clipped_index, group_index, false);
             bound = BoundPipeline::Clipped;
             bound_clipped = clipped_index;
         }

@@ -1,4 +1,5 @@
 #include "ShadowAtlasPass.hpp"
+#include "DrawDescriptors.hpp"
 
 #include "Core/ArrayHelper.hpp"
 #include "Core/Literals.hpp"
@@ -744,20 +745,10 @@ void ShadowAtlasPass::execute(const Device& device, RenderingResources& rr) {
         rr.command.SetScissor(0, scissor);
 
         if (m_dyn_buf != nullptr && m_ubo_buf) {
-            VkDescriptorBufferInfo buffer_info {
-                .buffer = m_dyn_buf->gpuBuf(),
-                .offset = m_ubo_buf.offset + draw.ubo_offset,
-                .range  = draw.ubo_size,
-            };
-            VkWriteDescriptorSet write {
-                .sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                .dstBinding      = 0,
-                .descriptorCount = 1,
-                .descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                .pBufferInfo     = &buffer_info,
-            };
-            rr.command.PushDescriptorSetKHR(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline.layout, 0,
-                                            write);
+            DrawDescriptors descriptors;
+            descriptors.uniform(0, m_dyn_buf->gpuBuf(), m_ubo_buf.offset + draw.ubo_offset,
+                                draw.ubo_size);
+            descriptors.bind(rr, pipeline);
         }
 
         rr.command.BindVertexBuffers(0, 1, &gpu, &vertex_offset);
