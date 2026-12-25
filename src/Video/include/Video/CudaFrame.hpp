@@ -13,6 +13,8 @@ GstContext* gst_context_new_cuda_context(GstCudaContext* cuda_ctx);
 
 namespace wallpaper::video {
 
+int CudaDevice(const Device& device);
+bool MatchesCudaDevice(GObject* object, int expected);
 const char* CudaErrorName(CUresult result);
 
 // A mapped NV12/P010 sample keeps the decoder context current until it is

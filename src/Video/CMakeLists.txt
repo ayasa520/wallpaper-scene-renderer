@@ -2,21 +2,37 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WP_VIDEO REQUIRED IMPORTED_TARGET
     gstreamer-1.0 gstreamer-video-1.0 gstreamer-app-1.0 gstreamer-allocators-1.0
-    gstreamer-cuda-1.0 gio-2.0 libdrm)
+    gio-2.0 libdrm)
 
 option(WP_VIDEO_VA "Enable VA-API video decoding when available" ON)
 if(WP_VIDEO_VA)
     pkg_check_modules(WP_VA QUIET IMPORTED_TARGET gstreamer-va-1.0>=1.22 libva)
 endif()
 
-add_library(wpVideo STATIC Decode.cpp DmaBufFrame.cpp CudaFrame.cpp)
+option(WP_VIDEO_CUDA "Enable NVIDIA video decoding when available" ON)
+if(WP_VIDEO_CUDA)
+    # The Vulkan upload path needs the CUDA loader's external memory and
+    # semaphore entry points, not just support for mapping GstCudaMemory.
+    pkg_check_modules(WP_CUDA QUIET IMPORTED_TARGET gstreamer-cuda-1.0>=1.26 ffnvcodec>=12.0)
+endif()
+
+add_library(wpVideo STATIC Decode.cpp DmaBufFrame.cpp)
 target_include_directories(wpVideo PUBLIC include)
 target_compile_features(wpVideo PUBLIC cxx_std_20)
 target_link_libraries(wpVideo PUBLIC PkgConfig::WP_VIDEO)
+set(video_backends "software")
 if(TARGET PkgConfig::WP_VA)
+    string(APPEND video_backends ", VA-API")
     target_link_libraries(wpVideo PRIVATE PkgConfig::WP_VA)
     target_compile_definitions(wpVideo PRIVATE WP_VIDEO_HAS_VA GST_USE_UNSTABLE_API)
 endif()
+if(TARGET PkgConfig::WP_CUDA)
+    string(APPEND video_backends ", CUDA")
+    target_sources(wpVideo PRIVATE CudaFrame.cpp)
+    target_link_libraries(wpVideo PUBLIC PkgConfig::WP_CUDA)
+    target_compile_definitions(wpVideo PUBLIC WP_VIDEO_HAS_CUDA)
+endif()
+message(STATUS "Video decoding: ${video_backends}")
 set_property(TARGET wpVideo PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 if(BUILD_TESTING)

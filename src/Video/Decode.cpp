@@ -1,29 +1,16 @@
 #include "Video/Decode.hpp"
 
-#include <ffnvcodec/dynlink_cuda.h>
+#ifdef WP_VIDEO_HAS_CUDA
+#include "Video/CudaFrame.hpp"
+#endif
+
 #include <gio/gio.h>
 #if GST_CHECK_VERSION(1, 24, 0)
 #include <gst/video/video-info-dma.h>
 #endif
 
 #include <algorithm>
-#include <cstdio>
-#include <cstring>
 #include <memory>
-
-// GStreamer's CUDA loader provides these entry points even on builds without
-// an installed CUDA toolkit. The driver is loaded only on the CUDA route.
-extern "C" {
-gboolean gst_cuda_load_library(void);
-CUresult CUDAAPI CuInit(unsigned int flags);
-CUresult CUDAAPI CuDeviceGetCount(int* count);
-CUresult CUDAAPI CuDeviceGet(CUdevice* device, int ordinal);
-#if GST_CHECK_VERSION(1, 28, 0)
-CUresult CUDAAPI CuDeviceGetUuid(CUuuid* uuid, CUdevice device);
-#else
-CUresult CUDAAPI CuDeviceGetAttribute(int* value, CUdevice_attribute attribute, CUdevice device);
-#endif
-}
 
 namespace wallpaper::video {
 namespace {
@@ -34,7 +21,7 @@ constexpr char SystemCaps[] = "video/x-raw";
 
 using Features = std::unique_ptr<GList, decltype(&gst_plugin_feature_list_free)>;
 
-Features PluginFactories(const char* name) {
+[[maybe_unused]] Features PluginFactories(const char* name) {
     // Device-specific features can be absent from the on-disk registry. Let
     // the plugin probe this process's drivers before listing its factories.
     g_autoptr(GstPlugin) plugin = gst_plugin_load_by_name(name);
@@ -47,49 +34,6 @@ Features VideoFactories(GstElementFactoryListType type) {
                                                    GST_ELEMENT_FACTORY_TYPE_MEDIA_IMAGE,
                                                    GST_RANK_MARGINAL),
              gst_plugin_feature_list_free };
-}
-
-int CudaDevice(const Device& device) {
-    if (!gst_cuda_load_library() || CuInit(0) != CUDA_SUCCESS) return -1;
-    int count = 0;
-    if (CuDeviceGetCount(&count) != CUDA_SUCCESS) return -1;
-
-#if GST_CHECK_VERSION(1, 28, 0)
-    if (device.uuid.size() != sizeof(CUuuid)) return -1;
-#else
-    // Older GStreamer CUDA loaders lack CuDeviceGetUuid. Resolve the selected
-    // DRM node by PCI identity, never by enumeration order.
-    if (!device.render_node || !*device.render_node) return -1;
-    g_autofree char* node = g_path_get_basename(device.render_node);
-    g_autofree char* path = g_build_filename("/sys/class/drm", node, "device", nullptr);
-    g_autofree char* link = g_file_read_link(path, nullptr);
-    if (!link) return -1;
-    g_autofree char* pci = g_path_get_basename(link);
-    unsigned int domain, bus, slot, function;
-    if (std::sscanf(pci, "%x:%x:%x.%x", &domain, &bus, &slot, &function) != 4) return -1;
-#endif
-
-    for (int ordinal = 0; ordinal < count; ++ordinal) {
-        CUdevice gpu;
-        if (CuDeviceGet(&gpu, ordinal) != CUDA_SUCCESS) continue;
-#if GST_CHECK_VERSION(1, 28, 0)
-        CUuuid uuid;
-        if (CuDeviceGetUuid(&uuid, gpu) == CUDA_SUCCESS &&
-            std::memcmp(&uuid, device.uuid.data(), sizeof(uuid)) == 0)
-            return ordinal;
-#else
-        auto matches = [gpu](CUdevice_attribute attribute, unsigned int expected) {
-            int value = 0;
-            return CuDeviceGetAttribute(&value, attribute, gpu) == CUDA_SUCCESS &&
-                   static_cast<unsigned int>(value) == expected;
-        };
-        if (matches(CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, domain) &&
-            matches(CU_DEVICE_ATTRIBUTE_PCI_BUS_ID, bus) &&
-            matches(CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID, slot))
-            return ordinal;
-#endif
-    }
-    return -1;
 }
 
 #ifdef WP_VIDEO_HAS_VA
@@ -108,6 +52,7 @@ bool Decodes(GstElementFactory* factory, const GstCaps* input, const GstCaps* ou
            gst_element_factory_can_src_any_caps(factory, output);
 }
 
+#ifdef WP_VIDEO_HAS_CUDA
 void AppendCuda(DecodePlan& plan, const GstCaps* input, int ordinal) {
     if (ordinal < 0) return;
     const auto features = PluginFactories("nvcodec");
@@ -121,6 +66,7 @@ void AppendCuda(DecodePlan& plan, const GstCaps* input, int ordinal) {
             plan.decoders.push_back({ GST_OBJECT_NAME(factory), Transfer::CudaYuv420, {}, ordinal });
     }
 }
+#endif
 
 #ifdef WP_VIDEO_HAS_VA
 void AppendVa(DecodePlan& plan, const GstCaps* input, const char* node) {
@@ -178,14 +124,6 @@ GstElement* MakePipeline(const Source& source, const std::string& branch) {
 
 } // namespace
 
-bool MatchesCudaDevice(GObject* object, int expected) {
-    if (!object || expected < 0 ||
-        !g_object_class_find_property(G_OBJECT_GET_CLASS(object), "cuda-device-id")) return false;
-    guint id = G_MAXUINT;
-    g_object_get(object, "cuda-device-id", &id, nullptr);
-    return id == static_cast<guint>(expected);
-}
-
 bool DecodePlan::advance() {
     if (index + 1 >= decoders.size()) return false;
     ++index;
@@ -210,7 +148,7 @@ const char* Decoder::name() const {
     return "unknown";
 }
 
-DecodePlan SelectDecoders(const GstCaps* input, const Device& device) {
+DecodePlan SelectDecoders(const GstCaps* input, [[maybe_unused]] const Device& device) {
     DecodePlan plan;
     if (!input || !gst_caps_is_fixed(input)) return plan;
     plan.codec = gst_structure_get_name(gst_caps_get_structure(input, 0));
@@ -232,7 +170,9 @@ DecodePlan SelectDecoders(const GstCaps* input, const Device& device) {
         break;
     }
 
+#ifdef WP_VIDEO_HAS_CUDA
     if (device.prefer_cuda) AppendCuda(plan, stream, CudaDevice(device));
+#endif
 #ifdef WP_VIDEO_HAS_VA
     if (device.va_import && plan.decoders.empty()) AppendVa(plan, stream, device.render_node);
 #endif

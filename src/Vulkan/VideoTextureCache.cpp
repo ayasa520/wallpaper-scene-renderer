@@ -6,7 +6,9 @@
 #include "TextureCache.hpp"
 #include "Util.hpp"
 #include "Utils/Logging.h"
+#ifdef WP_VIDEO_HAS_CUDA
 #include "Video/CudaFrame.hpp"
+#endif
 #include "Video/Decode.hpp"
 #include "Video/DmaBufFrame.hpp"
 
@@ -32,6 +34,7 @@
 using namespace wallpaper;
 using namespace wallpaper::vulkan;
 
+#ifdef WP_VIDEO_HAS_CUDA
 extern "C" {
 CUresult CUDAAPI CuImportExternalMemory(CUexternalMemory* extMem_out,
                                         const CUDA_EXTERNAL_MEMORY_HANDLE_DESC* memHandleDesc);
@@ -41,10 +44,12 @@ CUresult CUDAAPI CuExternalMemoryGetMappedBuffer(CUdeviceptr* devPtr,
                                                  CUexternalMemory extMem,
                                                  const CUDA_EXTERNAL_MEMORY_BUFFER_DESC* bufferDesc);
 }
+#endif
 
 namespace
 {
 
+#ifdef WP_VIDEO_HAS_CUDA
 // Keep the NVIDIA path independent from libnvrtc: several distro nvcodec builds can
 // decode CUDA memory without shipping the runtime compiler.  The driver can JIT PTX
 // directly, so this embedded kernel avoids silently falling back to the CPU pipeline.
@@ -156,6 +161,7 @@ DONE:
     ret;
 }
 )ptx";
+#endif
 
 bool SupportsVaDmabufImport(const Device& device) {
     return device.supportExt(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
@@ -234,6 +240,7 @@ CreateVideoImage(const Device& device, uint32_t width, uint32_t height, const Te
     return std::nullopt;
 }
 
+#ifdef WP_VIDEO_HAS_CUDA
 std::optional<uint32_t> FindMemoryType(const vvk::PhysicalDevice& gpu,
                                        uint32_t memory_type_bits,
                                        VkMemoryPropertyFlags preferred_flags) {
@@ -435,6 +442,7 @@ std::optional<CudaExternalBuffer> CreateCudaExternalTransferBuffer(const Device&
     }
     return result;
 }
+#endif
 
 struct DmabufImportedImage {
     VkDevice device { VK_NULL_HANDLE };
@@ -611,7 +619,10 @@ struct VideoTextureCache::Entry {
     std::string key;
     std::vector<uint8_t> encoded;
     VmaImageParameters image;
+#ifdef WP_VIDEO_HAS_CUDA
     CudaExternalBuffer cuda_rgba_buffer;
+    video::CudaKernel cuda_kernel { kYuv420ToRgbaCudaPtx, "HanabiYuv420ToRgba" };
+#endif
     DmabufImportedImage va_imported_image;
     GstBuffer* va_source { nullptr };
     uint32_t width { 0 };
@@ -643,7 +654,6 @@ struct VideoTextureCache::Entry {
     bool     eos_loop_waiting_for_sample { false };
     bool     eos_loop_rebuild_attempted { false };
     uint64_t uploaded_sample_count { 0 };
-    video::CudaKernel cuda_kernel { kYuv420ToRgbaCudaPtx, "HanabiYuv420ToRgba" };
     GstElement* pipeline { nullptr };
     GstElement* appsink_elem { nullptr };
     GstBus* bus { nullptr };
@@ -717,6 +727,7 @@ bool VideoTextureCache::preroll(Entry& entry) {
     entry.appsink_elem = gst_bin_get_by_name(GST_BIN(entry.pipeline), "sink");
     entry.bus = gst_element_get_bus(entry.pipeline);
 
+#ifdef WP_VIDEO_HAS_CUDA
     // A replacement decoder must use the context owning the retained CUDA kernel
     // and external-memory mapping, even when both contexts refer to the same GPU.
     if (entry.plan.current().transfer == video::Transfer::CudaYuv420 &&
@@ -724,6 +735,7 @@ bool VideoTextureCache::preroll(Entry& entry) {
         g_autoptr(GstContext) context = gst_context_new_cuda_context(entry.cuda_rgba_buffer.cuda_context);
         gst_element_set_context(entry.pipeline, context);
     }
+#endif
 
     if (gst_element_set_state(entry.pipeline, GST_STATE_PAUSED) == GST_STATE_CHANGE_FAILURE ||
         gst_element_get_state(entry.pipeline, nullptr, nullptr, 5 * GST_SECOND) != GST_STATE_CHANGE_SUCCESS)
@@ -1024,6 +1036,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
         return false;
     }
 
+#ifdef WP_VIDEO_HAS_CUDA
     video::CudaFrame source(info, buffer);
     if (source) {
         if (!source.matches(entry.cuda_rgba_buffer.cuda_context, decoder.cuda_device)) {
@@ -1078,6 +1091,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
         entry.uploaded();
         return true;
     }
+#endif
 
     if (! entry.warned_unexpected_format) {
         gchar* caps_text = gst_caps_to_string(caps);
@@ -1377,10 +1391,12 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
         // Transition here so acquiring a video needs no separate queue submit
         // or device-wide wait. A stopped video starts with transparent pixels.
         const auto transfer = entry.plan.current().transfer;
-        const bool use_cuda_rgba = entry.upload_pending && transfer == video::Transfer::CudaYuv420;
         const bool use_va_dmabuf = entry.upload_pending && transfer == video::Transfer::VaBgra;
 
-        if (use_cuda_rgba) {
+        VkBuffer upload_buffer = entry.staging.handle ? *entry.staging.handle : VK_NULL_HANDLE;
+#ifdef WP_VIDEO_HAS_CUDA
+        if (entry.upload_pending && transfer == video::Transfer::CudaYuv420) {
+            upload_buffer = entry.cuda_rgba_buffer.buffer;
             VkBufferMemoryBarrier cuda_to_transfer {
                 .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                 .pNext = nullptr,
@@ -1388,15 +1404,16 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                 .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                .buffer = entry.cuda_rgba_buffer.buffer,
+                .buffer = upload_buffer,
                 .offset = 0,
                 .size = entry.cuda_rgba_buffer.size,
             };
             cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
-	                                VK_DEPENDENCY_BY_REGION_BIT,
-	                                cuda_to_transfer);
+                                VK_DEPENDENCY_BY_REGION_BIT,
+                                cuda_to_transfer);
         }
+#endif
         if (use_va_dmabuf) {
             VkImageMemoryBarrier va_to_transfer {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1498,7 +1515,7 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                 .imageExtent = VkExtent3D { entry.width, entry.height, 1 },
             };
             VkBufferImageCopy copy_regions[] { copy };
-            cmd.CopyBufferToImage(use_cuda_rgba ? entry.cuda_rgba_buffer.buffer : *entry.staging.handle,
+            cmd.CopyBufferToImage(upload_buffer,
                                   *entry.image.handle,
                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                   copy_regions);
@@ -1554,9 +1571,11 @@ std::size_t VideoTextureCache::GetTrackedBytes() const {
         if (! entry) continue;
         if (entry->image.handle) total += static_cast<std::size_t>(entry->image.handle.AllocationSize());
         if (entry->staging.handle) total += entry->staging.handle.AllocationSize();
+#ifdef WP_VIDEO_HAS_CUDA
         if (entry->cuda_rgba_buffer.buffer != VK_NULL_HANDLE) {
             total += static_cast<std::size_t>(entry->cuda_rgba_buffer.size);
         }
+#endif
     }
     return total;
 }

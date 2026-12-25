@@ -1,10 +1,21 @@
 #include "Video/CudaFrame.hpp"
 
+#include <cstdio>
 #include <cstring>
 
 // GStreamer's CUDA headers include the full CUDA SDK. The loader also
 // exposes these functions on distributions shipping only nv-codec-headers.
 extern "C" {
+gboolean gst_cuda_load_library(void);
+CUresult CUDAAPI CuInit(unsigned int flags);
+CUresult CUDAAPI CuDeviceGetCount(int* count);
+CUresult CUDAAPI CuDeviceGet(CUdevice* device, int ordinal);
+#if GST_CHECK_VERSION(1, 28, 0)
+CUresult CUDAAPI CuDeviceGetUuid(CUuuid* uuid, CUdevice device);
+#else
+CUresult CUDAAPI CuDeviceGetAttribute(int* value, CUdevice_attribute attribute, CUdevice device);
+#endif
+
 typedef struct _GstCudaMemory GstCudaMemory;
 typedef struct _GstCudaStream GstCudaStream;
 gboolean gst_is_cuda_memory(GstMemory* mem);
@@ -24,6 +35,57 @@ CUresult CUDAAPI CuCtxSynchronize(void);
 }
 
 namespace wallpaper::video {
+
+int CudaDevice(const Device& device) {
+    if (!gst_cuda_load_library() || CuInit(0) != CUDA_SUCCESS) return -1;
+    int count = 0;
+    if (CuDeviceGetCount(&count) != CUDA_SUCCESS) return -1;
+
+#if GST_CHECK_VERSION(1, 28, 0)
+    if (device.uuid.size() != sizeof(CUuuid)) return -1;
+#else
+    // Older GStreamer CUDA loaders lack CuDeviceGetUuid. Resolve the selected
+    // DRM node by PCI identity, never by enumeration order.
+    if (!device.render_node || !*device.render_node) return -1;
+    g_autofree char* node = g_path_get_basename(device.render_node);
+    g_autofree char* path = g_build_filename("/sys/class/drm", node, "device", nullptr);
+    g_autofree char* link = g_file_read_link(path, nullptr);
+    if (!link) return -1;
+    g_autofree char* pci = g_path_get_basename(link);
+    unsigned int domain, bus, slot, function;
+    if (std::sscanf(pci, "%x:%x:%x.%x", &domain, &bus, &slot, &function) != 4) return -1;
+#endif
+
+    for (int ordinal = 0; ordinal < count; ++ordinal) {
+        CUdevice gpu;
+        if (CuDeviceGet(&gpu, ordinal) != CUDA_SUCCESS) continue;
+#if GST_CHECK_VERSION(1, 28, 0)
+        CUuuid uuid;
+        if (CuDeviceGetUuid(&uuid, gpu) == CUDA_SUCCESS &&
+            std::memcmp(&uuid, device.uuid.data(), sizeof(uuid)) == 0)
+            return ordinal;
+#else
+        auto matches = [gpu](CUdevice_attribute attribute, unsigned int expected) {
+            int value = 0;
+            return CuDeviceGetAttribute(&value, attribute, gpu) == CUDA_SUCCESS &&
+                   static_cast<unsigned int>(value) == expected;
+        };
+        if (matches(CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, domain) &&
+            matches(CU_DEVICE_ATTRIBUTE_PCI_BUS_ID, bus) &&
+            matches(CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID, slot))
+            return ordinal;
+#endif
+    }
+    return -1;
+}
+
+bool MatchesCudaDevice(GObject* object, int expected) {
+    if (!object || expected < 0 ||
+        !g_object_class_find_property(G_OBJECT_GET_CLASS(object), "cuda-device-id")) return false;
+    guint id = G_MAXUINT;
+    g_object_get(object, "cuda-device-id", &id, nullptr);
+    return id == static_cast<guint>(expected);
+}
 
 const char* CudaErrorName(CUresult result) {
     const char* name = nullptr;

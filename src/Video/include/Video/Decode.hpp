@@ -51,7 +51,6 @@ DecodePlan SelectDecoders(const GstCaps* input, const Device& device);
 // Returns a new pipeline in NULL state. The caller can attach optional audio
 // to "demux" and install callbacks on "sink" before preroll.
 GstElement* CreatePipeline(const Source& source, const DecodePlan& plan);
-bool MatchesCudaDevice(GObject* object, int expected);
 
 // A decoder may renegotiate mid-stream. Holding the current caps makes
 // identity comparison safe and avoids parsing caps for every GPU frame.
