@@ -37,92 +37,38 @@ std::optional<VmaBufferParameters> CreateGpuBuffer(VmaAllocator allocator, VkBuf
     return std::nullopt;
 }
 
-void RecordCopyBufferRange(const BufferParameters& dst_buf, const BufferParameters& src_buf,
-                           VkDeviceSize offset, VkDeviceSize size, vvk::CommandBuffer& cmd) {
-    // The CPU staging allocation is authoritative, but dynamic buffers may reserve far more bytes
-    // than a frame actually mutates. Copying a precise range keeps the GPU mirror synchronized
-    // without turning every particle tick into a full-buffer transfer.
-    VkBufferCopy copy {
-        .srcOffset = offset,
-        .dstOffset = offset,
-        .size      = size,
-    };
-    cmd.CopyBuffer(src_buf.handle, dst_buf.handle, copy);
+// Small gaps include std140 padding and adjacent uniform blocks. Both
+// buffers use the same offsets and the mapped copy is authoritative, so the
+// gaps can travel in the same transfer without copying an entire mesh.
+bool MergeCopy(VkBufferCopy& current, const VkBufferCopy& next) {
+    constexpr VkDeviceSize max_gap = 256;
+    const auto end = current.srcOffset + current.size;
+    const auto next_end = next.srcOffset + next.size;
+    if (next.srcOffset > end + max_gap || current.srcOffset > next_end + max_gap) return false;
 
-    // The shared allocation holds index data as well as vertex/uniform ranges. An
-    // attribute-read dependency does not make transfer writes visible to index fetch;
-    // synchronization validation reports READ_AFTER_WRITE for indexed text/light hulls.
-    VkBufferMemoryBarrier in_bar {
-        .sType         = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-        .pNext         = nullptr,
-        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
-                         VK_ACCESS_UNIFORM_READ_BIT,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .buffer        = dst_buf.handle,
-        .offset        = offset,
-        .size          = size,
-    };
-    cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
-                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                        VK_DEPENDENCY_BY_REGION_BIT,
-                        in_bar);
+    current.srcOffset = current.dstOffset = std::min(current.srcOffset, next.srcOffset);
+    current.size = std::max(end, next_end) - current.srcOffset;
+    return true;
 }
+
 } // namespace
 
 void StagingBuffer::markDirty(VkDeviceSize offset, VkDeviceSize size) {
-    if (size == 0) return;
-
-    // Shader uniform updates write hundreds of tiny std140 slots per frame. Merging those ranges
-    // on every write is quadratic in the live dirty list. Record the interval here and collapse
-    // once in recordUpload() so the write path stays O(1).
-    m_dirty_ranges.push_back(DirtyRange { .offset = offset, .size = size });
+    if (!size) return;
+    // Consecutive writes usually belong to the same draw. Merge only with
+    // the last range here to keep a long series of uniform writes linear.
+    const VkBufferCopy next { offset, offset, size };
+    if (m_copies.empty() || !MergeCopy(m_copies.back(), next)) m_copies.push_back(next);
 }
 
 void StagingBuffer::coalesceDirtyRanges() {
-    if (m_dirty_ranges.size() <= 1) return;
-
-    std::sort(m_dirty_ranges.begin(),
-              m_dirty_ranges.end(),
-              [](const DirtyRange& lhs, const DirtyRange& rhs) {
-                  if (lhs.offset != rhs.offset) return lhs.offset < rhs.offset;
-                  return lhs.size > rhs.size;
-              });
-
-    // std140 float arrays store one value every 16 bytes, so adjacent uniform writes leave 12-byte
-    // holes. Absorbing a small gap keeps GPU copies proportional to the UBO or vertex live prefix
-    // instead of one vkCmdCopyBuffer per member. 256 bytes is well below a typical uniform block
-    // and will not swallow a neighbouring 2 MiB particle mesh unless that mesh is already dirty.
-    constexpr VkDeviceSize kMergeGap = 256;
-
-    std::vector<DirtyRange> merged;
-    merged.reserve(m_dirty_ranges.size());
-    DirtyRange current = m_dirty_ranges.front();
-    for (size_t i = 1; i < m_dirty_ranges.size(); ++i) {
-        const DirtyRange& next        = m_dirty_ranges[i];
-        const VkDeviceSize current_end = current.offset + current.size;
-        if (next.offset <= current_end + kMergeGap) {
-            const VkDeviceSize next_end = next.offset + next.size;
-            if (next_end > current_end) current.size = next_end - current.offset;
-            continue;
-        }
-        merged.push_back(current);
-        current = next;
+    if (m_copies.size() < 2) return;
+    std::ranges::sort(m_copies, {}, &VkBufferCopy::srcOffset);
+    size_t last = 0;
+    for (size_t i = 1; i < m_copies.size(); ++i) {
+        if (!MergeCopy(m_copies[last], m_copies[i])) m_copies[++last] = m_copies[i];
     }
-    merged.push_back(current);
-    m_dirty_ranges.swap(merged);
-}
-
-void StagingBuffer::markAllDirty() {
-    m_dirty_ranges.clear();
-    if (m_stage_buf.handle && m_stage_buf.req_size > 0) {
-        // Growing the CPU staging allocation also drops the GPU mirror. The newly-created mirror
-        // has none of the old CPU contents, so the next upload must replay the whole staging image
-        // even if individual writes were already clean before the resize.
-        m_dirty_ranges.push_back(DirtyRange { .offset = 0, .size = m_stage_buf.req_size });
-    }
+    m_copies.resize(last + 1);
 }
 
 StagingBuffer::VirtualBlock* StagingBuffer::newVirtualBlock(VkDeviceSize nsize) {
@@ -165,14 +111,14 @@ bool StagingBuffer::increaseBuf(VkDeviceSize additional_size) {
     std::memset(next.mappedData() + old_size, 0, additional_size);
     m_stage_buf = std::move(next);
     m_gpu_buf = {};
-    markAllDirty();
+    // The new GPU mirror has no copy of the earlier suballocations.
+    m_copies.assign(1, VkBufferCopy { 0, 0, m_stage_buf.req_size });
     return true;
 }
 
 bool StagingBuffer::allocate() {
     if (! CreateStagingBuffer(m_device.vma_allocator(), m_size_step, m_stage_buf)) return false;
     auto* block = newVirtualBlock(m_size_step);
-    m_dirty_ranges.reserve(2048);
     return block != nullptr;
 }
 
@@ -187,7 +133,7 @@ void StagingBuffer::destroy() {
 
     m_stage_buf = {};
     m_gpu_buf   = {};
-    m_dirty_ranges.clear();
+    m_copies.clear();
 }
 
 bool StagingBuffer::allocateSubRef(VkDeviceSize size, StagingBufferRef& ref,
@@ -286,14 +232,31 @@ bool StagingBuffer::recordUpload(vvk::CommandBuffer& cmd) {
         } else
             return false;
     }
-    if (m_dirty_ranges.empty()) {
-        return true;
-    }
+    if (m_copies.empty()) return true;
     coalesceDirtyRanges();
-    for (const auto& range : m_dirty_ranges) {
-        RecordCopyBufferRange(m_gpu_buf, m_stage_buf, range.offset, range.size, cmd);
+    cmd.CopyBuffer(*m_stage_buf.handle, *m_gpu_buf.handle, m_copies);
+
+    // One transfer covers the disjoint regions. Make writes visible to
+    // index and vertex fetch, and to each shader stage reading a uniform.
+    VkPipelineStageFlags readers = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    VkAccessFlags access = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+    if (m_usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) {
+        access |= VK_ACCESS_UNIFORM_READ_BIT;
+        readers |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        if (m_device.features().geometryShader) readers |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
     }
-    m_dirty_ranges.clear();
+    const VkBufferMemoryBarrier barrier {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = access,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = *m_gpu_buf.handle,
+        .offset = m_copies.front().dstOffset,
+        .size = m_copies.back().dstOffset + m_copies.back().size - m_copies.front().dstOffset,
+    };
+    cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, readers, 0, barrier);
+    m_copies.clear();
     return true;
 }
 

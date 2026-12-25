@@ -50,11 +50,6 @@ public:
     size_t       blockCount() const;
 
 private:
-    struct DirtyRange {
-        VkDeviceSize offset { 0 };
-        VkDeviceSize size { 0 };
-    };
-
     struct VirtualBlock {
         VmaVirtualBlock handle {};
         bool            enabled { false };
@@ -66,7 +61,6 @@ private:
     VirtualBlock* newVirtualBlock(VkDeviceSize);
     bool          increaseBuf(VkDeviceSize);
     void          markDirty(VkDeviceSize offset, VkDeviceSize size);
-    void          markAllDirty();
     void          coalesceDirtyRanges();
 
     const Device& m_device;
@@ -81,7 +75,7 @@ private:
     // Dynamic staging buffers can become much larger than the bytes touched in a frame. Tracking
     // merged dirty ranges keeps per-frame flush/copy work proportional to real writes instead of
     // to the total backing allocation reserved for possible future particle growth.
-    std::vector<DirtyRange> m_dirty_ranges;
+    std::vector<VkBufferCopy> m_copies;
 };
 
 } // namespace vulkan
