@@ -1328,26 +1328,15 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
     for (size_t index = 0; index < kAudioSpectrumResolutions.size(); index++) {
         if (!info.has_audio_spectrum_left[index] && !info.has_audio_spectrum_right[index]) continue;
 
-        const uint32_t     resolution = kAudioSpectrumResolutions[index];
-        std::vector<float> left;
-        std::vector<float> right;
-        std::vector<float> average;
-        if (m_scene->scriptHost == nullptr ||
-            ! m_scene->scriptHost->GetAudioSpectrum(resolution, &left, &right, &average)) {
-            left.assign(resolution, 0.0f);
-            right.assign(resolution, 0.0f);
-            average.assign(resolution, 0.0f);
-        }
-
-        if (info.has_audio_spectrum_left[index]) {
-            updateOp(kAudioSpectrumLeftUniforms[index],
-                     std::span<const float> { left.data(), left.size() });
-        }
-        if (info.has_audio_spectrum_right[index]) {
-            updateOp(kAudioSpectrumRightUniforms[index],
-                     std::span<const float> { right.data(), right.size() });
-        }
-
+        const auto resolution = kAudioSpectrumResolutions[index];
+        const auto spectrum = m_scene->scriptHost ? m_scene->scriptHost->GetAudioSpectrum(resolution)
+                                                  : SceneAudioSpectrum {};
+        static constexpr std::array<float, kAudioSpectrumResolutions.back()> silence {};
+        const auto zeros = std::span<const float>(silence).first(resolution);
+        if (info.has_audio_spectrum_left[index])
+            updateOp(kAudioSpectrumLeftUniforms[index], spectrum.left.empty() ? zeros : spectrum.left);
+        if (info.has_audio_spectrum_right[index])
+            updateOp(kAudioSpectrumRightUniforms[index], spectrum.right.empty() ? zeros : spectrum.right);
     }
 
     if (m_scene->scriptHost && pNode != nullptr) {

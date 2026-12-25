@@ -129,11 +129,28 @@ constexpr float  kSceneAudioEnvelopeReleaseRate   = -0.5f;
 constexpr float  kSceneAudioTemporalSmoothingRate = 20.0f;
 constexpr float  kSceneAudioSlewRate              = 40.0f;
 
+template<size_t Bands>
+struct AudioSpectrumBands {
+    std::array<float, Bands> left {};
+    std::array<float, Bands> right {};
+    std::array<float, Bands> average {};
+
+    SceneAudioSpectrum view() const { return { left, right, average }; }
+};
+
 struct ExternalAudioSpectrumCache {
-    bool valid { false };
-    std::array<std::vector<float>, 3> left;
-    std::array<std::vector<float>, 3> right;
-    std::array<std::vector<float>, 3> average;
+    AudioSpectrumBands<16> bands16;
+    AudioSpectrumBands<32> bands32;
+    AudioSpectrumBands<64> bands64;
+
+    SceneAudioSpectrum get(uint32_t resolution) const {
+        switch (resolution) {
+        case 16: return bands16.view();
+        case 32: return bands32.view();
+        case 64: return bands64.view();
+        default: return {};
+        }
+    }
 };
 
 struct ExternalSceneAudioState {

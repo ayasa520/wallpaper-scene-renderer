@@ -72,44 +72,12 @@ struct CursorPositionState {
     bool   perspective { false };
 };
 
-
-
-std::vector<float> BuildSceneSpectrumChannel(const std::vector<float>& values,
-                                             uint32_t                  resolution) {
-    const size_t       target_size = static_cast<size_t>(resolution);
-    std::vector<float> result(target_size, 0.0f);
-    if (values.size() != kSceneAudioChannelBandCount ||
-        (resolution != 16 && resolution != 32 && resolution != 64)) {
-        return {};
-    }
-
-    if (resolution == 64) return values;
-
-    /*
-     * Lower Scene resolutions come from the 64-band cache with adjacent max-pooling. Average
-     * must be pooled independently after it is built at 64 bands; averaging already-pooled
-     * left/right data produces different results when their peaks occupy different bins.
-     */
-    const size_t bucket_size = values.size() / target_size;
-    for (size_t i = 0; i < target_size; i++) {
-        const size_t begin = i * bucket_size;
-        const size_t end   = begin + bucket_size;
-        for (size_t source_index = begin; source_index < end; source_index++)
-            result[i] = std::max(result[i], values[source_index]);
-    }
-    return result;
-}
-
-std::optional<size_t> SceneAudioResolutionIndex(uint32_t resolution) {
-    switch (resolution) {
-    case 16:
-        return 0;
-    case 32:
-        return 1;
-    case 64:
-        return 2;
-    default:
-        return std::nullopt;
+template<size_t Bands>
+void PoolAudioBands(const AudioSpectrumBands<2 * Bands>& source, AudioSpectrumBands<Bands>& dest) {
+    for (size_t i = 0; i < Bands; ++i) {
+        dest.left[i] = std::max(source.left[2 * i], source.left[2 * i + 1]);
+        dest.right[i] = std::max(source.right[2 * i], source.right[2 * i + 1]);
+        dest.average[i] = std::max(source.average[2 * i], source.average[2 * i + 1]);
     }
 }
 
@@ -118,24 +86,18 @@ float SanitizeExternalSpectrumValue(float value) {
     return value;
 }
 
-ExternalAudioSpectrumCache BuildExternalAudioSpectrumCache(
-    const std::array<float, kExternalAudioSampleCount>& samples) {
-    ExternalAudioSpectrumCache cache;
-    std::vector<float> left64(samples.begin(), samples.begin() + kSceneAudioChannelBandCount);
-    std::vector<float> right64(samples.begin() + kSceneAudioChannelBandCount, samples.end());
-
-    std::vector<float> average64(kSceneAudioChannelBandCount, 0.0f);
-    for (size_t index = 0; index < average64.size(); index++)
-        average64[index] = (left64[index] + right64[index]) * 0.5f;
-
-    static constexpr std::array<uint32_t, 3> resolutions { 16, 32, 64 };
-    for (size_t index = 0; index < resolutions.size(); index++) {
-        cache.left[index] = BuildSceneSpectrumChannel(left64, resolutions[index]);
-        cache.right[index] = BuildSceneSpectrumChannel(right64, resolutions[index]);
-        cache.average[index] = BuildSceneSpectrumChannel(average64, resolutions[index]);
+void UpdateAudioSpectrum(ExternalAudioSpectrumCache& cache,
+                         const std::array<float, kExternalAudioSampleCount>& samples) {
+    // Average before pooling. Peaks in different left and right bins
+    // must not be combined into a single, stronger stereo peak.
+    auto& full = cache.bands64;
+    for (size_t i = 0; i < full.left.size(); ++i) {
+        full.left[i] = samples[i];
+        full.right[i] = samples[i + kSceneAudioChannelBandCount];
+        full.average[i] = (full.left[i] + full.right[i]) * 0.5f;
     }
-    cache.valid = true;
-    return cache;
+    PoolAudioBands(full, cache.bands32);
+    PoolAudioBands(cache.bands32, cache.bands16);
 }
 
 void StoreExternalSceneAudioSnapshot(ExternalSceneAudioState* state,
@@ -206,7 +168,7 @@ void AdvanceExternalSceneAudio(ExternalSceneAudioState* state, double frame_time
         // Scene audio output becomes zero below the signal threshold without consuming the
         // temporal-filter or slew states; those states resume from their prior values when audio
         // becomes active again.
-        state->cache = BuildExternalAudioSpectrumCache({});
+        state->cache = {};
         return;
     }
 
@@ -233,7 +195,7 @@ void AdvanceExternalSceneAudio(ExternalSceneAudioState* state, double frame_time
     }
 
     state->previous_output = output;
-    state->cache           = BuildExternalAudioSpectrumCache(output);
+    UpdateAudioSpectrum(state->cache, output);
 }
 
 
@@ -252,7 +214,7 @@ void       UpdateJSNumericArray(JSContext* context, JSValueConst target,
                                 const std::vector<float>& values);
 JSValue    CreateJSFloat32Array(JSContext* context, const std::vector<float>& values);
 bool       UpdateJSFloat32Array(JSContext* context, JSValueConst target,
-                                const std::vector<float>& values);
+                                std::span<const float> values);
 void       UpdateAudioBufferBindings(WPSceneScriptHost::Opaque* opaque);
 void       UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time);
 CursorPositionState ComputeCursorPositionState(const WPSceneScriptHost::Opaque* opaque);
@@ -2112,23 +2074,6 @@ bool ApplyParticlePropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer
     return ApplyParticleSubsystemValue(scene, layer_id, [&](ParticleSubSystem& subsystem) {
         subsystem.SetRuntimeSizeOverride(*size);
     });
-}
-
-bool GetExternalAudioBufferValues(WPSceneScriptHost::Opaque* opaque, uint32_t resolution,
-                                  std::vector<float>* left, std::vector<float>* right,
-                                  std::vector<float>* average) {
-    if (opaque == nullptr || left == nullptr || right == nullptr || average == nullptr ||
-        ! opaque->external_audio.cache.valid) {
-        return false;
-    }
-
-    const auto index = SceneAudioResolutionIndex(resolution);
-    if (! index.has_value()) return false;
-
-    *left = opaque->external_audio.cache.left[*index];
-    *right = opaque->external_audio.cache.right[*index];
-    *average = opaque->external_audio.cache.average[*index];
-    return true;
 }
 
 std::string LocalStoragePath(const WPSceneScriptHost::Opaque* opaque) {
@@ -8413,7 +8358,7 @@ JSValue CreateJSFloat32Array(JSContext* context, const std::vector<float>& value
 }
 
 bool UpdateJSFloat32Array(JSContext* context, JSValueConst target,
-                          const std::vector<float>& values) {
+                          std::span<const float> values) {
     if (JS_GetTypedArrayType(target) != JS_TYPED_ARRAY_FLOAT32) return false;
 
     size_t  byte_offset       = 0;
@@ -8423,21 +8368,21 @@ bool UpdateJSFloat32Array(JSContext* context, JSValueConst target,
         JS_GetTypedArrayBuffer(context, target, &byte_offset, &byte_length, &bytes_per_element);
     if (JS_IsException(buffer)) return false;
 
-    const size_t expected_bytes = values.size() * sizeof(float);
-    if (byte_length != expected_bytes || bytes_per_element != sizeof(float)) {
+    if (bytes_per_element != sizeof(float) || (!values.empty() && byte_length != values.size_bytes())) {
         JS_FreeValue(context, buffer);
         return false;
     }
 
     size_t   buffer_size = 0;
     uint8_t* raw_buffer  = JS_GetArrayBuffer(context, &buffer_size, buffer);
-    if (raw_buffer == nullptr || byte_offset + expected_bytes > buffer_size) {
+    if (raw_buffer == nullptr || byte_offset + byte_length > buffer_size) {
         JS_FreeValue(context, buffer);
         return false;
     }
 
     auto* dest = reinterpret_cast<float*>(raw_buffer + byte_offset);
-    std::copy(values.begin(), values.end(), dest);
+    if (values.empty()) std::fill_n(dest, byte_length / sizeof(float), 0.0f);
+    else std::copy(values.begin(), values.end(), dest);
     JS_FreeValue(context, buffer);
     return true;
 }
@@ -8445,31 +8390,11 @@ bool UpdateJSFloat32Array(JSContext* context, JSValueConst target,
 void UpdateAudioBufferBindings(WPSceneScriptHost::Opaque* opaque) {
     if (opaque == nullptr || opaque->runtime.context == nullptr) return;
 
-    struct CachedSpectrum {
-        std::vector<float> left;
-        std::vector<float> right;
-        std::vector<float> average;
-    };
-
-    JSContext*                                  context = opaque->runtime.context;
-    std::unordered_map<uint32_t, CachedSpectrum> spectra_by_resolution;
-    for (auto& binding : opaque->audio_buffers) {
-        auto [spectrum_it, inserted] = spectra_by_resolution.try_emplace(binding.resolution);
-        auto& spectrum = spectrum_it->second;
-        if (inserted &&
-            ! GetExternalAudioBufferValues(opaque,
-                                           binding.resolution,
-                                           &spectrum.left,
-                                           &spectrum.right,
-                                           &spectrum.average)) {
-            spectrum.left.assign(binding.resolution, 0.0f);
-            spectrum.right.assign(binding.resolution, 0.0f);
-            spectrum.average.assign(binding.resolution, 0.0f);
-        }
-
-        // Audio buffers are registered per script instance, but every registration with the same
-        // resolution observes the same frame-global spectrum. Cache that resampling result once
-        // so audio-reactive wallpapers do not repeat the normalization work for every text layer.
+    // The host has already computed all resolutions once for the frame.
+    // Only the script-owned arrays need a copy of the shared spectrum.
+    JSContext* context = opaque->runtime.context;
+    for (const auto& binding : opaque->audio_buffers) {
+        const auto spectrum = opaque->external_audio.cache.get(binding.resolution);
         UpdateJSFloat32Array(context, binding.left, spectrum.left);
         UpdateJSFloat32Array(context, binding.right, spectrum.right);
         UpdateJSFloat32Array(context, binding.average, spectrum.average);
@@ -9741,13 +9666,8 @@ void WPSceneScriptHost::ApplyAudioSamples(const std::vector<float>& audio_sample
     StoreExternalSceneAudioSnapshot(&m_impl->external_audio, audio_samples);
 }
 
-bool WPSceneScriptHost::GetAudioSpectrum(uint32_t resolution, std::vector<float>* left,
-                                         std::vector<float>* right,
-                                         std::vector<float>* average) const {
-    if (left == nullptr || right == nullptr || average == nullptr || m_impl == nullptr)
-        return false;
-
-    return GetExternalAudioBufferValues(m_impl, resolution, left, right, average);
+SceneAudioSpectrum WPSceneScriptHost::GetAudioSpectrum(uint32_t resolution) const {
+    return m_impl->external_audio.cache.get(resolution);
 }
 
 void WPSceneScriptHost::ApplyUserProperties(const UserPropertyMap& user_properties,

@@ -587,14 +587,10 @@ private:
                 // Particle responses consume the same normalized 16-band snapshot as SceneScript
                 // and stock audio shaders. A missing source is cleared to zero-strength response;
                 // mode zero remains the explicit authored bypass.
-                std::vector<float> audio_left, audio_right, audio_average;
-                if (m_scene->scriptHost &&
-                    m_scene->scriptHost->GetAudioSpectrum(
-                        kParticleAudioBandCount, &audio_left, &audio_right, &audio_average)) {
-                    m_scene->paritileSys->SetAudioSpectrum(audio_left, audio_right);
-                } else {
-                    m_scene->paritileSys->ClearAudioSpectrum();
-                }
+                const auto spectrum = m_scene->scriptHost
+                    ? m_scene->scriptHost->GetAudioSpectrum(kParticleAudioBandCount)
+                    : SceneAudioSpectrum {};
+                m_scene->paritileSys->SetAudioSpectrum(spectrum.left, spectrum.right);
             }
             m_scene->paritileSys->Emitt();
 

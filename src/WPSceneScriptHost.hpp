@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +44,12 @@ enum class WPSceneScriptTargetKind
     MaterialUniform,
 };
 
+struct SceneAudioSpectrum {
+    std::span<const float> left;
+    std::span<const float> right;
+    std::span<const float> average;
+};
+
 struct WPSceneScriptRegistration {
     int32_t                                     object_id { 0 };
     std::string                                 object_name;
@@ -82,10 +89,8 @@ public:
     void ApplyGeneralSettings(const std::unordered_map<std::string, std::string>& general_settings,
                               bool initial_dispatch);
     void ApplyAudioSamples(const std::vector<float>& audio_samples);
-    bool GetAudioSpectrum(uint32_t resolution,
-                          std::vector<float>* left,
-                          std::vector<float>* right,
-                          std::vector<float>* average) const;
+    // The returned views refer to this frame's filtered audio snapshot.
+    SceneAudioSpectrum GetAudioSpectrum(uint32_t resolution) const;
     void ApplyMediaState(const WPSceneScriptMediaState& media_state, bool initial_dispatch = false);
     void HandleCursorMove();
     void HandleCursorButton(bool down);
