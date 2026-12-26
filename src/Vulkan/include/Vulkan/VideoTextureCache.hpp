@@ -43,9 +43,7 @@ public:
     void          SetGlobalPaused(bool paused);
     void          ApplySeekRequests(std::unordered_map<std::string, double>& seek_seconds_by_key);
     void          Poll();
-    void          PublishRuntimeStates(
-                 std::unordered_map<std::string, VideoTextureRuntimeState>& states,
-                 const std::unordered_set<std::string>& requested_keys);
+    void          PublishRuntimeStates(VideoTextureRuntimeStates& states);
     void          RecordUploads(vvk::CommandBuffer&);
     void          Clear();
     bool          Release(std::string_view key);

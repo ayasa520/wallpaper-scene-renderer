@@ -7685,11 +7685,8 @@ JSValue NativeVideoTextureCall(JSContext* context, JSValueConst, int argc, JSVal
         VideoTextureCallback binding;
         binding.callback = JS_DupValue(context, argv[2]);
         for (const auto& key : keys) {
-            opaque->scene->videoTextureRuntimeStateRequests.insert(key);
-            const auto it = opaque->scene->videoTextureRuntimeStates.find(key);
-            binding.completion_serials.emplace(
-                key, it == opaque->scene->videoTextureRuntimeStates.end()
-                         ? 0 : it->second.completionSerial);
+            const auto& state = opaque->scene->videoTextureRuntimeStates[key];
+            binding.completion_serials.emplace(key, state ? state->completionSerial : 0);
         }
         // The layer owns retained functions, not the temporary JS command object. Fresh handles
         // share decoder controls, and destroying the owning node releases every listener.
@@ -7700,12 +7697,9 @@ JSValue NativeVideoTextureCall(JSContext* context, JSValueConst, int argc, JSVal
     if (command == "getCurrentTime" || command == "duration") {
         double value = 0.0;
         for (const auto& key : keys) {
-            opaque->scene->videoTextureRuntimeStateRequests.insert(key);
-            const auto state_it = opaque->scene->videoTextureRuntimeStates.find(key);
-            if (state_it == opaque->scene->videoTextureRuntimeStates.end()) continue;
-            value = std::max(value,
-                             command == "duration" ? state_it->second.duration
-                                                   : state_it->second.currentTime);
+            const auto& state = opaque->scene->videoTextureRuntimeStates[key];
+            if (state)
+                value = std::max(value, command == "duration" ? state->duration : state->currentTime);
         }
         return JS_NewFloat64(context, value);
     }
@@ -7737,8 +7731,8 @@ JSValue NativeVideoTextureCall(JSContext* context, JSValueConst, int argc, JSVal
                 break;
             }
             if (auto state_it = opaque->scene->videoTextureRuntimeStates.find(key);
-                state_it != opaque->scene->videoTextureRuntimeStates.end()) {
-                rate = state_it->second.rate;
+                state_it != opaque->scene->videoTextureRuntimeStates.end() && state_it->second) {
+                rate = state_it->second->rate;
                 break;
             }
         }
@@ -7798,10 +7792,8 @@ JSValue NativeVideoTextureCall(JSContext* context, JSValueConst, int argc, JSVal
     if (command == "isPlaying") {
         bool any_playing = false;
         for (const auto& key : keys) {
-            opaque->scene->videoTextureRuntimeStateRequests.insert(key);
-            if (auto state_it = opaque->scene->videoTextureRuntimeStates.find(key);
-                state_it != opaque->scene->videoTextureRuntimeStates.end()) {
-                any_playing = any_playing || state_it->second.isPlaying;
+            if (const auto& state = opaque->scene->videoTextureRuntimeStates[key]) {
+                any_playing = any_playing || state->isPlaying;
                 continue;
             }
             if (opaque->scene->videoTextureStopped.count(key) != 0) continue;
@@ -7824,10 +7816,10 @@ void DispatchVideoTextureCallbacks(WPSceneScriptHost::Opaque& opaque) {
         for (auto& binding : bindings) {
             bool completed = false;
             for (auto& [key, serial] : binding.completion_serials) {
-                const auto it = opaque.scene->videoTextureRuntimeStates.find(key);
-                if (it == opaque.scene->videoTextureRuntimeStates.end()) continue;
-                completed = completed || it->second.completionSerial > serial;
-                serial = it->second.completionSerial;
+                const auto& state = opaque.scene->videoTextureRuntimeStates[key];
+                if (!state) continue;
+                completed = completed || state->completionSerial > serial;
+                serial = state->completionSerial;
             }
             if (completed) due_callbacks.push_back(JS_DupValue(context, binding.callback));
         }

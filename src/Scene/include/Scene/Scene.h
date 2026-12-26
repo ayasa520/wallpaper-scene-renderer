@@ -395,8 +395,7 @@ public:
     // Publish a coherent previous-frame snapshot instead of exposing pipeline objects across the
     // script/render boundary. Only requested keys are queried so unrelated video wallpapers pay no
     // synchronous position/duration query cost.
-    std::unordered_map<std::string, VideoTextureRuntimeState> videoTextureRuntimeStates;
-    std::unordered_set<std::string> videoTextureRuntimeStateRequests;
+    VideoTextureRuntimeStates videoTextureRuntimeStates;
 
     std::string scene_id { "unknown_id" };
     // Utility material selection reads the containing scene's authored version, including for

@@ -1308,15 +1308,14 @@ void VideoTextureCache::pullLatestSample(Entry& entry) {
     gst_sample_unref(latest_sample);
 }
 
-void VideoTextureCache::PublishRuntimeStates(
-    std::unordered_map<std::string, VideoTextureRuntimeState>& states,
-    const std::unordered_set<std::string>& requested_keys) {
-    states.clear();
-    states.reserve(requested_keys.size());
+void VideoTextureCache::PublishRuntimeStates(VideoTextureRuntimeStates& states) {
+    if (states.empty()) return;
+    for (auto& [key, state] : states) state.reset();
 
     for (const auto& entry_ptr : m_entries) {
-        if (entry_ptr == nullptr || requested_keys.count(entry_ptr->key) == 0) continue;
         auto& entry = *entry_ptr;
+        auto it = states.find(entry.key);
+        if (it == states.end()) continue;
 
         if (entry.pipeline != nullptr) {
             if (entry.duration <= 0.0) {
@@ -1342,16 +1341,14 @@ void VideoTextureCache::PublishRuntimeStates(
             }
         }
 
-        states.emplace(entry.key,
-                       VideoTextureRuntimeState {
-                           .currentTime = entry.current_time,
-                           .duration = entry.duration,
-                           .rate = entry.rate,
-                           .isPlaying = entry.pipeline != nullptr && !entry.paused &&
-                               !entry.ended && !entry.rate_paused && !entry.stopped &&
-                               !m_globally_paused,
-                           .completionSerial = entry.completion_serial,
-                       });
+        it->second = VideoTextureRuntimeState {
+            .currentTime = entry.current_time,
+            .duration = entry.duration,
+            .rate = entry.rate,
+            .isPlaying = entry.pipeline && !entry.paused && !entry.ended &&
+                !entry.rate_paused && !entry.stopped && !m_globally_paused,
+            .completionSerial = entry.completion_serial,
+        };
     }
 }
 

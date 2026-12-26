@@ -1,6 +1,8 @@
 #pragma once
 #include "SpriteAnimation.hpp"
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "Type.hpp"
 
@@ -22,6 +24,11 @@ struct VideoTextureRuntimeState {
     // published frame snapshot, so polling a stopped video cannot repeatedly fire its callbacks.
     uint64_t completionSerial { 0 };
 };
+
+// A script requests updates by inserting a key. Its value stays empty
+// until a decoder exists and becomes empty again when the layer retires.
+using VideoTextureRuntimeStates =
+    std::unordered_map<std::string, std::optional<VideoTextureRuntimeState>>;
 
 struct SceneTexture {
     std::string     url;

@@ -611,8 +611,7 @@ void VulkanRender::Impl::drawFrame(Scene& scene) {
     // removes only the requests whose concrete GStreamer pipeline already exists.
     m_device->video_tex_cache().ApplySeekRequests(scene.videoTextureSeekRequests);
     m_device->video_tex_cache().Poll();
-    m_device->video_tex_cache().PublishRuntimeStates(
-        scene.videoTextureRuntimeStates, scene.videoTextureRuntimeStateRequests);
+    m_device->video_tex_cache().PublishRuntimeStates(scene.videoTextureRuntimeStates);
     m_rendering_resources.scene = &scene;
 
 #if ENABLE_RENDERDOC_API
