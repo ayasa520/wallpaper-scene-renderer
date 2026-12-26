@@ -1,6 +1,7 @@
 #include "Video/DmaBufFrame.hpp"
 
 #include <gst/allocators/gstdmabuf.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #ifdef WP_VIDEO_HAS_VA
@@ -32,7 +33,9 @@ DmaBufFrame::DmaBufFrame(const FrameFormat& format, GstBuffer* buffer) {
         modifier = format.drm_modifier_;
         offset = start + (meta ? meta->offset[0] : GST_VIDEO_INFO_PLANE_OFFSET(&info, 0));
         stride = pitch;
-        fd = gst_dmabuf_memory_get_fd(memory);
+        // GStreamer owns this fd. VA export below already gives us one
+        // that can be transferred directly to Vulkan.
+        fd = fcntl(gst_dmabuf_memory_get_fd(memory), F_DUPFD_CLOEXEC, 0);
         return;
     }
 
@@ -46,17 +49,17 @@ DmaBufFrame::DmaBufFrame(const FrameFormat& format, GstBuffer* buffer) {
     auto va = gst_va_display_get_va_dpy(display);
     if (!va) return;
 
-    // Exporting a surface does not synchronize its decoder or postprocessor.
-    VAStatus status = vaSyncSurface(va, surface);
-    if (status != VA_STATUS_SUCCESS) {
-        g_warning("vaSyncSurface failed: %s", vaErrorStr(status));
+    // Exporting a VA surface does not wait for decoding or postprocessing.
+    const auto sync = vaSyncSurface(va, surface);
+    if (sync != VA_STATUS_SUCCESS) {
+        g_warning("vaSyncSurface failed: %s", vaErrorStr(sync));
         return;
     }
 
     VADRMPRIMESurfaceDescriptor desc {};
-    status = vaExportSurfaceHandle(va, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                                   VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS,
-                                   &desc);
+    const auto status = vaExportSurfaceHandle(
+        va, surface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+        VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &desc);
     if (status != VA_STATUS_SUCCESS) {
         g_warning("vaExportSurfaceHandle failed: %s", vaErrorStr(status));
         return;
@@ -75,7 +78,6 @@ DmaBufFrame::DmaBufFrame(const FrameFormat& format, GstBuffer* buffer) {
         stride = layer.pitch[0];
         fd = object.fd;
         object.fd = -1;
-        exported_ = true;
     }
     for (uint32_t i = 0; i < desc.num_objects; ++i)
         if (desc.objects[i].fd >= 0) close(desc.objects[i].fd);
@@ -83,7 +85,7 @@ DmaBufFrame::DmaBufFrame(const FrameFormat& format, GstBuffer* buffer) {
 }
 
 DmaBufFrame::~DmaBufFrame() {
-    if (exported_ && fd >= 0) close(fd);
+    if (fd >= 0) close(fd);
 }
 
 } // namespace wallpaper::video

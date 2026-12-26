@@ -18,7 +18,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <cerrno>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -463,86 +462,34 @@ std::optional<CudaExternalBuffer> CreateCudaExternalTransferBuffer(const Device&
 #endif
 
 struct DmabufImportedImage {
-    VkDevice device { VK_NULL_HANDLE };
-    const vvk::DeviceDispatch* dispatch { nullptr };
-    VkImage image { VK_NULL_HANDLE };
-    VkDeviceMemory memory { VK_NULL_HANDLE };
-    VkFormat format { VK_FORMAT_UNDEFINED };
-    uint32_t width { 0 };
-    uint32_t height { 0 };
-
-    DmabufImportedImage() = default;
-    DmabufImportedImage(const DmabufImportedImage&) = delete;
-    DmabufImportedImage& operator=(const DmabufImportedImage&) = delete;
-
-    DmabufImportedImage(DmabufImportedImage&& other) noexcept {
-        *this = std::move(other);
-    }
-
-    DmabufImportedImage& operator=(DmabufImportedImage&& other) noexcept {
-        if (this == &other) return *this;
-        reset();
-        device = std::exchange(other.device, VK_NULL_HANDLE);
-        dispatch = std::exchange(other.dispatch, nullptr);
-        image = std::exchange(other.image, VK_NULL_HANDLE);
-        memory = std::exchange(other.memory, VK_NULL_HANDLE);
-        format = std::exchange(other.format, VK_FORMAT_UNDEFINED);
-        width = std::exchange(other.width, 0);
-        height = std::exchange(other.height, 0);
-        return *this;
-    }
-
-    ~DmabufImportedImage() { reset(); }
-
-    explicit operator bool() const { return image != VK_NULL_HANDLE; }
-
-    void reset() {
-        if (dispatch != nullptr && device != VK_NULL_HANDLE) {
-            if (image != VK_NULL_HANDLE) {
-                dispatch->vkDestroyImage(device, image, nullptr);
-                image = VK_NULL_HANDLE;
-            }
-            if (memory != VK_NULL_HANDLE) {
-                dispatch->vkFreeMemory(device, memory, nullptr);
-                memory = VK_NULL_HANDLE;
-            }
-        }
-        device = VK_NULL_HANDLE;
-        dispatch = nullptr;
-        format = VK_FORMAT_UNDEFINED;
-        width = 0;
-        height = 0;
-    }
+    vvk::DeviceMemory memory;
+    vvk::Image image;
+    uint32_t width, height;
 };
 
-std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(const Device& device,
-                                                                 uint32_t width,
-                                                                 uint32_t height,
-                                                                 VkFormat vk_format,
-                                                                 uint64_t drm_modifier,
-                                                                 int fd,
-                                                                 uint64_t object_size,
-                                                                 uint32_t plane_offset,
-                                                                 uint32_t plane_stride) {
-    if (width == 0 || height == 0 || fd < 0 || plane_stride == 0) return std::nullopt;
-    if (drm_modifier == DRM_FORMAT_MOD_INVALID) drm_modifier = DRM_FORMAT_MOD_LINEAR;
+std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(
+    const Device& device, video::DmaBufFrame& frame, GstVideoFormat format) {
+    // vkCmdCopyImage preserves bytes. Decoder fallback must preserve the
+    // channel order selected when the destination texture was created.
+    const bool bgra = format == GST_VIDEO_FORMAT_BGRA;
+    if (!frame || frame.fourcc != (bgra ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_ABGR8888) ||
+        !frame.width || !frame.height || !frame.stride) return {};
 
     DmabufImportedImage result;
-    result.device = *device.handle();
-    result.dispatch = &device.handle().Dispatch();
-    result.format = vk_format;
-    result.width = width;
-    result.height = height;
-
+    result.width = frame.width;
+    result.height = frame.height;
+    const auto& gpu = device.handle();
+    const auto drm_modifier = frame.modifier == DRM_FORMAT_MOD_INVALID
+        ? DRM_FORMAT_MOD_LINEAR : frame.modifier;
     VkExternalMemoryImageCreateInfo external_image {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
         .pNext = nullptr,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
     };
     VkSubresourceLayout plane_layout {
-        .offset = static_cast<VkDeviceSize>(plane_offset),
+        .offset = static_cast<VkDeviceSize>(frame.offset),
         .size = 0, // Explicit DRM modifier layouts take only offset and row pitch for 2D images.
-        .rowPitch = static_cast<VkDeviceSize>(plane_stride),
+        .rowPitch = static_cast<VkDeviceSize>(frame.stride),
         .arrayPitch = 0,
         .depthPitch = 0,
     };
@@ -558,8 +505,8 @@ std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(const Device& d
         .pNext = &modifier_info,
         .flags = 0,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = vk_format,
-        .extent = VkExtent3D { width, height, 1 },
+        .format = bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = VkExtent3D { frame.width, frame.height, 1 },
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -570,62 +517,48 @@ std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(const Device& d
         .pQueueFamilyIndices = nullptr,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
-    if (result.dispatch->vkCreateImage(result.device, &image_info, nullptr, &result.image) != VK_SUCCESS) {
-        return std::nullopt;
-    }
-
-    VkMemoryRequirements reqs {};
-    result.dispatch->vkGetImageMemoryRequirements(result.device, result.image, &reqs);
+    if (gpu.CreateImage(image_info, result.image) != VK_SUCCESS) return {};
+    const auto reqs = gpu.GetImageMemoryRequirements(*result.image);
     VkMemoryFdPropertiesKHR properties {
         .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
     };
-    if (result.dispatch->vkGetMemoryFdPropertiesKHR(
-            result.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &properties) != VK_SUCCESS)
-        return std::nullopt;
+    if (gpu.Dispatch().vkGetMemoryFdPropertiesKHR(
+            *gpu, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, frame.fd, &properties) !=
+        VK_SUCCESS) return {};
 
     // VA can allocate in a different memory heap than the default Vulkan image.
     const uint32_t compatible = reqs.memoryTypeBits & properties.memoryTypeBits;
     if (! compatible) {
         LOG_ERROR("video texture: VA DMA-BUF and image have no common Vulkan memory type");
-        return std::nullopt;
-    }
-
-    const int import_fd = ::dup(fd);
-    if (import_fd < 0) {
-        LOG_ERROR("video texture: dup VA DMABuf fd failed errno=%d message=%s",
-                  errno,
-                  std::strerror(errno));
-        return std::nullopt;
+        return {};
     }
 
     VkMemoryDedicatedAllocateInfo dedicated_info {
         .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
         .pNext = nullptr,
-        .image = result.image,
+        .image = *result.image,
         .buffer = VK_NULL_HANDLE,
     };
     VkImportMemoryFdInfoKHR import_info {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
         .pNext = &dedicated_info,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-        .fd = import_fd,
+        .fd = frame.fd,
     };
     VkMemoryAllocateInfo alloc_info {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = &import_info,
-        .allocationSize = std::max(reqs.size, static_cast<VkDeviceSize>(object_size)),
+        .allocationSize = std::max(reqs.size, static_cast<VkDeviceSize>(frame.size)),
         .memoryTypeIndex = static_cast<uint32_t>(std::countr_zero(compatible)),
     };
-    if (result.dispatch->vkAllocateMemory(result.device, &alloc_info, nullptr, &result.memory) !=
-        VK_SUCCESS) {
-        ::close(import_fd);
+    if (gpu.AllocateMemory(alloc_info, result.memory) != VK_SUCCESS) {
         LOG_ERROR("video texture: import VA DMABuf into Vulkan memory failed");
-        return std::nullopt;
+        return {};
     }
-    if (result.dispatch->vkBindImageMemory(result.device, result.image, result.memory, 0) !=
-        VK_SUCCESS) {
+    frame.release_fd(); // Vulkan owns the fd after successful allocation.
+    if (result.image.BindMemory(*result.memory, 0) != VK_SUCCESS) {
         LOG_ERROR("video texture: bind imported VA DMABuf image memory failed");
-        return std::nullopt;
+        return {};
     }
 
     return result;
@@ -641,7 +574,7 @@ struct VideoTextureCache::Entry {
     CudaExternalBuffer cuda_rgba_buffer;
     video::CudaKernel cuda_kernel { kYuv420ToRgbaCudaPtx, "HanabiYuv420ToRgba" };
 #endif
-    DmabufImportedImage va_imported_image;
+    std::optional<DmabufImportedImage> va_imported_image;
     GstBuffer* va_source { nullptr };
     uint32_t width { 0 };
     uint32_t height { 0 };
@@ -1012,18 +945,8 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
     }
 
     if (decoder.transfer == video::Transfer::VaBgra) {
-        video::DmaBufFrame source(entry.format, buffer);
-        std::optional<DmabufImportedImage> imported;
-        // vkCmdCopyImage preserves bytes. The decoded layout must match the
-        // texture's channel order, including after decoder fallback.
-        const bool bgra = entry.pixel_format == GST_VIDEO_FORMAT_BGRA;
-        if (source && source.fourcc == (bgra ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_ABGR8888)) {
-            imported = ImportSinglePlaneDrmRgbaImage(
-                m_device, source.width, source.height,
-                bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM,
-                source.modifier, source.fd, source.size, source.offset, source.stride);
-        }
-        if (imported.has_value()) {
+        video::DmaBufFrame frame(entry.format, buffer);
+        if (auto imported = ImportSinglePlaneDrmRgbaImage(m_device, frame, entry.pixel_format)) {
             const auto copy_width = std::min<uint32_t>(entry.width, imported->width);
             const auto copy_height = std::min<uint32_t>(entry.height, imported->height);
             if ((copy_width != entry.width || copy_height != entry.height) &&
@@ -1036,7 +959,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
                          entry.height);
                 entry.warned_size_mismatch = true;
             }
-            entry.va_imported_image = std::move(imported.value());
+            entry.va_imported_image.emplace(std::move(*imported));
             // An imported fd keeps the allocation alive but does not reserve the
             // surface in the decoder's pool. Hold the source through the copy.
             gst_buffer_replace(&entry.va_source, buffer);
@@ -1465,7 +1388,7 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                                 &transparent, to_transfer.subresourceRange);
         } else if (use_va_dmabuf) {
             const video::DmaBufTransfer source {
-                entry.va_imported_image.image, m_device.graphics_queue().family_index,
+                *entry.va_imported_image->image, m_device.graphics_queue().family_index,
                 m_device.supportExt(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME)
                     ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL,
             };
@@ -1490,13 +1413,13 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                 .dstOffset = VkOffset3D { 0, 0, 0 },
                 .extent =
                     VkExtent3D {
-                        std::min(entry.width, entry.va_imported_image.width),
-                        std::min(entry.height, entry.va_imported_image.height),
+                        std::min(entry.width, entry.va_imported_image->width),
+                        std::min(entry.height, entry.va_imported_image->height),
                         1,
                     },
             };
             VkImageCopy copy_regions[] { copy };
-            cmd.CopyImage(entry.va_imported_image.image,
+            cmd.CopyImage(*entry.va_imported_image->image,
                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                           *entry.image.handle,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,

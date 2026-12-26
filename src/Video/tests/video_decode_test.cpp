@@ -113,7 +113,11 @@ void ImportDmaBufLayout() {
         g_assert_cmpuint(frame.offset, ==, 144);
         g_assert_cmpuint(frame.stride, ==, 64);
         g_assert_cmpuint(frame.size, ==, 4096);
-        g_assert_cmpint(frame.fd, ==, fd);
+        const int import_fd = frame.release_fd();
+        g_assert_cmpint(import_fd, !=, fd);
+        g_assert_cmpint(fcntl(import_fd, F_GETFD), >=, 0);
+        g_assert_false(static_cast<bool>(frame));
+        close(import_fd);
     }
     g_assert_cmpint(fcntl(fd, F_GETFD), >=, 0);
 
