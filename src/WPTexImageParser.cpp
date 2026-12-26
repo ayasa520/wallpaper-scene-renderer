@@ -327,7 +327,9 @@ void SaveCachedImageHeader(const ImageHeader& header, uint64_t file_size, fs::IB
     SaveSpriteAnimation(header.spriteAnim, file);
 }
 
-ImageHeader ParseHeaderUncached(fs::IBinaryStream& file) {
+ImageHeader ParseHeaderUncached(const std::shared_ptr<fs::IBinaryStream>& stream,
+                                VideoPayload* video = nullptr) {
+    auto& file = *stream;
     ImageHeader header;
     LoadHeader(file, header);
     if (header.count < 0) return header;
@@ -440,6 +442,19 @@ ImageHeader ParseHeaderUncached(fs::IBinaryStream& file) {
                 header.isVideoTexture = true;
                 header.sample.anisotropic = false;
                 header.extraHeader["texb_is_video_mp4"].val = 1;
+                if (video) {
+                    const auto start = file.Tell() - static_cast<idx>(read);
+                    if (width <= 0 || height <= 0 || src_size > file.Size() - start) return header;
+                    video->size = static_cast<uint64_t>(src_size);
+                    video->width = width;
+                    video->height = height;
+                    video->read = [stream, start](uint64_t offset, std::span<uint8_t> bytes) {
+                        const auto pos = start + static_cast<idx>(offset);
+                        return (stream->Tell() == pos || stream->SeekSet(pos)) &&
+                               stream->Read(bytes.data(), bytes.size()) == bytes.size();
+                    };
+                    return header;
+                }
             }
             if (src_size > static_cast<i32>(read)) file.SeekCur(src_size - static_cast<i32>(read));
         }
@@ -448,6 +463,15 @@ ImageHeader ParseHeaderUncached(fs::IBinaryStream& file) {
 }
 
 } // namespace
+
+VideoPayload WPTexImageParser::OpenVideo(const std::string& name) {
+    // Read the offset from the same open file that will supply the stream.
+    // Cached texture headers describe the image, not the package layout.
+    VideoPayload video;
+    if (auto file = m_vfs->Open("/assets/materials/" + name + ".tex"))
+        ParseHeaderUncached(file, &video);
+    return video;
+}
 
 std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
     std::string            path    = "/assets/materials/" + name + ".tex";
@@ -559,12 +583,12 @@ ImageHeader WPTexImageParser::ParseHeader(const std::string& name) {
             }
         }
 
-        auto header = ParseHeaderUncached(file);
+        auto header = ParseHeaderUncached(pfile);
         if (auto cache_file = m_vfs->OpenW(cache_path); cache_file) {
             SaveCachedImageHeader(header, file_size, *cache_file);
         }
         return header;
     }
 
-    return ParseHeaderUncached(file);
+    return ParseHeaderUncached(pfile);
 }

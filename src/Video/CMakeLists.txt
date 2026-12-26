@@ -2,7 +2,7 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WP_VIDEO REQUIRED IMPORTED_TARGET
     gstreamer-1.0 gstreamer-video-1.0 gstreamer-app-1.0 gstreamer-allocators-1.0
-    gio-2.0 libdrm)
+    libdrm)
 
 option(WP_VIDEO_VA "Enable VA-API video decoding when available" ON)
 if(WP_VIDEO_VA)

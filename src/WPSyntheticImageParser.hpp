@@ -18,6 +18,9 @@ public:
 
     std::shared_ptr<Image> Parse(const std::string& name) override;
     ImageHeader            ParseHeader(const std::string& name) override;
+    VideoPayload           OpenVideo(const std::string& name) override {
+        return m_fallback ? m_fallback->OpenVideo(name) : VideoPayload {};
+    }
 
     void RegisterImage(std::string key, std::shared_ptr<Image> image);
     void UnregisterImage(const std::string& key);

@@ -13,6 +13,7 @@ public:
 
     std::shared_ptr<Image> Parse(const std::string&) override;
     ImageHeader            ParseHeader(const std::string&) override;
+    VideoPayload           OpenVideo(const std::string&) override;
 
 private:
     fs::VFS* m_vfs;

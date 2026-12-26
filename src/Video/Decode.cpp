@@ -4,7 +4,7 @@
 #include "Video/CudaFrame.hpp"
 #endif
 
-#include <gio/gio.h>
+#include <gst/app/gstappsrc.h>
 #if GST_CHECK_VERSION(1, 24, 0)
 #include <gst/video/video-info-dma.h>
 #endif
@@ -114,9 +114,42 @@ const char* Demuxer(const char* path) {
     return "qtdemux";
 }
 
+struct StreamReader {
+    Stream stream;
+    uint64_t offset {};
+
+    static gboolean Seek(GstAppSrc*, guint64 offset, gpointer data) {
+        auto& reader = *static_cast<StreamReader*>(data);
+        if (offset > reader.stream.size) return FALSE;
+        reader.offset = offset;
+        return TRUE;
+    }
+
+    static void Read(GstAppSrc* src, guint length, gpointer data) {
+        auto& reader = *static_cast<StreamReader*>(data);
+        const auto size = static_cast<gsize>(
+            std::min<uint64_t>(length, reader.stream.size - reader.offset));
+        if (!size) {
+            gst_app_src_end_of_stream(src);
+            return;
+        }
+        g_autofree auto* bytes = static_cast<uint8_t*>(g_malloc(size));
+        if (!reader.stream.read(reader.offset, { bytes, size })) {
+            GST_ELEMENT_ERROR(src, RESOURCE, READ, ("Cannot read embedded video"), (nullptr));
+            gst_app_src_end_of_stream(src);
+            return;
+        }
+        auto* buffer = gst_buffer_new_wrapped(g_steal_pointer(&bytes), size);
+        GST_BUFFER_OFFSET(buffer) = reader.offset;
+        reader.offset += size;
+        GST_BUFFER_OFFSET_END(buffer) = reader.offset;
+        gst_app_src_push_buffer(src, buffer);
+    }
+};
+
 GstElement* MakePipeline(const Source& source, const std::string& branch) {
     const auto* path = std::get_if<const char*>(&source);
-    std::string launch = path ? "filesrc" : "giostreamsrc";
+    std::string launch = path ? "filesrc" : "appsrc";
     launch += " name=src ! ";
     launch += Demuxer(path ? *path : nullptr);
     launch += " name=demux demux.video_0 ! ";
@@ -131,10 +164,17 @@ GstElement* MakePipeline(const Source& source, const std::string& branch) {
     if (path) {
         g_object_set(src, "location", *path, nullptr);
     } else {
-        const auto bytes = std::get<std::span<const uint8_t>>(source);
-        g_autoptr(GInputStream) stream =
-            g_memory_input_stream_new_from_data(bytes.data(), static_cast<gssize>(bytes.size()), nullptr);
-        g_object_set(src, "stream", stream, nullptr);
+        // In pull mode qtdemux asks for an exact byte range, including seeks
+        // to MP4 metadata near EOF. Each pipeline owns its own position.
+        auto& stream = std::get<Stream>(source);
+        auto* input = GST_APP_SRC(src);
+        gst_app_src_set_stream_type(input, GST_APP_STREAM_TYPE_RANDOM_ACCESS);
+        gst_app_src_set_size(input, static_cast<gint64>(stream.size));
+        GstAppSrcCallbacks callbacks {};
+        callbacks.need_data = StreamReader::Read;
+        callbacks.seek_data = StreamReader::Seek;
+        gst_app_src_set_callbacks(input, &callbacks, new StreamReader { stream },
+                                  [](gpointer data) { delete static_cast<StreamReader*>(data); });
     }
     return g_steal_pointer(&pipeline);
 }

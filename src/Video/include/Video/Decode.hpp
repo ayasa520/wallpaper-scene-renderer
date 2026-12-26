@@ -4,6 +4,7 @@
 #include <gst/video/video.h>
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <variant>
@@ -11,8 +12,13 @@
 
 namespace wallpaper::video {
 
-// The owner keeps the path or embedded media alive through pipeline shutdown.
-using Source = std::variant<const char*, std::span<const uint8_t>>;
+// A packaged movie can be much larger than the decoder's working set.
+// Reads use byte offsets relative to the start of the embedded track.
+struct Stream {
+    uint64_t size;
+    std::function<bool(uint64_t, std::span<uint8_t>)> read;
+};
+using Source = std::variant<const char*, Stream>;
 
 struct Device {
     const char* render_node;

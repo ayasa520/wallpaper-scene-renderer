@@ -368,7 +368,7 @@ std::optional<DmabufImportedImage> ImportSinglePlaneDrmRgbaImage(
 
 struct VideoTextureCache::Entry {
     std::string key;
-    std::shared_ptr<const Image> source;
+    video::Source source;
     VmaImageParameters image;
 #ifdef WP_VIDEO_HAS_CUDA
     std::unique_ptr<video::CudaVulkanBuffer> cuda_rgba_buffer;
@@ -407,13 +407,6 @@ struct VideoTextureCache::Entry {
     GstElement* pipeline { nullptr };
     GstElement* appsink_elem { nullptr };
     GstBus* bus { nullptr };
-
-    // GMemoryInputStream borrows these bytes. Retain the parsed texture
-    // across seeks, decoder fallback and stop/play pipeline recreation.
-    std::span<const uint8_t> encoded() const {
-        const auto& payload = source->slots.front().mipmaps.front();
-        return { payload.data.get(), static_cast<size_t>(payload.size) };
-    }
 
     void stopPipeline() {
         if (pipeline) gst_element_set_state(pipeline, GST_STATE_NULL);
@@ -480,7 +473,7 @@ bool VideoTextureCache::startPipeline(Entry& entry) {
 }
 
 bool VideoTextureCache::preroll(Entry& entry) {
-    entry.pipeline = video::CreatePipeline(entry.encoded(), entry.plan);
+    entry.pipeline = video::CreatePipeline(entry.source, entry.plan);
     if (!entry.pipeline) return false;
     entry.appsink_elem = gst_bin_get_by_name(GST_BIN(entry.pipeline), "sink");
     entry.bus = gst_element_get_bus(entry.pipeline);
@@ -892,23 +885,21 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
         return ref;
     }
 
-    auto source = parser ? parser->Parse(key) : nullptr;
-    if (!source || source->slots.empty() || source->slots.front().mipmaps.empty() ||
-        !source->slots.front().mipmaps.front().data) {
+    auto source = parser ? parser->OpenVideo(key) : VideoPayload {};
+    if (!source.read) {
         LOG_ERROR("video texture '%s' is missing embedded payload", key.c_str());
         return {};
     }
 
     auto entry = std::make_unique<Entry>();
     entry->key = key;
-    entry->source = std::move(source);
-    const auto& slot = entry->source->slots.front();
+    entry->source = video::Stream { source.size, std::move(source.read) };
     entry->width = static_cast<uint32_t>(std::max(
         1, texture.mapWidth > 0 ? texture.mapWidth
-                                : (texture.width > 0 ? texture.width : slot.width)));
+                                : (texture.width > 0 ? texture.width : source.width)));
     entry->height = static_cast<uint32_t>(std::max(
         1, texture.mapHeight > 0 ? texture.mapHeight
-                                 : (texture.height > 0 ? texture.height : slot.height)));
+                                 : (texture.height > 0 ? texture.height : source.height)));
     // Device identity is stable for the cache lifetime. Cache an unavailable
     // node too, so a software-only player probes at most once across textures.
     if (!m_render_node) m_render_node = FindRenderNode(m_device);
@@ -919,7 +910,7 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
         .export_memory_fd = m_device.supportsMemoryFdExport(),
         .va_import = SupportsVaDmabufImport(m_device),
     };
-    entry->plan = video::PlanPlayback(entry->encoded(), device);
+    entry->plan = video::PlanPlayback(entry->source, device);
     if (!entry->plan) {
         LOG_ERROR("video texture '%s': no decoder for %s on %s", entry->key.c_str(),
                   entry->plan.codec.c_str(), device.render_node);
