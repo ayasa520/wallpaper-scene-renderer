@@ -60,7 +60,7 @@ void AddMsgCmd(looper::Message& msg, T cmd) {
 template<typename T>
 std::shared_ptr<looper::Message> CreateMsgWithCmd(const std::shared_ptr<looper::Handler>& handler,
                                                   T                                       cmd) {
-    auto msg = looper::Message::create(0, handler);
+    auto msg = looper::Message::create(static_cast<uint32_t>(cmd), handler);
     AddMsgCmd(*msg, cmd);
     return msg;
 }
@@ -1006,7 +1006,9 @@ void SceneWallpaper::mouseInput(double x, double y) {
         CreateMsgWithCmd(m_main_handler->renderHandler(), RenderHandler::CMD::CMD_MOUSE_INPUT);
     msg->setFloat("x", (float)x);
     msg->setFloat("y", (float)y);
-    msg->post();
+    // Fixed-step playback delivers every scripted input, independent of thread timing.
+    msg->post(determinism::LockstepEnabled() ? looper::Delivery::All
+                                            : looper::Delivery::LatestConsecutive);
 }
 
 void SceneWallpaper::mouseLeftButton(bool down) {

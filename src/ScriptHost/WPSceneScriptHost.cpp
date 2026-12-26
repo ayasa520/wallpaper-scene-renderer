@@ -45,6 +45,7 @@
 #include "WPScriptVectors.hpp"
 #include "WPSyntheticImageParser.hpp"
 #include "WPShaderValueUpdater.hpp"
+#include "WPNodeTransformResolver.hpp"
 #include "WPTextLayer.hpp"
 
 extern "C" {
@@ -4127,7 +4128,7 @@ std::optional<std::array<double, 4>> ComputeQuadBounds2D(const Eigen::Matrix4d& 
 }
 
 std::optional<std::array<double, 4>>
-ComputeLayerQuadBounds2D(const WPSceneScriptHost::Opaque* opaque, SceneNode* node,
+ComputeLayerQuadBounds2D(WPNodeTransformResolver& transforms, SceneNode* node,
                          const std::array<float, 2>& size, const Eigen::Matrix4d* clip) {
     if (node == nullptr) return std::nullopt;
 
@@ -4135,11 +4136,11 @@ ComputeLayerQuadBounds2D(const WPSceneScriptHost::Opaque* opaque, SceneNode* nod
     // difference from a renderable mesh is that their visible geometry lives in text primitives or
     // effect composite nodes, so this fallback reconstructs only the cursor bounds and leaves the
     // render graph untouched.
-    const Eigen::Matrix4d model = ResolveLayerModelTransform(opaque, node);
+    const Eigen::Matrix4d model = transforms.ResolveRawModelTransform(node);
     return ComputeQuadBounds2D(model, size, clip);
 }
 
-std::optional<std::array<double, 4>> ComputeNodeBounds2D(const WPSceneScriptHost::Opaque* opaque,
+std::optional<std::array<double, 4>> ComputeNodeBounds2D(WPNodeTransformResolver& transforms,
                                                          SceneNode*                       node,
                                                          const Eigen::Matrix4d*           clip) {
     if (node == nullptr || node->Mesh() == nullptr || node->Mesh()->VertexCount() == 0)
@@ -4160,7 +4161,7 @@ std::optional<std::array<double, 4>> ComputeNodeBounds2D(const WPSceneScriptHost
     // projecting vertices; cursor bounds must follow the same contract or hit regions drift away
     // from the drawn quad for meshes with a non-identity geometry transform.
     const Eigen::Matrix4d model =
-        ResolveLayerModelTransform(opaque, node) *
+        transforms.ResolveRawModelTransform(node) *
         node->Mesh()->GeometryTransform().matrix().cast<double>();
 
     double min_x = std::numeric_limits<double>::max();
@@ -4269,12 +4270,12 @@ ComputeBoxBounds2D(const Eigen::Matrix4d& model, const Eigen::Vector3f& min,
 }
 
 std::optional<std::array<double, 4>>
-ComputeModelBounds2D(const WPSceneScriptHost::Opaque* opaque, const SceneObject& owner,
+ComputeModelBounds2D(WPNodeTransformResolver& transforms, const SceneObject& owner,
                       const Eigen::Matrix4d& clip) {
     if (const auto& data = owner.ModelData()) {
         if (data->Shapes().empty()) return std::nullopt;
         const auto& bounds = data->Bounds();
-        return ComputeBoxBounds2D(ResolveLayerModelTransform(opaque, owner.LayerNode()),
+        return ComputeBoxBounds2D(transforms.ResolveRawModelTransform(owner.LayerNode()),
                                    bounds.min, bounds.max, clip);
     }
     std::optional<std::array<double, 4>> result;
@@ -4282,7 +4283,7 @@ ComputeModelBounds2D(const WPSceneScriptHost::Opaque* opaque, const SceneObject&
         const auto* mesh = chunk->Mesh();
         if (mesh == nullptr || ! mesh->HasBounds()) continue;
         const auto bounds = ComputeBoxBounds2D(
-            ResolveLayerModelTransform(opaque, chunk) *
+            transforms.ResolveRawModelTransform(chunk) *
                 mesh->GeometryTransform().matrix().cast<double>(),
             mesh->BoundsMin(), mesh->BoundsMax(), clip);
         if (! bounds) continue;
@@ -4300,29 +4301,26 @@ ComputeModelBounds2D(const WPSceneScriptHost::Opaque* opaque, const SceneObject&
 
 std::optional<std::array<double, 4>>
 ComputeCursorTargetBounds2D(const WPSceneScriptHost::Opaque* opaque,
-                            const WPSceneScriptRegistration& registration,
-                            const Eigen::Matrix4d*           clip) {
-    const auto* object = opaque->scene->FindSceneObject(registration.object_id);
+                            WPNodeTransformResolver& transforms, int32_t layer_id,
+                            const Eigen::Matrix4d* clip) {
+    const auto* object = opaque->scene->FindSceneObject(layer_id);
     auto* node = object != nullptr ? object->LayerNode() : nullptr;
     if (node == nullptr) return std::nullopt;
     if (object->Kind() == SceneObjectKind::Model) {
-        return ComputeModelBounds2D(opaque, *object, *clip);
+        return ComputeModelBounds2D(transforms, *object, *clip);
     }
 
-    if (auto mesh_bounds = ComputeNodeBounds2D(opaque, node, clip);
+    if (auto mesh_bounds = ComputeNodeBounds2D(transforms, node, clip);
         mesh_bounds.has_value()) {
         return mesh_bounds;
     }
 
-    if (registration.target_kind != WPSceneScriptTargetKind::Layer) return std::nullopt;
-
-    const int32_t layer_id = registration.object_id;
     if (const auto* image_layer = FindImageLayerById(opaque, layer_id); image_layer != nullptr) {
         // Effect-backed images can register scripts on a transform-only authored layer while the
         // visible pixels are rendered by source and publication phases. The image registry retains
-        // the authored quad size, so combining it with ResolveLayerModelTransform recreates
+        // the authored quad size, so combining it with the current model transform recreates
         // the event target without adding any dummy mesh that could be picked up by rendering.
-        return ComputeLayerQuadBounds2D(opaque, node, image_layer->size, clip);
+        return ComputeLayerQuadBounds2D(transforms, node, image_layer->size, clip);
     }
 
     if (const auto* text_layer = FindTextLayerById(opaque, layer_id); text_layer != nullptr) {
@@ -4332,24 +4330,20 @@ ComputeCursorTargetBounds2D(const WPSceneScriptHost::Opaque* opaque,
         const std::array<float, 2> text_size = text_layer->primitive != nullptr
                                                    ? text_layer->primitive->VisibleDisplaySize()
                                                    : text_layer->object.size;
-        return ComputeLayerQuadBounds2D(opaque, node, text_size, clip);
+        return ComputeLayerQuadBounds2D(transforms, node, text_size, clip);
     }
 
     return std::nullopt;
 }
 
-bool InstanceReceivesCursor(const WPSceneScriptHost::Opaque* opaque, const ScriptInstance& instance,
-                            const CursorPositionState& cursor) {
-    if (! instance.initialized) return false;
-    if (instance.registration.target_kind != WPSceneScriptTargetKind::Layer) return false;
+bool HasCursorHandler(const ScriptInstance& instance) {
+    return !JS_IsUndefined(instance.cursor_enter_fn) || !JS_IsUndefined(instance.cursor_leave_fn) ||
+           !JS_IsUndefined(instance.cursor_move_fn) || !JS_IsUndefined(instance.cursor_down_fn) ||
+           !JS_IsUndefined(instance.cursor_up_fn) || !JS_IsUndefined(instance.cursor_click_fn);
+}
 
-    const auto layer_id                    = instance.registration.object_id;
-    const bool allow_hidden_visible_script = instance.registration.property_name == "visible";
-    if (opaque != nullptr && opaque->scene != nullptr && ! allow_hidden_visible_script &&
-        ! opaque->scene->IsLayerVisible(layer_id)) {
-        return false;
-    }
-
+bool CursorHitsLayer(const WPSceneScriptHost::Opaque* opaque, WPNodeTransformResolver& transforms,
+                     int32_t layer_id, const CursorPositionState& cursor) {
     // Models can select an auxiliary perspective destination in an orthographic scene. Always
     // project their root bounds with the draw calculation; other layer kinds retain their
     // established scene-perspective versus world-plane cursor coordinates.
@@ -4366,7 +4360,7 @@ bool InstanceReceivesCursor(const WPSceneScriptHost::Opaque* opaque, const Scrip
         clip        = &clip_matrix;
     }
 
-    const auto bounds = ComputeCursorTargetBounds2D(opaque, instance.registration, clip);
+    const auto bounds = ComputeCursorTargetBounds2D(opaque, transforms, layer_id, clip);
     if (! bounds.has_value()) return false;
     const double cursor_x = clip != nullptr ? cursor.ndc_x : cursor.world_x;
     const double cursor_y = clip != nullptr ? cursor.ndc_y : cursor.world_y;
@@ -9935,12 +9929,28 @@ void WPSceneScriptHost::HandleCursorMove() {
         return;
     }
 
+    auto* updater = GetShaderUpdater(m_impl);
+    if (updater == nullptr) return;
     std::unordered_set<uint32_t> next_hovered;
-    for (const auto& instance_ptr : m_impl->instances) {
-        auto& instance = *instance_ptr;
-        if (! instance.initialized) continue;
-        if (! InstanceReceivesCursor(m_impl, instance, cursor)) continue;
-        next_hovered.insert(instance.instance_id);
+    {
+        // The hit-test phase is read-only. Project each layer once and share ancestor
+        // transforms across siblings, then discard both caches before invoking JavaScript.
+        // Eligibility still belongs to each script: a visibility handler can be active
+        // on a hidden layer while its other handlers are inactive.
+        WPTransformCache transforms;
+        auto resolver = updater->CreateTransformResolver(&transforms);
+        std::unordered_map<int32_t, bool> hits;
+        for (const auto& instance_ptr : m_impl->instances) {
+            const auto& instance = *instance_ptr;
+            const auto& target = instance.registration;
+            if (!instance.initialized || target.target_kind != WPSceneScriptTargetKind::Layer ||
+                !HasCursorHandler(instance)) continue;
+            if (target.property_name != "visible" &&
+                !m_impl->scene->IsLayerVisible(target.object_id)) continue;
+            const auto [hit, first] = hits.try_emplace(target.object_id, false);
+            if (first) hit->second = CursorHitsLayer(m_impl, resolver, target.object_id, cursor);
+            if (hit->second) next_hovered.insert(instance.instance_id);
+        }
     }
 
     for (const auto& instance_ptr : m_impl->instances) {

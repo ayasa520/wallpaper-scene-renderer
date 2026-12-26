@@ -29,6 +29,7 @@ enum class status_t
     BUSY              = -EBUSY
 };
 using handler_id = int32_t;
+enum class Delivery { All, LatestConsecutive };
 class Handler;
 class Message;
 
@@ -41,13 +42,14 @@ public:
     void                   unregisterHandler(handler_id id);
     status_t               start();
     void                   stop();
-    void                   post(const std::shared_ptr<Message>&);
+    void                   post(const std::shared_ptr<Message>&, Delivery = Delivery::All);
     const std::string_view name() const;
     void                   setName(std::string_view);
 
 private:
     struct MessageWrapper {
         std::shared_ptr<Message> msg;
+        Delivery                 delivery;
     };
     bool loop();
 
@@ -98,7 +100,7 @@ public:
     uint32_t                        what() const;
     void                            setTarget(const std::shared_ptr<Handler>&);
     void                            setWhat(uint32_t);
-    status_t                        post();
+    status_t                        post(Delivery = Delivery::All);
     // status_t postAndWaitResponse(const std::shared_ptr<Message>&);
 
 private:

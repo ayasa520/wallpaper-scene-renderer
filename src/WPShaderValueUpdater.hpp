@@ -242,6 +242,9 @@ public:
     void     AdvanceAllPuppets();
     uint64_t NextPuppetFrameSerial() const noexcept { return m_puppet_frame_serial + 1; }
 
+    // Share transforms only within a read-only traversal. Script callbacks may change
+    // ancestors and attachments before the next traversal, even within the same frame.
+    WPNodeTransformResolver CreateTransformResolver(WPTransformCache* cache = nullptr);
     void SetScreenSize(i32 w, i32 h) override { m_screen_size = { (float)w, (float)h }; }
 
 private:
@@ -253,7 +256,6 @@ private:
     };
     EffectProjectionSnapshot ResolveEffectProjectionSnapshot(const SceneImageEffectLayer& layer,
         std::string_view camera_name, bool reflected);
-    WPNodeTransformResolver CreateTransformResolver(WPTransformCache* cache = nullptr);
     void UpdatePointerState();
 
     Scene*               m_scene;

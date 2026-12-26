@@ -81,10 +81,20 @@ void Looper::stop() {
     }
 }
 
-void Looper::post(const std::shared_ptr<Message>& msg) {
+void Looper::post(const std::shared_ptr<Message>& msg, Delivery delivery) {
     {
         Lock lock(m_mutex);
-        m_msg_queue.insert(m_msg_queue.end(), { msg });
+        // Replace only the unsent tail. A draw, button or flush between two motions
+        // must still see the coordinates that preceded it, even on a busy render thread.
+        if (delivery == Delivery::LatestConsecutive && !m_msg_queue.empty()) {
+            auto& tail = m_msg_queue.back();
+            if (tail.delivery == delivery && tail.msg->m_target == msg->m_target &&
+                tail.msg->what() == msg->what()) {
+                tail.msg = msg;
+                return;
+            }
+        }
+        m_msg_queue.push_back({ msg, delivery });
     }
     m_condition.notify_one();
 }
@@ -155,10 +165,10 @@ void Message::setTarget(const std::shared_ptr<Handler>& handler) {
 
 void Message::setWhat(uint32_t what) { m_what = what; }
 
-status_t Message::post() {
+status_t Message::post(Delivery delivery) {
     auto looper = m_looper.lock();
     if (looper != nullptr) {
-        looper->post(shared_from_this());
+        looper->post(shared_from_this(), delivery);
         return status_t::OK;
     }
     return status_t::NOT_FOUND;

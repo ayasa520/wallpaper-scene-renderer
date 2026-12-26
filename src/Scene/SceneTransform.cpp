@@ -4,13 +4,19 @@ using namespace wallpaper;
 using namespace Eigen;
 
 Matrix4d SceneTransform::LocalMatrix() const {
+    // Start with the scaled basis and skip identity rotations, preserving Rz * Ry * Rx.
+    // Translation is applied after rotation and scale, while alignment stays in local space.
     Affine3d transform = Affine3d::Identity();
-    transform.prescale(m_scale.cast<double>());
-    transform.prerotate(AngleAxis<double>(m_rotation.x(), Vector3d::UnitX()));
-    transform.prerotate(AngleAxis<double>(m_rotation.y(), Vector3d::UnitY()));
-    transform.prerotate(AngleAxis<double>(m_rotation.z(), Vector3d::UnitZ()));
-    transform.pretranslate(m_translate.cast<double>());
-    transform.translate(m_alignment_offset.cast<double>());
+    transform.linear().diagonal() = m_scale.cast<double>();
+    if (m_rotation.x() != 0.0f)
+        transform.prerotate(AngleAxis<double>(m_rotation.x(), Vector3d::UnitX()));
+    if (m_rotation.y() != 0.0f)
+        transform.prerotate(AngleAxis<double>(m_rotation.y(), Vector3d::UnitY()));
+    if (m_rotation.z() != 0.0f)
+        transform.prerotate(AngleAxis<double>(m_rotation.z(), Vector3d::UnitZ()));
+    transform.translation() = m_translate.cast<double>();
+    if (!m_alignment_offset.isZero(0.0f))
+        transform.translate(m_alignment_offset.cast<double>());
     return transform.matrix();
 }
 
