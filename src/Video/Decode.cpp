@@ -79,7 +79,11 @@ void AppendVa(DecodePlan& plan, const GstCaps* input, const char* node) {
     for (auto* it = features.get(); it; it = it->next) {
         if (!GST_IS_ELEMENT_FACTORY(it->data)) continue;
         auto* factory = GST_ELEMENT_FACTORY(it->data);
-        if (!gst_element_factory_can_sink_any_caps(factory, raw) ||
+        // Compositors and deinterlacers can advertise the same VA formats.
+        // Only a converter preserves the decoded frames and their timestamps.
+        const char* klass = gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS);
+        if (!std::strstr(klass, "Converter") ||
+            !gst_element_factory_can_sink_any_caps(factory, raw) ||
             !gst_element_factory_can_src_any_caps(factory, bgra)) continue;
         g_autoptr(GstElement) element = gst_element_factory_create(factory, nullptr);
         if (MatchesVaDevice(element, node)) {
