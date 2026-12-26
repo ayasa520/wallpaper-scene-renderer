@@ -3304,6 +3304,41 @@ static bool ConfigureTextFramebufferSource(ParseContext& context, SceneTextPrimi
     return true;
 }
 
+static bool CanUseTextCompositionScratch(const wpscene::WPTextObject& text,
+                                         const TextLayerRenderContract& contract) {
+    // A single two-pass filter can use the text bridge's spare destination. The first pass
+    // overwrites it, and the second samples it while publishing to the enclosing destination.
+    // A shared intermediate would instead pick up the last layout's extent, even when that
+    // layout belongs to a hidden horizontal variant of a tall vertical label.
+    if (contract.uses_private_dependency_bridge || contract.uses_shader_color_blend_bridge ||
+        text.nointerpolation || !text.clampuvs || text.effects.size() != 1) return false;
+    const auto& effect = text.effects.front();
+    if (effect.fbos.size() != 1 || effect.passes.size() != 2 || effect.materials.size() != 2 ||
+        !effect.commands.empty() || !effect.clear_functions.empty()) return false;
+
+    // Explicit targets, feedback and named clears retain their authored lifetime. Only a
+    // full-resolution composition buffer with a local write followed by a binding is scratch.
+    const auto& fbo = effect.fbos.front();
+    constexpr auto unspecified = std::numeric_limits<uint16_t>::max();
+    if (!fbo.name.starts_with(WE_FULL_COMPO_BUFFER_PREFIX) || fbo.unique || fbo.clear_on_setup ||
+        fbo.width != unspecified || fbo.height != unspecified || fbo.fit != unspecified ||
+        fbo.scale != 1 || fbo.format != "rgba_backbuffer") return false;
+    const auto& first  = effect.passes.front();
+    const auto& last   = effect.passes.back();
+    const auto& writer = effect.materials.front();
+    if (first.target != fbo.name || !last.target.empty() || first.compose || last.compose ||
+        writer.blending != "normal" || writer.alphawriting == "disabled" ||
+        writer.depthtest != "disabled" || writer.depthwrite != "disabled") return false;
+    // Literal material references do not follow the effect's binding table.
+    for (const auto& material : effect.materials) {
+        const auto& names = material.textures;
+        if (std::find(names.begin(), names.end(), fbo.name) != names.end()) return false;
+    }
+    const auto reads_buffer = [&](const auto& bind) { return bind.name == fbo.name; };
+    return std::none_of(first.bind.begin(), first.bind.end(), reads_buffer) &&
+           std::any_of(last.bind.begin(), last.bind.end(), reads_buffer);
+}
+
 void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
     TextLayerRenderContract render_contract;
     render_contract.has_materialized_authored_effects = ! text_obj.effects.empty();
@@ -3468,6 +3503,7 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
                                       text_obj.colorBlendMode,
                                       &finalCompositeTransformData);
 
+        const bool use_composition_scratch = CanUseTextCompositionScratch(text_obj, render_contract);
         const std::string in_rt        = primitive->bridge.pingpong_a;
         int32_t           effect_index = -1;
         for (const auto& wp_effect : text_obj.effects) {
@@ -3484,6 +3520,12 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
             const auto feedback_fbos = wp_effect.FeedbackFboNames();
 
             for (const auto& wp_fbo : wp_effect.fbos) {
+                if (use_composition_scratch) {
+                    // Keep the destination alias in the pass templates. Text reshaping already
+                    // rebinds both sides of the bridge, including materials using the old size.
+                    fbo_map[wp_fbo.name] = primitive->bridge.pingpong_b;
+                    continue;
+                }
                 const std::string rt_name =
                     EffectFboRenderTargetName(wp_fbo, wp_effect.id);
                 const auto reference = wp_fbo.ResolveReferenceExtent(effect_target_resolution);
@@ -3510,7 +3552,7 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
                 fbo_map[wp_fbo.name] = rt_name;
             }
 
-            LoadEffectCommands(wp_effect, *img_effect, fbo_map);
+            if (!use_composition_scratch) LoadEffectCommands(wp_effect, *img_effect, fbo_map);
             fbo_map.try_emplace("previous", in_rt);
 
             bool effect_materials_ok = true;
