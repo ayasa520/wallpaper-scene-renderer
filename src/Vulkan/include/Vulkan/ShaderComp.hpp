@@ -34,8 +34,8 @@ struct ShaderCompOpt {
     ShaderTargetEnv      target_env { ShaderTargetEnv::VULKAN_1_1 };
     std::vector<std::string> definitions;
 
-    bool auto_map_locations { false };
     bool auto_map_bindings { false };
+    bool pack_varyings { false };
 };
 
 bool CompileAndLinkShaderUnits(std::span<const ShaderCompUnit> compUnits, const ShaderCompOpt& opt,

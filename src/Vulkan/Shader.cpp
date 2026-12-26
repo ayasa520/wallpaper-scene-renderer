@@ -378,6 +378,7 @@ static bool CompileShaderUnitWithDxc(const ShaderCompUnit& unit,
         L"0",
         L"0",
     };
+    if (opt.pack_varyings) args.push_back(L"-pack-optimized");
     if (opt.auto_map_bindings) {
         args.push_back(L"-auto-binding-space");
         args.push_back(L"0");

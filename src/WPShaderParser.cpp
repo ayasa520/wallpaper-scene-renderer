@@ -2775,6 +2775,30 @@ inline bool PrepareShaderUnitsForDxc(std::span<WPShaderUnit> units,
     return true;
 }
 
+inline bool ShouldPackVaryings(std::span<const WPShaderUnit> units) {
+    // Vulkan guarantees 64 fragment input components. DXC normally assigns
+    // a separate four-component location to every scalar or vector varying.
+    constexpr size_t guaranteed_locations = 64 / 4;
+    const bool wide = std::any_of(units.begin(), units.end(), [](const auto& unit) {
+        return unit.stage == ShaderType::FRAGMENT &&
+               unit.preprocess_info.input.size() > guaranteed_locations;
+    });
+    if (! wide) return false;
+
+    // DXC's signature packing splits arrays into distinct SPIR-V variables.
+    // Keep dynamically indexed arrays intact across the entire stage chain.
+    const auto has_array = [](const auto& declarations) {
+        return std::any_of(declarations.begin(), declarations.end(), [](const auto& entry) {
+            return entry.second.find('[') != std::string::npos;
+        });
+    };
+    for (const auto& unit : units) {
+        if (unit.stage != ShaderType::VERTEX && has_array(unit.preprocess_info.input)) return false;
+        if (unit.stage != ShaderType::FRAGMENT && has_array(unit.preprocess_info.output)) return false;
+    }
+    return true;
+}
+
 inline const char* DxcEntryPointForStage(ShaderType stage) {
     switch (stage) {
     case ShaderType::VERTEX: return "main_vs";
@@ -2891,7 +2915,8 @@ bool WPShaderParser::ReflectUniforms(std::span<const ShaderCode> codes,
 bool WPShaderParser::CompileToSpv(std::string_view scene_id, std::span<WPShaderUnit> units,
                                   std::vector<ShaderCode>& codes, fs::VFS& vfs,
                                   WPShaderInfo* shader_info, std::span<const WPShaderTexInfo> texs) {
-    auto compile = [](std::span<WPShaderUnit> units, std::vector<ShaderCode>& codes) {
+    auto compile = [](std::span<WPShaderUnit> units, std::vector<ShaderCode>& codes,
+                      bool pack_varyings) {
         std::vector<vulkan::ShaderCompUnit> vunits(units.size());
         for (usize i = 0; i < units.size(); i++) {
             auto&               unit     = units[i];
@@ -2905,9 +2930,9 @@ bool WPShaderParser::CompileToSpv(std::string_view scene_id, std::span<WPShaderU
         }
 
         vulkan::ShaderCompOpt opt;
-        opt.target_env             = vulkan::ShaderTargetEnv::VULKAN_1_1;
-        opt.auto_map_bindings      = true;
-        opt.auto_map_locations     = true;
+        opt.target_env        = vulkan::ShaderTargetEnv::VULKAN_1_1;
+        opt.auto_map_bindings = true;
+        opt.pack_varyings     = pack_varyings;
 
         std::vector<vulkan::Uni_ShaderSpv> spvs(units.size());
 
@@ -2928,7 +2953,7 @@ bool WPShaderParser::CompileToSpv(std::string_view scene_id, std::span<WPShaderU
     // prepared-shader cache key through the combo list.
     shader_info->combos["REVERSEDEPTH"] = "1";
 
-    bool has_cache_dir = vfs.IsMounted("cache");
+    const bool has_cache_dir = vfs.IsMounted("cache");
 
     if (has_cache_dir) {
         const std::string prepared_sha1 = GenPreparedShaderSha1(units, shader_info->combos, texs);
@@ -2946,30 +2971,34 @@ bool WPShaderParser::CompileToSpv(std::string_view scene_id, std::span<WPShaderU
                 ::SavePreparedShaderUnits(units, *cache_file);
             }
         }
+    } else if (! PrepareShaderUnitsForDxc(units, shader_info, texs)) {
+        return false;
+    }
 
-        const std::string cache_key_input =
-            "spv-backend=dxc\n"
-            "we-pipeline=dxc-perspective-matrix-compat-v1\n" + GenSha1(units);
-        std::string sha1 = utils::genSha1(
-            std::span<const char>(cache_key_input.data(), cache_key_input.size()));
-        std::string cache_file_path = GetCachePath(scene_id, sha1);
+    const bool pack_varyings = ShouldPackVaryings(units);
+    if (! has_cache_dir) return compile(units, codes, pack_varyings);
 
-        if (vfs.Contains(cache_file_path)) {
-            auto cache_file = vfs.Open(cache_file_path);
-            if (! cache_file || ! ::LoadShaderFromFile(codes, *cache_file)) {
-                LOG_ERROR("load shader from \'%s\' failed", cache_file_path.c_str());
-                return false;
-            }
-        } else {
-            if (! compile(units, codes)) return false;
-            if (auto cache_file = vfs.OpenW(cache_file_path); cache_file) {
-                ::SaveShaderToFile(codes, *cache_file);
-            }
+    std::string cache_key_input =
+        "spv-backend=dxc\n"
+        "we-pipeline=dxc-perspective-matrix-compat-v1\n";
+    if (pack_varyings) cache_key_input += "signature=packed-v1\n";
+    cache_key_input += GenSha1(units);
+    const std::string sha1 = utils::genSha1(
+        std::span<const char>(cache_key_input.data(), cache_key_input.size()));
+    const std::string cache_file_path = GetCachePath(scene_id, sha1);
+
+    if (vfs.Contains(cache_file_path)) {
+        auto cache_file = vfs.Open(cache_file_path);
+        if (! cache_file || ! ::LoadShaderFromFile(codes, *cache_file)) {
+            LOG_ERROR("load shader from '%s' failed", cache_file_path.c_str());
+            return false;
         }
         return true;
-
-    } else {
-        if (! PrepareShaderUnitsForDxc(units, shader_info, texs)) return false;
-        return compile(units, codes);
     }
+
+    if (! compile(units, codes, pack_varyings)) return false;
+    if (auto cache_file = vfs.OpenW(cache_file_path); cache_file) {
+        ::SaveShaderToFile(codes, *cache_file);
+    }
+    return true;
 }

@@ -178,7 +178,6 @@ float4 main_ps(PSInput input) : SV_Target0 {
 
     ShaderCompOpt options {};
     options.target_env = ShaderTargetEnv::VULKAN_1_0;
-    options.auto_map_locations = false;
     options.auto_map_bindings = false;
 
     std::array<ShaderCompUnit, 2> units {
