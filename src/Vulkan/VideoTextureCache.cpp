@@ -29,6 +29,7 @@
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
+#include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <xf86drm.h>
 
@@ -176,12 +177,12 @@ std::string FindRenderNode(const Device& device) {
     device.gpu().GetProperties2(props);
     if (!drm.hasRender) return {};
 
-    drmDevicePtr adapter = nullptr;
-    if (drmGetDeviceFromDevId(makedev(drm.renderMajor, drm.renderMinor), 0, &adapter) != 0)
-        return {};
-    std::string node;
-    if (adapter->available_nodes & (1 << DRM_NODE_RENDER)) node = adapter->nodes[DRM_NODE_RENDER];
-    drmFreeDevice(&adapter);
+    // Standalone players may supply only a Vulkan device. Verify the
+    // corresponding character device without probing unrelated adapters.
+    auto node = DRM_DIR_NAME "/" DRM_RENDER_MINOR_NAME + std::to_string(drm.renderMinor);
+    struct stat st {};
+    if (stat(node.c_str(), &st) != 0 || !S_ISCHR(st.st_mode) ||
+        major(st.st_rdev) != drm.renderMajor || minor(st.st_rdev) != drm.renderMinor) return {};
     return node;
 }
 
