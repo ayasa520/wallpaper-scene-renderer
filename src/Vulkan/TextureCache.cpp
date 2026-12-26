@@ -170,7 +170,7 @@ void RecordClearNewRenderTargetToTransparentBlack(vvk::CommandBuffer& cmd,
         };
         cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
                             msaa ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-                                 : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 : VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                             VK_DEPENDENCY_BY_REGION_BIT,
                             after_clear);
     }
@@ -521,6 +521,18 @@ std::optional<ImageSlotsRef> TextureCache::FindTex(std::string_view key) const {
     return ImageSlotsRef(texture_it->second.images);
 }
 
+std::optional<ImageParameters> TextureCache::TransparentPixel() {
+    // Keep this allocation outside the render-target pool. Even a matching 1x1
+    // target can contain the result of an earlier pass when the pool reuses it.
+    if (!m_transparent_pixel) {
+        auto image = CreateTex(TextureKey { .width = 1, .height = 1 });
+        if (!image) return std::nullopt;
+        m_transparent_pixel = std::make_shared<VmaImageParameters>(std::move(*image));
+        m_pending_render_target_clears.push_back({ "transparent-pixel", m_transparent_pixel });
+    }
+    return ImageParameters(m_transparent_pixel);
+}
+
 std::optional<VmaImageParameters> TextureCache::CreateTex(TextureKey tex_key) {
     VmaImageParameters image_paras;
     do {
@@ -577,6 +589,7 @@ TextureCache::TextureCache(const Device& device): m_device(device) {}
 TextureCache::~TextureCache() {};
 
 void TextureCache::Clear() {
+    m_transparent_pixel.reset();
     m_tex_map.clear();
     m_query_texs.clear();
     m_query_map.clear();
@@ -748,7 +761,7 @@ void TextureCache::RetireCompletedUploads() {
 }
 
 std::size_t TextureCache::GetTrackedBytes() const {
-    std::size_t total = 0;
+    std::size_t total = m_transparent_pixel ? ImageAllocationBytes(*m_transparent_pixel) : 0;
     for (const auto& [_, texture] : m_tex_map) {
         total += ImageSlotsAllocationBytes(texture.images);
     }
@@ -760,7 +773,7 @@ std::size_t TextureCache::GetTrackedBytes() const {
 }
 
 std::size_t TextureCache::GetTrackedImageCount() const {
-    std::size_t total = 0;
+    std::size_t total = m_transparent_pixel ? 1 : 0;
     for (const auto& [_, texture] : m_tex_map) {
         total += texture.images.slots.size();
     }

@@ -74,6 +74,7 @@ public:
 
     ImageSlotsRef                    CreateTex(const Image&);
     std::optional<ImageSlotsRef>     FindTex(std::string_view key) const;
+    std::optional<ImageParameters>   TransparentPixel();
 
     std::optional<ImageParameters> Query(const std::string& key, const TextureKey& target,
                                          bool persist = false);
@@ -106,6 +107,7 @@ private:
 
     const Device&                   m_device;
     Map<std::string, CachedTexture> m_tex_map;
+    std::shared_ptr<const VmaImageParameters> m_transparent_pixel;
 
     // A transient target gives up its lookup name at its final reader. A
     // prepared pass can still retain its image after the name changes hands.

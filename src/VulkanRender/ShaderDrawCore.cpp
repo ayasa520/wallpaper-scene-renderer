@@ -54,18 +54,14 @@ namespace
 {
 
 void PopulateTextureBindingsFromReflection(wallpaper::vulkan::ShaderDrawData& desc,
-                                           const wallpaper::vulkan::ShaderReflected& ref,
-                                           size_t texture_count) {
-    desc.vk_tex_binding.clear();
-    desc.vk_tex_binding.reserve(texture_count);
-    for (size_t i = 0; i < texture_count; i++) {
-        wallpaper::i32 binding { -1 };
-        if (i < wallpaper::WE_GLTEX_NAMES.size() &&
-            wallpaper::exists(ref.binding_map, wallpaper::WE_GLTEX_NAMES[i])) {
-            binding = static_cast<wallpaper::i32>(
-                ref.binding_map.at(wallpaper::WE_GLTEX_NAMES[i]).binding);
-        }
-        desc.vk_tex_binding.push_back(binding);
+                                           const wallpaper::vulkan::ShaderReflected& ref) {
+    auto& bindings = desc.vk_tex_binding;
+    bindings.assign(desc.textures.size(), -1);
+    for (size_t i = 0; i < wallpaper::WE_GLTEX_NAMES.size(); ++i) {
+        const auto it = ref.binding_map.find(wallpaper::WE_GLTEX_NAMES[i]);
+        if (it == ref.binding_map.end()) continue;
+        if (i >= bindings.size()) bindings.resize(i + 1, -1);
+        bindings[i] = static_cast<wallpaper::i32>(it->second.binding);
     }
 }
 
@@ -796,7 +792,7 @@ VkDeviceSize GrowDynamicSuballocationSize(VkDeviceSize current_size,
 
 bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& device,
                                      ShaderDrawData& desc) {
-    desc.vk_textures.resize(desc.textures.size());
+    desc.vk_textures.resize(desc.vk_tex_binding.size());
     desc.input_barriers.clear();
     desc.input_stages = 0;
     for (wallpaper::usize i = 0; i < desc.textures.size(); i++) {
@@ -905,6 +901,17 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
             }
         }
         desc.vk_textures[i] = std::move(img_slots);
+    }
+
+    // A compiled shader can still sample an omitted material input, including
+    // slots past the last authored texture. Resolve these once per preparation
+    // or refresh, without enabling optional material features or changing the graph.
+    for (size_t i = 0; i < desc.vk_tex_binding.size(); ++i) {
+        auto& slots = desc.vk_textures[i].slots;
+        if (desc.vk_tex_binding[i] < 0 || !slots.empty()) continue;
+        auto pixel = device.tex_cache().TransparentPixel();
+        if (!pixel) return false;
+        slots.push_back(std::move(*pixel));
     }
 
     auto&      tex_name  = desc.output;
@@ -1074,10 +1081,6 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
     }
     SceneMesh& mesh = *(m_desc.draw.Mesh());
     if (m_extension != nullptr && ! m_extension->configure(device, m_desc, mesh)) return false;
-    if (! RefreshCustomShaderPassTextures(scene, device, m_desc)) return false;
-    if (m_extension != nullptr && ! m_extension->refreshTextures(scene, device, m_desc)) {
-        return false;
-    }
 
     std::vector<Uni_ShaderSpv> spvs;
     std::vector<VkDescriptorSetLayoutBinding> descriptors;
@@ -1092,7 +1095,11 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
 
         descriptors.reserve(ref.binding_map.size());
         for (const auto& [name, binding] : ref.binding_map) descriptors.push_back(binding);
-        PopulateTextureBindingsFromReflection(m_desc, ref, m_desc.vk_textures.size());
+        PopulateTextureBindingsFromReflection(m_desc, ref);
+    }
+    if (! RefreshCustomShaderPassTextures(scene, device, m_desc)) return false;
+    if (m_extension != nullptr && ! m_extension->refreshTextures(scene, device, m_desc)) {
+        return false;
     }
 
     m_desc.draw_count = 0;
@@ -1564,7 +1571,6 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
 
         descriptors.reserve(ref.binding_map.size());
         for (const auto& [name, binding] : ref.binding_map) descriptors.push_back(binding);
-        PopulateTextureBindingsFromReflection(m_desc, ref, mesh.Material()->textures.size());
     }
 
     std::vector<VkVertexInputBindingDescription>   bind_descriptions;
@@ -1808,7 +1814,7 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
             const bool recorded_draw = std::string_view(result) == "draw" && m_desc.draw_count > 0;
             const auto command = TraceRenderCommand(rr, "shader", result, m_desc.output,
                 m_desc.vk_output, m_desc.layer_id, m_desc.reflection_pass, m_desc.draw_count);
-            for (size_t index = 0; index < m_desc.vk_textures.size(); ++index) {
+            for (size_t index = 0; index < m_desc.textures.size(); ++index) {
                 const auto& slots = m_desc.vk_textures[index];
                 if (slots.slots.empty()) continue;
                 const int binding = m_desc.vk_tex_binding[index];
@@ -1856,7 +1862,7 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
                  m_desc.draw.Name().c_str(), result, m_desc.draw_count, m_desc.output.c_str(),
                  reinterpret_cast<void*>(m_desc.vk_output.handle),
                  m_desc.vk_output.extent.width, m_desc.vk_output.extent.height);
-        for (size_t index = 0; index < m_desc.vk_textures.size(); ++index) {
+        for (size_t index = 0; index < m_desc.textures.size(); ++index) {
             const auto& slots = m_desc.vk_textures[index];
             if (slots.slots.empty()) continue;
             const auto& input = slots.getActive();
