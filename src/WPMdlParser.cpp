@@ -1251,21 +1251,22 @@ void ComputePuppetAnimationBounds(WPMdl& mdl) {
     if (mdl.puppet == nullptr) return;
 
     for (auto& animation : mdl.puppet->anims) {
-        const PuppetBounds3D sampled_bounds = SampleAnimationBounds(mdl, animation);
-        if (!sampled_bounds.IsFiniteAndOrdered()) {
-            LOG_ERROR("ScenePuppetAuthoredEnvelope: mdl='%s' mdlv=%d mdla=%d animation=%d "
-                      "name='%s' incomplete bone frames; no deterministic sample envelope",
-                      mdl.source_path.c_str(),
-                      mdl.mdlv,
-                      mdl.mdla,
-                      animation.id,
-                      animation.name.c_str());
-        }
-
-        if (!animation.authored_pose_bounds.IsFiniteAndOrdered() &&
-            sampled_bounds.IsFiniteAndOrdered()) {
-            animation.authored_pose_bounds = sampled_bounds;
-            animation.authored_bounds_source = WPPuppet::AuthoredBoundsSource::SampledFrames;
+        // The clip already supplies its envelope in puppet-local space when available.
+        // Skinning every vertex at every keyframe is only needed for the fallback.
+        if (!animation.authored_pose_bounds.IsFiniteAndOrdered()) {
+            const auto sampled_bounds = SampleAnimationBounds(mdl, animation);
+            if (sampled_bounds.IsFiniteAndOrdered()) {
+                animation.authored_pose_bounds = sampled_bounds;
+                animation.authored_bounds_source = WPPuppet::AuthoredBoundsSource::SampledFrames;
+            } else {
+                LOG_ERROR("ScenePuppetAuthoredEnvelope: mdl='%s' mdlv=%d mdla=%d animation=%d "
+                          "name='%s' incomplete bone frames; no deterministic sample envelope",
+                          mdl.source_path.c_str(),
+                          mdl.mdlv,
+                          mdl.mdla,
+                          animation.id,
+                          animation.name.c_str());
+            }
         }
         mdl.authored_pose_bounds.Include(animation.authored_pose_bounds);
     }
