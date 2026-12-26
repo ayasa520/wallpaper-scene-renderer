@@ -55,7 +55,8 @@ enum class TextureFormat
     RGBA8,
     RG8,
     R8,
-    RGBA16_SNORM
+    RGBA16_SNORM,
+    R32F
 };
 std::string ToString(const TextureFormat&);
 

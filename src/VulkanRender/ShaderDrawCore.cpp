@@ -31,12 +31,13 @@ using namespace wallpaper::vulkan;
 std::string wallpaper::vulkan::ShaderDrawPipelineCompatibilityKey(
     VkAttachmentLoadOp load_op, bool model_pass, VkAttachmentLoadOp depth_load_op,
     const ShaderDrawAttachmentDescription& attachment, VkSampleCountFlagBits samples,
-    bool resolve_msaa) {
+    bool resolve_msaa, VkFormat color_format) {
     // Keep this key limited to Vulkan render-pass compatibility. GraphicsPipeline adds the shader,
     // descriptor, vertex-input, blend, depth, and topology state to the final cache key, matching
     // the descriptor-driven PSO caches used by larger renderers instead of tying immutable PSOs to
     // a transient layer/pass identity.
-    return "ShaderDraw|format=rgba8|final=shader-read|load=" +
+    return "ShaderDraw|format=" + std::to_string(static_cast<int>(color_format)) +
+           "|final=shader-read|load=" +
            std::to_string(static_cast<int>(load_op)) +
            "|model=" + (model_pass ? std::string("1") : std::string("0")) +
            "|depth-format=d32|depth-load=" + std::to_string(static_cast<int>(depth_load_op)) +
@@ -52,6 +53,13 @@ std::string wallpaper::vulkan::ShaderDrawPipelineCompatibilityKey(
 
 namespace
 {
+
+VkFormat ShaderDrawColorFormat(const wallpaper::Scene& scene, const std::string& output) {
+    // Warmup runs before the output image exists. Resolve both the temporary and
+    // live render passes from the same target description used by the texture cache.
+    const auto it = scene.renderTargets.find(output);
+    return it != scene.renderTargets.end() ? ToVkType(it->second.format) : VK_FORMAT_R8G8B8A8_UNORM;
+}
 
 void PopulateTextureBindingsFromReflection(wallpaper::vulkan::ShaderDrawData& desc,
                                            const wallpaper::vulkan::ShaderReflected& ref) {
@@ -1210,8 +1218,9 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
     }
     {
         const auto attachment = ResolveShaderDrawAttachment(m_desc);
+        const auto color_format = ShaderDrawColorFormat(scene, m_desc.output);
         auto opt = CreateShaderDrawRenderPass(device.handle(),
-                                              VK_FORMAT_R8G8B8A8_UNORM,
+                                              color_format,
                                               render_state.color_load_op,
                                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                               attachment,
@@ -1241,7 +1250,8 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
             m_desc.clear_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
             attachment,
             m_desc.sample_count,
-            m_desc.resolve_msaa);
+            m_desc.resolve_msaa,
+            color_format);
         if (! pipeline.create(device, pass, m_desc.pipeline, descriptors, rr.pipeline_cache.get())) return false;
 
         if (m_extension != nullptr &&
@@ -1609,8 +1619,9 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
     }
     auto render_state = BuildShaderDrawRenderState(*mesh.Material(), m_desc);
     const auto attachment = ResolveShaderDrawAttachment(m_desc);
+    const auto color_format = ShaderDrawColorFormat(scene, m_desc.output);
     auto opt = CreateShaderDrawRenderPass(device.handle(),
-                                          VK_FORMAT_R8G8B8A8_UNORM,
+                                          color_format,
                                           render_state.color_load_op,
                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                           attachment,
@@ -1634,7 +1645,8 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
         m_desc.clear_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
         attachment,
         m_desc.sample_count,
-        m_desc.resolve_msaa);
+        m_desc.resolve_msaa,
+        color_format);
     pipeline.setColorBlendStates(spanone { render_state.color_blend })
         .setTopology(ToTopology(mesh))
         .addInputBindingDescription(bind_descriptions)

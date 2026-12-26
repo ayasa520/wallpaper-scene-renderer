@@ -15,15 +15,15 @@ namespace wallpaper
 namespace vulkan
 {
 
-// Fills `_rt_volumetricsSingle` with a depth blit from the scene framebuffer.
-// Single is created at the same 1/8 or 1/4 scale as LightBuffer. Depth stretch
-// uses NEAREST (D3D/GL reject LINEAR for depth).
+// Snapshot scene depth for shader reads. Volumetrics use a scaled target and particles
+// read the full-resolution target. Both paths sample the resolved depth with NEAREST.
 class VolumetricsSingleFillPass : public VulkanPass {
 public:
     struct Desc {
         std::string     dst;
         std::string     scene_output;
         ImageParameters vk_dst;
+        TextureFormat   format { TextureFormat::RGBA8 };
     };
 
     explicit VolumetricsSingleFillPass(const Desc&);

@@ -961,24 +961,6 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         ApplyKnownShaderSourceFixes(wpmat.shader, unit.stage, unit.src);
     }
 
-    bool lighting_v1 { false };
-    if (pScene != nullptr) {
-        const auto lighting_desc = LightingDescFromScene(*pScene);
-        for (auto& unit : sd_units) {
-            if (ExpandRequireLightingV1(unit.src, lighting_desc)) lighting_v1 = true;
-        }
-        if (lighting_v1) {
-            LOG_INFO("SceneLightingExpand: shader='%s' point=%d spot=%d directional=%d tube=%d "
-                     "shadows=%s",
-                     wpmat.shader.c_str(),
-                     lighting_desc.point,
-                     lighting_desc.spot,
-                     lighting_desc.directional,
-                     lighting_desc.tube,
-                     lighting_desc.shadows ? "true" : "false");
-        }
-    }
-
     auto textures = wpmat.textures;
     if (wpmat.usertextures.size() > textures.size()) {
         textures.resize(wpmat.usertextures.size());
@@ -1056,6 +1038,24 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         unit.src = WPShaderParser::PreShaderSrc(vfs, unit.src, pWPShaderInfo, texinfos);
     }
 
+    bool lighting_v1 { false };
+    if (pScene != nullptr) {
+        const auto lighting_desc = LightingDescFromScene(*pScene);
+        for (auto& unit : sd_units) {
+            if (ExpandRequireLightingV1(unit.src, lighting_desc)) lighting_v1 = true;
+        }
+        if (lighting_v1) {
+            LOG_INFO("SceneLightingExpand: shader='%s' point=%d spot=%d directional=%d tube=%d "
+                     "shadows=%s",
+                     wpmat.shader.c_str(),
+                     lighting_desc.point,
+                     lighting_desc.spot,
+                     lighting_desc.directional,
+                     lighting_desc.tube,
+                     lighting_desc.shadows ? "true" : "false");
+        }
+    }
+
     for (const auto& el : wpmat.combos) {
         pWPShaderInfo->combos[el.first] = std::to_string(el.second);
     }
@@ -1093,7 +1093,7 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
     }
 
     if (pWPShaderInfo->defTexs.size() > 0) {
-        for (auto& t : pWPShaderInfo->defTexs) {
+        for (const auto& t : pWPShaderInfo->defTexs) {
             if (textures.size() > t.first) {
                 if (! textures.at(t.first).empty()) continue;
             } else {
@@ -4602,6 +4602,18 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
             .height    = context.ortho_h,
             .mapWidth  = context.ortho_w,
             .mapHeight = context.ortho_h,
+            .bind      = { .enable = true, .screen = true },
+        };
+        // Declaring a sampler default does not allocate a snapshot. Only an active sampler
+        // surviving shader compilation adds a depth copy to the graph.
+        context.scene->renderTargets[SpecTex_FullDepthBuffer.data()] = {
+            .width     = context.ortho_w,
+            .height    = context.ortho_h,
+            .mapWidth  = context.ortho_w,
+            .mapHeight = context.ortho_h,
+            .format    = TextureFormat::R32F,
+            .sample    = { TextureWrap::CLAMP_TO_EDGE, TextureWrap::CLAMP_TO_EDGE,
+                           TextureFilter::NEAREST, TextureFilter::NEAREST },
             .bind      = { .enable = true, .screen = true },
         };
         // Stable compose snapshot for `_rt_default` self-writes. Screen-bound so a live output

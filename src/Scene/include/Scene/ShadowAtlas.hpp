@@ -48,15 +48,18 @@ inline Eigen::Vector4f ShadowProjectionInfo(float nearp, float farp) {
     return Eigen::Vector4f(n / denom, n * f / denom, -1.0f, 0.0f);
 }
 
+inline float ShadowPointProjectionScale(float fov_degrees) {
+    const float half = std::max(fov_degrees, 0.1f) * 0.5f * 0.01745329238474369f;
+    return 1.0f / std::tan(half);
+}
+
 // Same z/w as ShadowProjectionInfo. Rendering also bakes FOV into xy so NDC
 // [-1, 1] matches the 0.47-compensated sample UVs.
 inline Eigen::Matrix4f ShadowPointProjection(float nearp, float farp, float fov_degrees,
                                              bool render_bias) {
     const float n = nearp;
     const float f = std::max(farp, n + 0.01f);
-    const float half =
-        std::max(fov_degrees, 0.1f) * 0.5f * 0.01745329238474369f;
-    const float fl    = 1.0f / std::tan(half);
+    const float fl = ShadowPointProjectionScale(fov_degrees);
     const float denom = std::max(f - n, 1.0e-6f);
     const float a     = n / denom;
     float       b     = n * f / denom;

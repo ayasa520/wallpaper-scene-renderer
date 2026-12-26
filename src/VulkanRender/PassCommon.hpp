@@ -54,7 +54,7 @@ inline TextureKey ToTexKey(const wallpaper::SceneRenderTarget& rt) {
         .width        = rt.width,
         .height       = rt.height,
         .usage        = rt.comparisonDepth ? TexUsage::DEPTH : TexUsage::COLOR,
-        .format       = wallpaper::TextureFormat::RGBA8,
+        .format       = rt.format,
         .sample       = rt.sample,
         .mipmap_level = rt.mipmap_level,
         .sample_count = rt.sample_count > 0 ? static_cast<uint>(rt.sample_count) : 1u,

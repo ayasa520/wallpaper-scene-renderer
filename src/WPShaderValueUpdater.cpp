@@ -6,6 +6,7 @@
 #include "Scene/SceneImageEffectLayer.h"
 #include "Scene/SceneNode.h"
 #include "Scene/SceneTextPrimitive.h"
+#include "Scene/ShadowAtlas.hpp"
 #include "SpriteAnimation.hpp"
 #include "SpecTexs.hpp"
 #include "Core/ArrayHelper.hpp"
@@ -55,6 +56,16 @@ std::array<float, 4> TextureTexelUniform(const std::array<i32, 4>& resolution) {
     // than its logical content rectangle; otherwise every PCF tap collapses onto the same
     // comparison coordinate.
     return { 1.0f / width, 1.0f / height, width, height };
+}
+
+std::array<float, 4> DepthLinearizeParams(const SceneCamera& camera) {
+    // Projecting a point at view-space z = -distance gives depth = clip.z / clip.w.
+    // Solving that quotient for distance works for both projection types, including
+    // a canvas whose near plane lies behind the eye. The shader expects denominator
+    // coefficients first, followed by numerator coefficients.
+    const auto p = camera.GetProjectionMatrix();
+    return { static_cast<float>(-p(3, 2)), static_cast<float>(p(2, 2)),
+             static_cast<float>(-p(3, 3)), static_cast<float>(p(2, 3)) };
 }
 
 struct MeshBounds2D {
@@ -522,6 +533,9 @@ void WPShaderValueUpdater::InitUniforms(const SceneDraw& draw, const ExistsUnifo
     // Every material requesting g_EyePosition receives the scene frame eye, including
     // lit/reflected image sources and private effect passes.
     info.has_EYE_POSITION     = existsOp(G_EYE_POSITION);
+    info.has_PARTICLE_NEAR_FADE_PLANE = existsOp(G_PARTICLE_NEAR_FADE_PLANE);
+    info.has_DEPTH_LINEARIZE_PARAMS = existsOp(G_DEPTH_LINEARIZE_PARAMS);
+    info.has_DEPTH_LINEARIZE_PARAMS_PERSPECTIVE = existsOp(G_DEPTH_LINEARIZE_PARAMS_PERSPECTIVE);
     info.has_NORMAL_MODEL_MATRIX = existsOp(G_NORMAL_MODEL_MATRIX);
     info.has_VIEWUP           = follows_scene_camera && existsOp(G_VIEWUP);
     info.has_VIEWRIGHT        = follows_scene_camera && existsOp(G_VIEWRIGHT);
@@ -1099,7 +1113,14 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
             }
             if (info.has_AM) {
                 if (light.type() == SceneLightType::Point) {
-                    updateOp(G_AM, ToDxcCBufferMatrixUniform(Matrix4d::Identity()));
+                    // The point-light lookup uses the same two focal lengths as the
+                    // six shadow atlas faces. Its independent depth terms live in RV3.
+                    Matrix4d point_projection = Matrix4d::Identity();
+                    const auto scale =
+                        ShadowPointProjectionScale(ShadowPointFovDegrees(m_scene->shadows.quality));
+                    point_projection(0, 0) = scale;
+                    point_projection(1, 1) = scale;
+                    updateOp(G_AM, ToDxcCBufferMatrixUniform(point_projection));
                 } else {
                     updateOp(G_AM,
                              ToDxcCBufferMatrixUniform(light.WorldToLightClip().cast<double>()));
@@ -1187,6 +1208,28 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
     //	g_EffectTextureProjectionMatrix
     // shadervs.push_back({"g_EffectTextureProjectionMatrixInverse",
     // ShaderValue::ValueOf(Eigen::Matrix4f::Identity())});
+    if (info.has_PARTICLE_NEAR_FADE_PLANE) {
+        // Particle shaders multiply opacity by a ramp evaluated in clip space. For an
+        // orthographic canvas w is always one, even for a private composition camera.
+        // For perspective draws reversed depth places the near plane at z = w, with
+        // w - z increasing into the visible half-space. An unset plane would instead
+        // discard every sprite and every segment of a cursor trail.
+        updateOp(G_PARTICLE_NEAR_FADE_PLANE,
+                 std::array<float, 4> { 0.0f, 0.0f, camera->IsPerspective() ? -1.0f : 0.0f, 1.0f });
+    }
+    if (info.has_DEPTH_LINEARIZE_PARAMS) {
+        // Fullscreen passes may have a private quad camera. Depth still belongs to
+        // the scene camera that produced the attachment.
+        const auto* frame_camera = m_scene->activeCamera ? m_scene->activeCamera : camera;
+        updateOp(G_DEPTH_LINEARIZE_PARAMS, DepthLinearizeParams(*frame_camera));
+    }
+    if (info.has_DEPTH_LINEARIZE_PARAMS_PERSPECTIVE) {
+        const auto it = m_scene->cameras.find(m_scene->modelPerspectiveCameraName);
+        const auto* perspective = it != m_scene->cameras.end() && it->second
+                                      ? it->second.get()
+                                      : camera;
+        updateOp(G_DEPTH_LINEARIZE_PARAMS_PERSPECTIVE, DepthLinearizeParams(*perspective));
+    }
     if (info.has_TIME) updateOp(G_TIME, std::array { static_cast<float>(m_scene->elapsingTime) });
 
     if (info.has_DAYTIME) updateOp(G_DAYTIME, std::array { static_cast<float>(m_dayTime) });

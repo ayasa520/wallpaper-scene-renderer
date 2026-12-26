@@ -89,6 +89,11 @@ constexpr std::string_view G_LFEAT_SHADOW_POINT_XFORM {
 constexpr std::string_view G_LFEAT_SHADOW_PROJ { "g_LFeature_ShadowProjection" };
 constexpr std::string_view G_LFEAT_SHADOW_PROJ_XFORM { "g_LFeature_ShadowProjectionTransform" };
 constexpr std::string_view G_EYE_POSITION { "g_EyePosition" };
+constexpr std::string_view G_PARTICLE_NEAR_FADE_PLANE { "g_ParticleNearFadePlane" };
+constexpr std::string_view G_DEPTH_LINEARIZE_PARAMS { "g_DepthLinearizeParams" };
+constexpr std::string_view G_DEPTH_LINEARIZE_PARAMS_PERSPECTIVE {
+    "g_DepthLinearizeParamsPerspective"
+};
 constexpr std::string_view G_NORMAL_MODEL_MATRIX { "g_NormalModelMatrix" };
 // These camera basis vectors are seeded and updated only for the model-only perspective camera;
 // keeping them named here avoids ad-hoc string literals without expanding the legacy 2D contract.
@@ -121,6 +126,7 @@ constexpr std::string_view G_RV3 { "g_RenderVar3" };
 constexpr std::string_view G_RV4 { "g_RenderVar4" };
 
 constexpr std::string_view SpecTex_Default { "_rt_default" };
+constexpr std::string_view SpecTex_FullDepthBuffer { "_rt_FullDepthBuffer" };
 // Multisampled compose color. Scene geometry writes this when MSAA is on, then
 // one resolve copies it into `_rt_default` for sampling, bloom, and present.
 constexpr std::string_view SpecTex_DefaultMS { "_rt_FullFrameBufferMultiSampled" };

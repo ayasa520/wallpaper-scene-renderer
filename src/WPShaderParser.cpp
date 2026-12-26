@@ -33,10 +33,11 @@ static constexpr std::string_view SHADER_PLACEHOLD { "__SHADER_PLACEHOLD__" };
 #define SHADER_SRC_DIR "prepared-shaders02"
 #define SHADER_SRC_SUFFIX "wpsrc"
 
-static constexpr int              kPreShaderMetadataVersion { 5 };
-static constexpr int              kPreparedShaderSourceVersion { 7 };
+static constexpr int              kPreShaderMetadataVersion { 6 };
+static constexpr int              kPreparedShaderSourceVersion { 8 };
+static constexpr int              kShaderBinaryVersion { 1 };
 static constexpr std::string_view kPreparedShaderPipelineKey {
-    "prepared-shader-v30-packed-varying-arrays\n"
+    "prepared-shader-v31-scoped-includes\n"
 };
 
 using namespace wallpaper;
@@ -71,32 +72,6 @@ mat3 _ww_squareToQuadColumnVectorCompat(vec2 p0, vec2 p1, vec2 p2, vec2 p3) {
 #define squareToQuad _ww_squareToQuadColumnVectorCompat
 #endif
 )");
-}
-
-inline std::string LoadGlslInclude(fs::VFS& vfs, const std::string& input) {
-    std::string::size_type pos = 0;
-    std::string            output;
-    std::string::size_type linePos = std::string::npos;
-
-    while (linePos = input.find("#include", pos), linePos != std::string::npos) {
-        auto lineEnd  = input.find_first_of('\n', linePos);
-        auto lineSize = lineEnd - linePos;
-        auto lineStr  = input.substr(linePos, lineSize);
-        output.append(input.substr(pos, linePos - pos));
-
-        auto inP         = lineStr.find_first_of('\"') + 1;
-        auto inE         = lineStr.find_last_of('\"');
-        auto includeName = lineStr.substr(inP, inE - inP);
-        auto includeSrc  = fs::GetFileContent(vfs, "/assets/shaders/" + includeName);
-        ApplyKnownIncludeSourceFixes(includeName, includeSrc);
-        output.append("\n//-----include " + includeName + "\n");
-        output.append(LoadGlslInclude(vfs, includeSrc));
-        output.append("\n//-----include end\n");
-
-        pos = lineEnd;
-    }
-    output.append(input.substr(pos));
-    return output;
 }
 
 inline size_t SkipWhitespace(std::string_view source, size_t pos) {
@@ -1514,6 +1489,11 @@ float    _ww_mul(float4 a, float4 b) { return dot(a, b); }
 // alias to `g_TextureN`, then append Hanabi's `_ww_sampler` suffix.
 #define _ww_sampler_name_expanded(t) t##_ww_sampler
 #define _ww_sampler_name(t) _ww_sampler_name_expanded(t)
+// A combined image sampler becomes two HLSL function parameters. Keep the same suffix
+// on both sides of the call so aliased material slots and local sampler names work alike.
+#define DECLARE_SAMPLER2D_PARAMETER(t) Texture2D<float4> t, SamplerState _ww_sampler_name(t)
+#define MAKE_SAMPLER2D_ARGUMENT(t) t, _ww_sampler_name(t)
+#define HINT_LOOP [loop]
 #define texSample2D(t, uv)         ((t).Sample(_ww_sampler_name(t), (uv)))
 #define texSample2DLod(t, uv, lod) ((t).SampleLevel(_ww_sampler_name(t), (uv), (lod)))
 #define texSample2DCompare(t, uv, ref) ((t).SampleCmpLevelZero(_ww_sampler_name(t), (uv), (ref)))
@@ -2241,7 +2221,6 @@ inline std::string GetPreparedShaderCachePath(std::string_view scene_id, std::st
 
 inline bool LoadShaderFromFile(std::vector<ShaderCode>& codes, fs::IBinaryStream& file) {
     codes.clear();
-    i32 ver = ReadSPVVesion(file);
 
     usize count = file.ReadUint32();
     assert(count <= 16 && count >= 0);
@@ -2264,7 +2243,7 @@ inline bool LoadShaderFromFile(std::vector<ShaderCode>& codes, fs::IBinaryStream
 inline void SaveShaderToFile(std::span<const ShaderCode> codes, fs::IBinaryStreamW& file) {
     char nop[256] { '\0' };
 
-    WriteSPVVesion(file, 1);
+    WriteSPVVesion(file, kShaderBinaryVersion);
     file.WriteUint32((u32)codes.size());
     for (const auto& c : codes) {
         u32 size = (u32)c.size() * 4;
@@ -2297,9 +2276,7 @@ inline std::string GenPreparedShaderSha1(std::span<const WPShaderUnit> units,
 inline std::string GenPreShaderSha1(std::string_view expanded_src,
                                     std::span<const WPShaderTexInfo> texinfos) {
     std::ostringstream out;
-    // Descriptor defaults now retain their declared width, including empty defaults. Both the
-    // key and record version change: prior token-count values are misses, never repaired on a hit.
-    out << "pre-shader-v6-material-descriptor-defaults\n";
+    out << "pre-shader-v7-scoped-includes\n";
     out << utils::genSha1(expanded_src) << '\n';
     for (const auto& texinfo : texinfos) {
         out << static_cast<int>(texinfo.enabled);
@@ -2457,26 +2434,73 @@ struct ExpandedShaderSource {
     std::string include_src;
 };
 
-inline ExpandedShaderSource ExpandShaderSource(fs::VFS& vfs, const std::string& src) {
-    ExpandedShaderSource   result { .expanded_src = src, .src_without_includes = src, .include_src = {} };
-    std::string::size_type pos = 0;
-    while (pos = src.find("#include", pos), pos != std::string::npos) {
-        auto begin = pos;
-        pos        = src.find_first_of('\n', pos);
-        result.src_without_includes.replace(begin, pos - begin, pos - begin, ' ');
-        result.include_src.append(src.substr(begin, pos - begin) + "\n");
+// Keep shader metadata independent of combo values. Header defaults are read first, then
+// the material's own declarations take precedence. DXC must see conditional includes in
+// their original scope, including local aliases and the order of nested dependencies.
+// Shaders containing only unconditional headers keep the legacy declaration-first layout.
+inline ExpandedShaderSource ExpandShaderSource(fs::VFS& vfs, std::string_view src,
+                                               unsigned depth = 0) {
+    ExpandedShaderSource result;
+    result.src_without_includes = src;
+    if (src.find("#include") == std::string_view::npos) {
+        result.expanded_src = src;
+        return result;
     }
 
-    result.include_src = LoadGlslInclude(vfs, result.include_src);
-    result.expanded_src = result.src_without_includes;
-    result.expanded_src.insert(FindIncludeInsertPos(result.expanded_src, 0), result.include_src);
+    bool keep_order = depth != 0;
+    unsigned conditions = 0;
+    int brace_depth = 0;
+    bool block_comment = false;
+    size_t copied = 0;
+    for (size_t pos = 0; pos < src.size();) {
+        const size_t begin = pos;
+        const auto   end = src.find('\n', begin);
+        const auto   line = src.substr(begin, end - begin);
+        pos = end == std::string_view::npos ? src.size() : end + 1;
+        const auto token = block_comment ? std::string_view{} : TrimLeadingHorizontalWhitespace(line);
+        UpdateBraceDepth(line, brace_depth, block_comment);
+        if (token.starts_with("#if")) ++conditions;
+        if (token.starts_with("#endif") && conditions) --conditions;
+        if (!StartsWithToken(token, "#include")) continue;
+
+        const auto path = TrimLeadingHorizontalWhitespace(token.substr(8));
+        if (!path.starts_with('"')) continue;
+        const auto close = path.find('"', 1);
+        if (close == std::string_view::npos) continue;
+        const std::string name(path.substr(1, close - 1));
+        const std::string file = "/assets/shaders/" + name;
+        keep_order |= conditions != 0;
+        result.src_without_includes.replace(begin, line.size(), line.size(), ' ');
+        result.expanded_src.append(src.substr(copied, begin - copied));
+        const auto header_start = result.expanded_src.size();
+        result.expanded_src += "\n//-----include " + name + "\n";
+        // An absent dependency in a disabled branch must not produce a load error. Put the
+        // diagnostic in the branch, so an active dependency still fails with its file name.
+        if (depth >= 64) {
+            result.expanded_src += "#error Shader include depth exceeded\n";
+        } else if (!vfs.Contains(file)) {
+            result.expanded_src += "#error Missing shader header " + name + "\n";
+        } else {
+            auto header = fs::GetFileContent(vfs, file);
+            ApplyKnownIncludeSourceFixes(name, header);
+            result.expanded_src += ExpandShaderSource(vfs, header, depth + 1).expanded_src;
+        }
+        result.expanded_src += "\n//-----include end\n";
+        if (depth == 0)
+            result.include_src.append(result.expanded_src, header_start, std::string::npos);
+        copied = begin + line.size();
+    }
+
+    if (keep_order) {
+        result.expanded_src.append(src.substr(copied));
+    } else {
+        result.expanded_src = result.src_without_includes;
+        result.expanded_src.insert(FindIncludeInsertPos(result.expanded_src, 0), result.include_src);
+    }
     return result;
 }
 
 inline bool LoadPreparedShaderUnits(std::span<WPShaderUnit> units, fs::IBinaryStream& file) {
-    const auto version = ReadVersion("WSRC", file);
-    if (version != kPreparedShaderSourceVersion) return false;
-
     const auto count = file.ReadUint32();
     if (count != units.size()) return false;
 
@@ -3030,13 +3054,18 @@ bool WPShaderParser::CompileToSpv(std::string_view scene_id, std::span<WPShaderU
         const std::string prepared_sha1 = GenPreparedShaderSha1(units, shader_info->combos, texs);
         const std::string prepared_cache_file_path = GetPreparedShaderCachePath(scene_id, prepared_sha1);
 
+        bool cache_hit = false;
         if (vfs.Contains(prepared_cache_file_path)) {
             auto cache_file = vfs.Open(prepared_cache_file_path);
-            if (! cache_file || ! ::LoadPreparedShaderUnits(units, *cache_file)) {
-                LOG_ERROR("load prepared shader from '%s' failed", prepared_cache_file_path.c_str());
-                return false;
+            if (cache_file && ReadVersion("WSRC", *cache_file) == kPreparedShaderSourceVersion) {
+                if (! ::LoadPreparedShaderUnits(units, *cache_file)) {
+                    LOG_ERROR("load prepared shader from '%s' failed", prepared_cache_file_path.c_str());
+                    return false;
+                }
+                cache_hit = true;
             }
-        } else {
+        }
+        if (! cache_hit) {
             if (! PrepareShaderUnitsForDxc(units, shader_info, texs)) return false;
             if (auto cache_file = vfs.OpenW(prepared_cache_file_path); cache_file) {
                 ::SavePreparedShaderUnits(units, *cache_file);
@@ -3060,11 +3089,13 @@ bool WPShaderParser::CompileToSpv(std::string_view scene_id, std::span<WPShaderU
 
     if (vfs.Contains(cache_file_path)) {
         auto cache_file = vfs.Open(cache_file_path);
-        if (! cache_file || ! ::LoadShaderFromFile(codes, *cache_file)) {
-            LOG_ERROR("load shader from '%s' failed", cache_file_path.c_str());
-            return false;
+        if (cache_file && ReadSPVVesion(*cache_file) == kShaderBinaryVersion) {
+            if (! ::LoadShaderFromFile(codes, *cache_file)) {
+                LOG_ERROR("load shader from '%s' failed", cache_file_path.c_str());
+                return false;
+            }
+            return true;
         }
-        return true;
     }
 
     if (! compile(units, codes, pack_varyings)) return false;

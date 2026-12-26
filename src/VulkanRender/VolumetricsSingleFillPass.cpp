@@ -70,9 +70,9 @@ constexpr std::array kQuad = {
     VertexInput { { 1.0f, 1.0f, 0.0f }, { 1.0f, 1.0f } },
 };
 
-std::optional<vvk::RenderPass> CreateFillRenderPass(const vvk::Device& device) {
+std::optional<vvk::RenderPass> CreateFillRenderPass(const vvk::Device& device, VkFormat format) {
     VkAttachmentDescription attachment {
-        .format         = VK_FORMAT_R8G8B8A8_UNORM,
+        .format         = format,
         .samples        = VK_SAMPLE_COUNT_1_BIT,
         .loadOp         = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
         .storeOp        = VK_ATTACHMENT_STORE_OP_STORE,
@@ -143,7 +143,8 @@ bool VolumetricsSingleFillPass::ensurePipeline(const Device& device, RenderingRe
         return false;
     }
 
-    auto pass_opt = CreateFillRenderPass(device.handle());
+    const VkFormat format = ToVkType(m_desc.format);
+    auto pass_opt = CreateFillRenderPass(device.handle(), format);
     if (! pass_opt.has_value()) return false;
     auto pass = std::move(pass_opt.value());
 
@@ -178,7 +179,8 @@ bool VolumetricsSingleFillPass::ensurePipeline(const Device& device, RenderingRe
 
     GraphicsPipeline pipeline;
     m_pipeline.debug_name = "VolumetricsSingleFill";
-    m_pipeline.cache_key  = "VolumetricsSingleFill|rgba8|nearest-depth-blit";
+    m_pipeline.cache_key  = "VolumetricsSingleFill|format=" + std::to_string(format) +
+                            "|nearest-depth-blit";
     pipeline.setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP)
         .addInputBindingDescription(spanone { bind })
         .addInputAttributeDescription(attr);
@@ -247,6 +249,7 @@ void VolumetricsSingleFillPass::prepare(Scene& scene, const Device& device,
         return;
     }
     m_desc.vk_dst = opt.value();
+    m_desc.format = rt.format;
     if (! ensurePipeline(device, rr)) return;
     if (! ensureFramebuffer(device)) return;
     setPrepared();

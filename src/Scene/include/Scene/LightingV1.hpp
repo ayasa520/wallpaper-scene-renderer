@@ -1,5 +1,6 @@
 #pragma once
 
+#include <locale>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -19,6 +20,7 @@ struct LightingV1Desc {
     int  directional { 0 };
     int  tube { 0 };
     bool shadows { false };
+    float point_projection_scale { 1.0f };
     std::vector<char> point_shadow;
     std::vector<char> spot_shadow;
     std::vector<char> spot_cookie;
@@ -30,8 +32,9 @@ inline int ShadowPcfTaps(int quality) {
     return quality == 1 ? 1 : 9;
 }
 
-inline std::string ExpandLightingV1(const LightingV1Desc& desc) {
+inline std::string ExpandLightingV1(const LightingV1Desc& desc, bool fixed_filter = false) {
     std::ostringstream out;
+    out.imbue(std::locale::classic());
     auto emit_vec4 = [&](std::string_view name, int count) {
         if (count <= 0) return;
         out << "uniform vec4 " << name << "[" << count << "];\n";
@@ -85,6 +88,24 @@ inline std::string ExpandLightingV1(const LightingV1Desc& desc) {
         emit_vec4("g_LFeature_ShadowProjectionTransform", proj_n);
     }
 
+    // Newer PBR headers expose a fixed PCF filter separately from their variable-radius
+    // soft shadow functions. The atlas pass produces comparison depth, so sample that
+    // filter directly. A point projection already selects a face in atlas coordinates.
+    // Spot and cascade projections still need their slot transform, exactly once.
+    if (fixed_filter && desc.shadows && (point_shadow_n || proj_n)) {
+        out << R"(
+float vividSampleShadow(vec3 position, vec4 region) {
+#if LIGHTING && LIGHTS_SHADOW_MAPPING_QUALITY
+    position.xy = position.xy * region.zw + region.xy;
+    return PerformFixedShadowMapping(position);
+#else
+    return 1.0;
+#endif
+}
+)";
+    }
+    const char* sample = fixed_filter ? "vividSampleShadow" : "PerformShadowMapping";
+
     out << "vec3 PerformLighting_V1(vec3 worldPos, vec3 color, vec3 normal, vec3 viewVector, "
            "vec3 specularTint, vec3 ambient, float roughness, float metallic)\n{\n";
     out << "\tvec3 light = CAST3(0.0);\n";
@@ -97,9 +118,16 @@ inline std::string ExpandLightingV1(const LightingV1Desc& desc) {
         out << "\tvec3 lightDelta = g_LPoint_Origin[i].xyz - worldPos;\n";
         if (shadow) {
             out << "\tvec4 projectedCoords = CalculateProjectedCoordsPoint(worldPos, "
-                   "g_LPoint_Origin[i].xyz, g_LFeature_ShadowPointProjection[i], "
+                   "g_LPoint_Origin[i].xyz, ";
+            if (fixed_filter) out << "CAST2(" << desc.point_projection_scale << "), ";
+            out << "g_LFeature_ShadowPointProjection[i], "
                    "g_LFeature_ShadowPointProjectionTransform[i]);\n";
-            out << "\tfloat shadowFactor = PerformPointShadowMapping(projectedCoords);\n";
+            if (fixed_filter) {
+                out << "\tfloat shadowFactor = vividSampleShadow(projectedCoords.xyz, "
+                       "vec4(0.0, 0.0, 1.0, 1.0));\n";
+            } else {
+                out << "\tfloat shadowFactor = PerformPointShadowMapping(projectedCoords);\n";
+            }
             out << "\tlight += ComputePBRLightShadow(normal, lightDelta, viewVector, color, "
                    "g_LPoint_Color[i].rgb, g_LPoint_Color[i].w, g_LPoint_Origin[i].w, "
                    "specularTint, ambient, roughness, metallic, shadowFactor);\n";
@@ -123,7 +151,7 @@ inline std::string ExpandLightingV1(const LightingV1Desc& desc) {
         if (shadow) {
             out << "\tvec3 projectedCoords = CalculateProjectedCoords(worldPos, "
                    "g_LFeature_ShadowProjection[" << spot_proj << "]);\n";
-            out << "\tfloat shadowFactor = PerformShadowMapping(projectedCoords, "
+            out << "\tfloat shadowFactor = " << sample << "(projectedCoords, "
                    "g_LFeature_ShadowProjectionTransform[" << spot_proj << "]);\n";
             spot_proj++;
             if (cookie) {
@@ -188,8 +216,8 @@ inline std::string ExpandLightingV1(const LightingV1Desc& desc) {
                    "projectedCoords1.w);\n";
             out << "\tprojectedCoords1.xyz = mix(projectedCoords1.xyz, projectedCoords3.xyz, "
                    "projectedCoords2.w);\n";
-            out << "\tfloat shadowFactor = max(projectedCoords3.w, "
-                   "PerformShadowMapping(projectedCoords1.xyz, uvTransforms));\n";
+            out << "\tfloat shadowFactor = max(projectedCoords3.w, " << sample
+                << "(projectedCoords1.xyz, uvTransforms));\n";
             out << "\tlight += ComputePBRLightShadowInfinite(normal, "
                    "g_LDirectional_Direction[i].xyz, viewVector, color, "
                    "g_LDirectional_Color[i].rgb, specularTint, ambient, roughness, metallic, "
@@ -223,7 +251,10 @@ inline bool ExpandRequireLightingV1(std::string& src, const LightingV1Desc& desc
     if (pos == std::string::npos) return false;
     auto line_end = src.find('\n', pos);
     if (line_end == std::string::npos) line_end = src.size();
-    src.replace(pos, line_end - pos, ExpandLightingV1(desc));
+    // Select the interface from the resolved header, not the installed app version.
+    // Older projects may supply their own PBR include alongside newer system shaders.
+    const bool fixed_filter = src.find("PerformFixedShadowMapping(") != std::string::npos;
+    src.replace(pos, line_end - pos, ExpandLightingV1(desc, fixed_filter));
     return true;
 }
 

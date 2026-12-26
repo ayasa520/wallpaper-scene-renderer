@@ -148,17 +148,14 @@ void addShadowAtlasPass(RenderGraph& rgraph, Scene* scene) {
         });
 }
 
-void addVolumetricsSingleFillPass(RenderGraph& rgraph, const Scene* scene) {
-    // Scene-depth blit into `_rt_volumetricsSingle`.
-    // Read `_rt_default` so this runs after model chunks have written shared scene depth.
+void addSceneDepthCopy(RenderGraph& rgraph, const Scene* scene, std::string_view target) {
+    // Read the current scene version so the depth resolve is ordered after its writers.
     rgraph.addPass<vulkan::VolumetricsSingleFillPass>(
-        "volumetrics_single_fill",
+        target == SpecTex_VolumetricsSingle ? "volumetrics_single_fill" : "scene_depth_copy",
         PassNode::Type::CustomShader,
-        [scene](RenderGraphBuilder& builder, vulkan::VolumetricsSingleFillPass::Desc& desc) {
+        [scene, target](RenderGraphBuilder& builder, vulkan::VolumetricsSingleFillPass::Desc& desc) {
             auto* src = builder.createTexNode(createTexDesc(std::string(SpecTex_Default), scene));
-            auto* dst =
-                builder.createTexNode(createTexDesc(std::string(SpecTex_VolumetricsSingle), scene),
-                                      true);
+            auto* dst = builder.createTexNode(createTexDesc(std::string(target), scene), true);
             builder.read(src);
             builder.write(dst);
             desc.dst          = dst->key();
@@ -209,6 +206,7 @@ struct ExtraInfo {
     std::unordered_set<std::string> model_depth_outputs_seen {};
     SceneImageEffect::FrameFboBindings frame_fbo_bindings;
     bool                       use_mipmap_framebuffer { false };
+    bool                       depth_snapshot_dirty { true };
 };
 
 static bool IsOffscreenDependencyLayer(const ExtraInfo& extra, i32 imgId) {
@@ -538,6 +536,12 @@ static void AddDrawPassImpl(SceneDraw draw, std::string_view output, i32 imgId, 
             return ShouldExecuteLayerDestination(scene, draw, output_key);
         };
 
+    // A shader cannot read the attachment it is depth-testing against. Snapshot on the
+    // first reader and share it across consecutive transparent draws until depth changes.
+    if (extra.depth_snapshot_dirty && material->SamplesTexture(SpecTex_FullDepthBuffer)) {
+        rg::addSceneDepthCopy(rgraph, &scene, SpecTex_FullDepthBuffer);
+        extra.depth_snapshot_dirty = false;
+    }
     std::string passName = material->name;
     rgraph.addPass<PassT>(
         passName,
@@ -609,6 +613,9 @@ static void AddDrawPassImpl(SceneDraw draw, std::string_view output, i32 imgId, 
                 options.depth_write_override.value_or(material->depthWrite) &&
                 blend != BlendMode::Translucent && blend != BlendMode::Additive;
             pdesc.clear_depth = clear_model_depth || output_key == SpecTex_VolumetricsBack;
+            if (output_key == SpecTex_Default && pdesc.depth_write) {
+                extra.depth_snapshot_dirty = true;
+            }
             if (const auto& model_state = material->modelRenderState; model_state.has_value()) {
                 pdesc.model_pass = true;
                 pdesc.depth_clear = model_state->depthClear;
@@ -1342,7 +1349,7 @@ static std::unique_ptr<rg::RenderGraph> SceneToRenderGraphImpl(Scene& scene) {
         rg::addClearPass(*rgraph,
                          rg::createTexDesc(std::string(SpecTex_VolumetricsLightBuffer), &scene),
                          { 0.0f, 0.0f, 0.0f, 0.0f });
-        rg::addVolumetricsSingleFillPass(*rgraph, &scene);
+        rg::addSceneDepthCopy(*rgraph, &scene, SpecTex_VolumetricsSingle);
         for (const auto& pass : scene.volumetrics.lights) {
             if (pass.light == nullptr) continue;
             SceneLight* light = pass.light;

@@ -28,6 +28,9 @@ struct SceneRenderTarget {
     bool          withDepth { false };
     // Depth-only comparison target sampled with texSample2DCompare.
     bool          comparisonDepth { false };
+    // A sampled depth snapshot needs the precision of the depth attachment but a regular
+    // sampler, so it is stored as a single float color channel.
+    TextureFormat format { TextureFormat::RGBA8 };
     // Model reflection buffers are sampled by authored shaders that derive UVs from clip-space
     // screen coordinates rather than ordinary mesh texture coordinates. This opt-in sampling
     // convention lets material-bound slots fix that Y direction at shader preparation time without

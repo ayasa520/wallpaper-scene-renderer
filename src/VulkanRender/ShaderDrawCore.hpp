@@ -153,10 +153,13 @@ std::optional<vvk::RenderPass> CreateShaderDrawRenderPass(
     const vvk::Device&, VkFormat, VkAttachmentLoadOp, VkImageLayout,
     const ShaderDrawAttachmentDescription& = {},
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool resolve_msaa = false);
+// Dynamic targets must use their render pass's actual color format. Masked draws
+// always composite into an RGBA8 attachment and can use the default.
 std::string ShaderDrawPipelineCompatibilityKey(
     VkAttachmentLoadOp, bool model_pass, VkAttachmentLoadOp model_depth_load_op,
     const ShaderDrawAttachmentDescription& = {},
-    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool resolve_msaa = false);
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool resolve_msaa = false,
+    VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM);
 void UpdateShaderDrawUniform(StagingBuffer*, const StagingBufferRef&,
                              const ShaderReflected::Block&, std::string_view,
                              std::span<const float>);

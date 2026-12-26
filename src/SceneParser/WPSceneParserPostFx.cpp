@@ -778,6 +778,8 @@ LightingV1Desc LightingDescFromScene(const Scene& scene) {
     desc.directional         = scene.lighting.directional;
     desc.tube                = scene.lighting.tube;
     desc.shadows             = scene.shadows.quality != 0;
+    desc.point_projection_scale = ShadowPointProjectionScale(
+        ShadowPointFovDegrees(scene.shadows.quality));
     desc.point_shadow        = scene.lighting.point_shadow;
     desc.spot_shadow         = scene.lighting.spot_shadow;
     desc.spot_cookie         = scene.lighting.spot_cookie;
@@ -1009,6 +1011,19 @@ bool LoadVolumetricUtilMaterial(fs::VFS& vfs, Scene& scene, WPShaderValueUpdater
         if (wpmat.textures.size() < 3) wpmat.textures.resize(3);
         wpmat.textures[2] = cookie;
     }
+    if (wpmat.shader == "volumetricscombine" && wpmat.textures.size() == 2 &&
+        wpmat.textures[0] == SpecTex_VolumetricsLightBuffer &&
+        wpmat.textures[1] == SpecTex_VolumetricsBack && !wpmat.combos.contains("DEPTHAWARE")) {
+        // The back target holds the last light hull's exit depth. Using it to guide
+        // upsampling imprints that hull's contours on the entire light buffer. Read
+        // full-resolution scene depth for models and skip the depth comparison on a
+        // flat canvas. Leave explicit material choices and single-input passes alone.
+        if (scene.has3dModels) {
+            wpmat.textures[1] = SpecTex_FullDepthBuffer;
+        } else {
+            wpmat.combos["DEPTHAWARE"] = 0;
+        }
+    }
 
     SceneMaterial     material;
     WPShaderValueData sv_data;
@@ -1024,6 +1039,11 @@ bool LoadVolumetricUtilMaterial(fs::VFS& vfs, Scene& scene, WPShaderValueUpdater
     // These procedural passes select a geometric boundary, independently of whether they need
     // a model depth attachment. Retain their explicit hull/fullscreen selection on the material.
     material.cullMode = cull_mode;
+    if (wpmat.shader == "volumetricsback" && material.blenmode == BlendMode::Normal) {
+        // A depth sample replaces the previous value. Do not require optional color
+        // blending support on the single-channel floating-point attachment.
+        material.blenmode = BlendMode::Disable;
+    }
     if (render_state.has_value()) material.modelRenderState = *render_state;
     mesh->AddMaterial(std::move(material));
     node.AddMesh(mesh);
@@ -1067,6 +1087,9 @@ bool ConfigureSceneVolumetricsImpl(Scene& scene, fs::VFS& vfs) {
         .mapWidth  = full_w,
         .mapHeight = full_h,
         .withDepth = true,
+        // Reversed perspective depths for distant hulls can be smaller than a
+        // single UNORM8 step. Preserve the exit point when reconstructing rays.
+        .format    = TextureFormat::R32F,
         .bind      = { .enable = true, .screen = true, .scale = 1.0 },
     };
     scene.renderTargets[std::string(SpecTex_VolumetricsSingle)] = {
@@ -1074,6 +1097,7 @@ bool ConfigureSceneVolumetricsImpl(Scene& scene, fs::VFS& vfs) {
         .height    = buf_h,
         .mapWidth  = buf_w,
         .mapHeight = buf_h,
+        .format    = TextureFormat::R32F,
         .bind      = { .enable = true, .screen = true, .scale = scale },
     };
     scene.renderTargets[std::string(SpecTex_VolumetricsLightBuffer)] = {
