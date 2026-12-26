@@ -33,6 +33,25 @@ Eigen::Vector3d TransformPoint(const Eigen::Matrix4d& transform, const Eigen::Ve
     }
     return transformed.head<3>() / transformed.w();
 }
+
+std::optional<Eigen::Matrix3d> InverseEventBasis(const SceneNode& node, bool& logged_error) {
+    const Eigen::Matrix4d local_transform = node.GetLocalTrans();
+    const Eigen::Matrix3d local_linear    = local_transform.block<3, 3>(0, 0);
+    const double          determinant     = local_linear.determinant();
+    if (!std::isfinite(determinant) ||
+        std::abs(determinant) <= kControlPointTransformDeterminantEpsilon) {
+        if (!logged_error) {
+            // Retain the raw anchor for a collapsed child basis and log once per subsystem.
+            LOG_ERROR("ParticleEventAnchor: non-invertible child transform for event particle");
+            logged_error = true;
+        }
+        return std::nullopt;
+    }
+
+    // Undo the child's scale and rotation so its effects stay centered on the parent particle.
+    // Translation remains the authored offset from that anchor.
+    return local_linear.inverse();
+}
 } // namespace
 
 void ParticleTrail::Initialize(const Particle& particle, uint16_t segments) {
@@ -309,34 +328,6 @@ void ParticleSubSystem::UpdateLinkedControlpoints() {
     }
 }
 
-Eigen::Vector3f ParticleSubSystem::ResolveEventAnchorPosition(
-    const Eigen::Vector3f& parent_position) {
-    if (m_node == nullptr) return parent_position;
-
-    const Eigen::Matrix4d local_transform = m_node->GetLocalTrans();
-    const Eigen::Matrix3d local_linear    = local_transform.block<3, 3>(0, 0);
-    const double          determinant     = local_linear.determinant();
-    if (!std::isfinite(determinant) ||
-        std::abs(determinant) <= kControlPointTransformDeterminantEpsilon) {
-        if (!m_logged_event_anchor_transform_error) {
-            // Event-spawned children are anchored at a parent particle position, then their own
-            // child transform is applied by the scene node. The anchor must therefore be expressed
-            // in the inverse child basis; if that basis is singular, keep the old raw anchor and
-            // log once so the broken authored transform can be diagnosed without flooding frames.
-            LOG_ERROR("ParticleEventAnchor: non-invertible child transform for event particle");
-            m_logged_event_anchor_transform_error = true;
-        }
-        return parent_position;
-    }
-
-    // Wallpaper's event child transform is applied around the spawned child system, not around the
-    // parent particle that triggered it. Convert only the followed parent coordinate through the
-    // inverse child linear basis so child scale/rotation enlarge and rotate the glow/trail itself
-    // without pushing the glow away from the firefly center. The child translation remains authored
-    // as the event offset and is intentionally left out of this inverse.
-    return (local_linear.inverse() * parent_position.cast<double>()).cast<float>();
-}
-
 void ParticleSubSystem::AddChild(std::unique_ptr<ParticleSubSystem>&& child) {
     m_children.emplace_back(std::move(child));
 }
@@ -479,6 +470,10 @@ void ParticleSubSystem::Emitt() {
         }
     }
 
+    // All event instances share this step's child transform. Resolve the inverse only when a
+    // parent anchor is actually consumed, then discard it before scripts can change the node.
+    std::optional<Eigen::Matrix3d> inverse_basis;
+    bool                          need_basis = m_node != nullptr;
     for (auto& inst : m_instances) {
         assert(inst);
 
@@ -491,9 +486,17 @@ void ParticleSubSystem::Emitt() {
         if (bounded_data.parent != nullptr) {
             std::span particles = bounded_data.parent->Particles();
             if (bounded_data.particle_idx != -1 && bounded_data.particle_idx < particles.size()) {
-                auto& p          = particles[bounded_data.particle_idx];
-                const auto parent_pos = ParticleModify::GetPos(p);
-                bounded_data.pos = ResolveEventAnchorPosition(parent_pos);
+                if (need_basis) {
+                    inverse_basis = InverseEventBasis(*m_node, m_logged_event_anchor_transform_error);
+                    need_basis    = false;
+                }
+                const auto& p          = particles[bounded_data.particle_idx];
+                const auto& parent_pos = ParticleModify::GetPos(p);
+                if (inverse_basis) {
+                    bounded_data.pos = (*inverse_basis * parent_pos.cast<double>()).cast<float>();
+                } else {
+                    bounded_data.pos = parent_pos;
+                }
                 // only update pos once when event_death
                 if (m_spawn_type == SpawnType::EVENT_DEATH) {
                     bounded_data.particle_idx = -1;

@@ -134,7 +134,6 @@ public:
 
 private:
     void UpdateLinkedControlpoints();
-    Eigen::Vector3f ResolveEventAnchorPosition(const Eigen::Vector3f& parent_position);
     void ApplyRuntimeColorOverrideToParticle(Particle& particle) const;
     void ApplyRuntimeColorOverrideToInstances();
     void ApplyRuntimeSizeDeltaToParticle(Particle& particle, float size_delta) const;

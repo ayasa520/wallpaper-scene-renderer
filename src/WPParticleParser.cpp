@@ -617,23 +617,26 @@ WPParticleParser::genParticleOperatorOp(const nlohmann::json&                   
             std::array<float, 3> gravity { 0, 0, 0 };
             GET_JSON_NAME_VALUE_NOWARN(wpj, "drag", drag);
             GET_JSON_NAME_VALUE_NOWARN(wpj, "gravity", gravity);
-            Vector3d vecG = Vector3f(gravity.data()).cast<double>();
+            // Gravity follows the authored scene axes, including its Y direction.
+            const Vector3d acceleration = speed * Vector3f(gravity.data()).cast<double>();
             return [=](const ParticleInfo& info) {
-                for (auto& p : info.particles) {
-                    // Keep the authored gravity vector untouched so every particle system follows
-                    // the scene's normal coordinate convention. Flipping Y here made generic
-                    // effects such as fireworks accelerate upward after they exploded.
-                    //
-                    // Movement is semi-implicit: v_mid = v + g*dt, x += v_mid*dt, then
-                    // v = v_mid * (1 - min(drag*dt, almost 1)) so a huge dt cannot reverse the
-                    // particle and never quite reaches a hard zero.
-                    PM::Accelerate(p, speed * vecG, info.time_pass);
-                    PM::MoveByTime(p, info.time_pass);
+                const Vector3d delta_velocity = acceleration * info.time_pass;
+                const auto*    delta          = delta_velocity.data();
 
-                    constexpr double kDragDtMax = 0.99999988079071045;
-                    const double drag_factor =
-                        1.0 - std::min(static_cast<double>(drag) * info.time_pass, kDragDtMax);
-                    PM::MutiplyVelocity(p, drag_factor);
+                constexpr double kDragDtMax = 0.99999988079071045;
+                const float drag_factor = static_cast<float>(
+                    1.0 - std::min(static_cast<double>(drag) * info.time_pass, kDragDtMax));
+
+                // Integrate each component in one pass. Round the accelerated velocity to the
+                // stored float before updating position, then apply drag for the next step.
+                for (auto& p : info.particles) {
+                    auto* position = p.position.data();
+                    auto* velocity = p.velocity.data();
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const float v = static_cast<float>(velocity[axis] + delta[axis]);
+                        position[axis] = static_cast<float>(position[axis] + v * info.time_pass);
+                        velocity[axis] = v * drag_factor;
+                    }
                 }
             };
         } else if (name == "angularmovement") {
@@ -752,11 +755,12 @@ WPParticleParser::genParticleOperatorOp(const nlohmann::json&                   
                     const auto apply_curl = [&](Particle& p, Vector3f curl, float speed) {
                         const float curl_norm = curl.norm();
                         if (! std::isfinite(curl_norm) || curl_norm <= 0.0f) return;
-                        Vector3f result = curl * (speed / curl_norm);
+                        const float scale    = speed / curl_norm;
+                        auto*       velocity = p.velocity.data();
                         for (usize i = 0; i < 3; i++) {
-                            if (tur.mask[i] == 0) result[i] = 0;
+                            const float component = tur.mask[i] == 0 ? 0.0f : curl.data()[i] * scale;
+                            velocity[i] += (component * audio_scale_f) * dt_f;
                         }
-                        PM::Accelerate(p, result * audio_scale_f, dt_f);
                     };
 
                     const auto phase_and_speed = [&](const Particle& particle) {
@@ -778,12 +782,10 @@ WPParticleParser::genParticleOperatorOp(const nlohmann::json&                   
                             const auto [phase, speed] = phase_and_speed(particle);
                             speeds[lane] = speed;
 
-                            Vector3f pos = PM::GetPos(particle);
-                            pos.array() += phase;
-                            pos *= scale_f;
-                            px[lane] = pos.x();
-                            py[lane] = pos.y();
-                            pz[lane] = pos.z();
+                            const auto* pos = PM::GetPos(particle).data();
+                            px[lane] = (pos[0] + phase) * scale_f;
+                            py[lane] = (pos[1] + phase) * scale_f;
+                            pz[lane] = (pos[2] + phase) * scale_f;
                         }
                         algorism::CurlNoise8(px, py, pz, cx, cy, cz);
                         for (int lane = 0; lane < 8; lane++) {
