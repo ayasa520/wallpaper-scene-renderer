@@ -98,6 +98,7 @@ struct ScriptInstance {
     JSValue                   destroy_fn { JS_UNDEFINED };
     JSValue                   resize_screen_fn { JS_UNDEFINED };
     bool                      initialized { false };
+    std::unique_ptr<std::string> last_update_error;
 };
 
 struct ScriptTimer {

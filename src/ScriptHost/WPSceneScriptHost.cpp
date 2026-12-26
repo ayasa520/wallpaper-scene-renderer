@@ -1343,7 +1343,7 @@ std::string BuildPersistentScript(std::string_view script_source) {
     return wrapper.str();
 }
 
-void LogQuickJSException(JSContext* context, const char* stage) {
+std::string TakeQuickJSException(JSContext* context) {
     JSValue exception = JS_GetException(context);
 
     std::string message = "<unknown>";
@@ -1352,23 +1352,21 @@ void LogQuickJSException(JSContext* context, const char* stage) {
         JS_FreeCString(context, text);
     }
 
-    std::string stack;
-    JSValue     stack_value = JS_GetPropertyStr(context, exception, "stack");
+    JSValue stack_value = JS_GetPropertyStr(context, exception, "stack");
     if (! JS_IsException(stack_value) && ! JS_IsUndefined(stack_value)) {
         if (const char* text = JS_ToCString(context, stack_value)) {
-            stack = text;
+            if (*text) message.append("\n").append(text);
             JS_FreeCString(context, text);
         }
     }
     JS_FreeValue(context, stack_value);
-
-    if (stack.empty()) {
-        LOG_ERROR("QuickJS %s failed: %s", stage, message.c_str());
-    } else {
-        LOG_ERROR("QuickJS %s failed: %s\n%s", stage, message.c_str(), stack.c_str());
-    }
-
     JS_FreeValue(context, exception);
+    return message;
+}
+
+void LogQuickJSException(JSContext* context, const char* stage) {
+    const auto message = TakeQuickJSException(context);
+    LOG_ERROR("QuickJS %s failed: %s", stage, message.c_str());
 }
 
 bool ReadJSNumber(JSContext* context, JSValueConst value, double* out_value) {
@@ -9620,10 +9618,18 @@ void WPSceneScriptHost::FrameBegin(double frame_time) {
         }
 
         if (JS_IsException(result)) {
-            LogQuickJSException(context, "update");
+            // Scripts can recover when a layer appears or a property changes.
+            // Keep updating, but report a repeated failure only once per script.
+            auto error = TakeQuickJSException(context);
+            if (!instance.last_update_error || *instance.last_update_error != error) {
+                LOG_ERROR("QuickJS update failed: %s\n%s",
+                          DescribeScriptInstance(m_impl, instance.instance_id).c_str(), error.c_str());
+                instance.last_update_error = std::make_unique<std::string>(std::move(error));
+            }
             JS_FreeValue(context, result);
             continue;
         }
+        if (instance.last_update_error) instance.last_update_error.reset();
 
         if (! JS_IsUndefined(result)) {
             const auto value = ReadRegistrationResult(
