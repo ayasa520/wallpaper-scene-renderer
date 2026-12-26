@@ -4384,8 +4384,12 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     ScopedJsonUserProperties json_user_scope(user_properties);
 
     wpscene::WPScene sc;
-    sc.FromJson(json);
-    //	LOG_INFO(nlohmann::json(sc).dump(4));
+    if (! sc.FromJson(json)) return nullptr;
+    auto objects = json.find("objects");
+    if (objects == json.end() || ! objects->is_array()) {
+        LOG_ERROR("Scene requires an objects array");
+        return nullptr;
+    }
 
     ParseContext context {};
     context.user_properties = user_properties;
@@ -4394,7 +4398,7 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     std::unordered_map<int32_t, std::string> initial_layer_config_json_by_id;
     std::unordered_set<int32_t>              dependency_source_ids;
 
-    for (auto& obj : json.at("objects")) {
+    for (auto& obj : *objects) {
         if (obj.contains("dependencies") && obj.at("dependencies").is_array()) {
             for (const auto& dependency : obj.at("dependencies")) {
                 int32_t dependency_id = 0;
@@ -4405,7 +4409,7 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     }
 
     bool has_3d_models = false;
-    for (auto& obj : json.at("objects")) {
+    for (auto& obj : *objects) {
         int32_t     object_id = 0;
         GET_JSON_NAME_VALUE_NOWARN(obj, "id", object_id);
 

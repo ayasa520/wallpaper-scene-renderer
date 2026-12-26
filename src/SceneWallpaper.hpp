@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <functional>
 #include <vector>
@@ -13,6 +14,7 @@ namespace wallpaper
 {
 
 using FirstFrameCallback = std::function<void()>;
+using SceneLoadErrorCallback = std::function<void(const std::string&)>;
 
 constexpr std::string_view PROPERTY_SOURCE               = "source";
 constexpr std::string_view PROPERTY_ASSETS               = "assets";
@@ -30,6 +32,7 @@ constexpr std::string_view PROPERTY_VOLUME               = "volume";
 constexpr std::string_view PROPERTY_MUTED                = "muted";
 constexpr std::string_view PROPERTY_CACHE_PATH           = "cache_path";
 constexpr std::string_view PROPERTY_FIRST_FRAME_CALLBACK = "first_frame_callback";
+constexpr std::string_view PROPERTY_LOAD_ERROR_CALLBACK  = "load_error_callback";
 // Load-time user properties update the MainHandler state that the next scene
 // parse consumes, but they deliberately do not send live script updates to the
 // scene that is currently still on screen during a reused-backend project switch.

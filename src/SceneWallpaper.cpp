@@ -31,6 +31,7 @@
 #include <chrono>
 #include <malloc.h>
 #include <atomic>
+#include <exception>
 #include <future>
 #include <optional>
 #include <utility>
@@ -228,6 +229,7 @@ public:
 
 private:
     void loadScene();
+    void reportLoadError(const char* reason) const;
 
     MHANDLER_CMD(LOAD_SCENE);
     MHANDLER_CMD(RENDER_READY);
@@ -260,6 +262,7 @@ private:
     WPSceneParser                        m_scene_parser;
     std::unique_ptr<audio::SoundManager> m_sound_manager;
     FirstFrameCallback                   m_first_frame_callback;
+    SceneLoadErrorCallback               m_load_error_callback;
 
 private:
     std::shared_ptr<looper::Looper> m_main_loop;
@@ -1172,6 +1175,10 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
             std::shared_ptr<FirstFrameCallback> cb;
             msg->findObject("value", &cb);
             m_first_frame_callback = *cb;
+        } else if (property == PROPERTY_LOAD_ERROR_CALLBACK) {
+            std::shared_ptr<SceneLoadErrorCallback> cb;
+            msg->findObject("value", &cb);
+            m_load_error_callback = cb ? *cb : SceneLoadErrorCallback {};
         } else if (property == PROPERTY_LOAD_USER_PROPERTIES) {
             // Load-time user properties are committed to MainHandler only.  The
             // next PROPERTY_SOURCE will parse the new scene with these values,
@@ -1259,7 +1266,13 @@ MHANDLER_CMD_IMPL(MainHandler, FLUSH) {
 
 #endif
 
-void MainHandler::loadScene() {
+void MainHandler::reportLoadError(const char* reason) const {
+    const std::string message = "Failed to load scene '" + m_source + "': " + reason;
+    LOG_ERROR("%s", message.c_str());
+    if (m_load_error_callback) m_load_error_callback(message);
+}
+
+void MainHandler::loadScene() try {
     if (m_source.empty() || m_assets.empty()) return;
 
     // Particle range parsing and start-time prewarm draw from this thread's random engine.
@@ -1290,8 +1303,7 @@ void MainHandler::loadScene() {
     if (! vfs.IsMounted("assets")) {
         bool sus = vfs.Mount("/assets", fs::CreatePhysicalFs(m_assets), "assets");
         if (! sus) {
-            LOG_ERROR("Mount assets dir failed");
-            return;
+            return reportLoadError("cannot mount assets directory");
         }
     }
     std::filesystem::path pkgPath_fs { m_source };
@@ -1311,8 +1323,7 @@ void MainHandler::loadScene() {
                  has_pkg_file ? "failed" : "missing");
         // load pkg dir
         if (! vfs.Mount("/assets", fs::CreatePhysicalFs(pkgDir))) {
-            LOG_ERROR("can't load pkg directory: %s", pkgDir.c_str());
-            return;
+            return reportLoadError("cannot mount project directory");
         }
     }
     if (! m_cache_path.empty()) {
@@ -1334,8 +1345,7 @@ void MainHandler::loadScene() {
             }
         }
         if (scene_src.empty()) {
-            LOG_ERROR("Not supported scene type");
-            return;
+            return reportLoadError("scene data is missing or empty");
         }
         // These load milestones keep parser, script and GPU preparation distinguishable
         // in startup logs. INFO diagnostics are removed by the Release build policy.
@@ -1346,6 +1356,7 @@ void MainHandler::loadScene() {
                                      *m_sound_manager,
                                      &m_user_properties,
                                      m_render_handler->renderOptions(m_postprocessing_quality));
+        if (! scene) return reportLoadError("invalid scene JSON");
         LOG_INFO("SceneLoad: stage=parse-complete");
         scene->SetReflectionsEnabled(m_reflections_enabled);
         scene->volumetrics.quality = m_volumetrics_quality;
@@ -1386,6 +1397,10 @@ void MainHandler::loadScene() {
     if (! determinism::LockstepEnabled()) {
         m_render_handler->frame_timer.RequestFrame();
     }
+} catch (const std::exception& error) {
+    // Project data is read on the main looper. Return the failure to the caller
+    // before it starts waiting for a frame from a scene that was never installed.
+    reportLoadError(error.what());
 }
 void MainHandler::sendRenderReady() {
     auto self = weak_from_this().lock();
