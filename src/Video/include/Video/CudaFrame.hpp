@@ -40,8 +40,8 @@ private:
     GstVideoFrame frame_;
 };
 
-// One compiled conversion module per renderer or scene texture. The owning
-// context outlives the decoder pipeline, including across loop restarts.
+// A conversion module belongs to its CUDA context. Several decoders
+// using that same context can launch it on their respective streams.
 class CudaKernel {
 public:
     CudaKernel(const char* ptx, const char* name) : ptx_(ptx), name_(name) {}

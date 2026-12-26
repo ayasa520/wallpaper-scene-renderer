@@ -572,7 +572,7 @@ struct VideoTextureCache::Entry {
     VmaImageParameters image;
 #ifdef WP_VIDEO_HAS_CUDA
     CudaExternalBuffer cuda_rgba_buffer;
-    video::CudaKernel cuda_kernel { kYuv420ToRgbaCudaPtx, "HanabiYuv420ToRgba" };
+    std::shared_ptr<video::CudaKernel> cuda_kernel;
 #endif
     std::optional<DmabufImportedImage> va_imported_image;
     GstBuffer* va_source { nullptr };
@@ -686,12 +686,19 @@ bool VideoTextureCache::preroll(Entry& entry) {
     entry.bus = gst_element_get_bus(entry.pipeline);
 
 #ifdef WP_VIDEO_HAS_CUDA
-    // A replacement decoder must use the context owning the retained CUDA kernel
-    // and external-memory mapping, even when both contexts refer to the same GPU.
-    if (entry.plan.current().transfer == video::Transfer::CudaYuv420 &&
-        entry.cuda_kernel.context()) {
-        g_autoptr(GstContext) context = gst_context_new_cuda_context(entry.cuda_kernel.context());
-        gst_element_set_context(entry.pipeline, context);
+    // Texture pipelines for this device can share a CUDA context. Supply
+    // it before preroll so the decoder allocates surfaces in that context.
+    if (entry.plan.current().transfer == video::Transfer::CudaYuv420) {
+        if (!entry.cuda_kernel) {
+            const auto it = std::find_if(m_entries.begin(), m_entries.end(), [](const auto& other) {
+                return other->cuda_kernel && other->cuda_kernel->context();
+            });
+            if (it != m_entries.end()) entry.cuda_kernel = (*it)->cuda_kernel;
+        }
+        if (entry.cuda_kernel && entry.cuda_kernel->context()) {
+            g_autoptr(GstContext) context = gst_context_new_cuda_context(entry.cuda_kernel->context());
+            gst_element_set_context(entry.pipeline, context);
+        }
     }
 #endif
 
@@ -991,7 +998,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
 #ifdef WP_VIDEO_HAS_CUDA
     video::CudaFrame source(info, buffer);
     if (source) {
-        if (!source.matches(entry.cuda_kernel.context(), decoder.cuda_device)) {
+        if (!source.matches(entry.cuda_rgba_buffer.cuda_context, decoder.cuda_device)) {
             LOG_ERROR("video texture '%s': CUDA context does not match renderer", entry.key.c_str());
             entry.pipeline_failed = true;
             return false;
@@ -1003,6 +1010,12 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
             std::min<uint32_t>(entry.height, static_cast<uint32_t>(GST_VIDEO_INFO_HEIGHT(&info)));
         const VkDeviceSize rgba_size = static_cast<VkDeviceSize>(entry.width) * entry.height * 4u;
         if (! entry.cuda_rgba_buffer) {
+            // A decoder can choose its own context on the selected GPU.
+            // Only reuse a compiled module in the context that loaded it.
+            if (!entry.cuda_kernel || entry.cuda_kernel->context() != source.context) {
+                entry.cuda_kernel = std::make_shared<video::CudaKernel>(
+                    kYuv420ToRgbaCudaPtx, "HanabiYuv420ToRgba");
+            }
             if (auto cuda_buffer =
                     CreateCudaExternalTransferBuffer(m_device, rgba_size, source.context);
                 cuda_buffer.has_value()) {
@@ -1031,7 +1044,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
             &source.sample_bytes,
         };
 
-        CUresult cuda_result = entry.cuda_kernel.launch(source, copy_width, copy_height, params);
+        CUresult cuda_result = entry.cuda_kernel->launch(source, copy_width, copy_height, params);
         if (cuda_result == CUDA_SUCCESS) cuda_result = source.synchronize();
         if (cuda_result != CUDA_SUCCESS) {
             LOG_ERROR("video texture '%s': CUDA YUV420->RGBA launch failed result=%s",
