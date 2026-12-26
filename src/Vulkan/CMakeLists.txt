@@ -26,7 +26,7 @@ PUBLIC
 	${Vulkan_LIBRARIES}
     wpScene
 PRIVATE
-    wpVideo
+    wpVideoVulkan
 )
 if(HANABI_HAS_DXC)
     target_compile_definitions(${LIB_NAME} PRIVATE HANABI_HAS_DXC=1)

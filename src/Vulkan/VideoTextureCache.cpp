@@ -7,7 +7,7 @@
 #include "Util.hpp"
 #include "Utils/Logging.h"
 #ifdef WP_VIDEO_HAS_CUDA
-#include "Video/CudaFrame.hpp"
+#include "Video/CudaVulkanBuffer.hpp"
 #endif
 #include "Video/Decode.hpp"
 #include "Video/DmaBufFrame.hpp"
@@ -30,23 +30,10 @@
 #include <gst/gst.h>
 #include <gst/video/video.h>
 #include <sys/sysmacros.h>
-#include <unistd.h>
 #include <xf86drm.h>
 
 using namespace wallpaper;
 using namespace wallpaper::vulkan;
-
-#ifdef WP_VIDEO_HAS_CUDA
-extern "C" {
-CUresult CUDAAPI CuImportExternalMemory(CUexternalMemory* extMem_out,
-                                        const CUDA_EXTERNAL_MEMORY_HANDLE_DESC* memHandleDesc);
-CUresult CUDAAPI CuMemFree(CUdeviceptr ptr);
-CUresult CUDAAPI CuDestroyExternalMemory(CUexternalMemory extMem);
-CUresult CUDAAPI CuExternalMemoryGetMappedBuffer(CUdeviceptr* devPtr,
-                                                 CUexternalMemory extMem,
-                                                 const CUDA_EXTERNAL_MEMORY_BUFFER_DESC* bufferDesc);
-}
-#endif
 
 namespace
 {
@@ -262,205 +249,6 @@ CreateVideoImage(const Device& device, uint32_t width, uint32_t height, const Te
     return std::nullopt;
 }
 
-#ifdef WP_VIDEO_HAS_CUDA
-std::optional<uint32_t> FindMemoryType(const vvk::PhysicalDevice& gpu,
-                                       uint32_t memory_type_bits,
-                                       VkMemoryPropertyFlags preferred_flags) {
-    const auto memory_properties = gpu.GetMemoryProperties().memoryProperties;
-    for (uint32_t i = 0; i < memory_properties.memoryTypeCount; ++i) {
-        if ((memory_type_bits & (1u << i)) == 0) continue;
-        if ((memory_properties.memoryTypes[i].propertyFlags & preferred_flags) == preferred_flags) {
-            return i;
-        }
-    }
-    return std::nullopt;
-}
-
-struct CudaExternalBuffer {
-    VkDevice device { VK_NULL_HANDLE };
-    const vvk::DeviceDispatch* dispatch { nullptr };
-    VkBuffer buffer { VK_NULL_HANDLE };
-    VkDeviceMemory memory { VK_NULL_HANDLE };
-    VkDeviceSize size { 0 };
-    int fd { -1 };
-    CUexternalMemory cuda_memory {};
-    CUdeviceptr cuda_ptr {};
-    GstCudaContext* cuda_context { nullptr };
-
-    CudaExternalBuffer() = default;
-    CudaExternalBuffer(const CudaExternalBuffer&) = delete;
-    CudaExternalBuffer& operator=(const CudaExternalBuffer&) = delete;
-
-    CudaExternalBuffer(CudaExternalBuffer&& other) noexcept {
-        *this = std::move(other);
-    }
-
-    CudaExternalBuffer& operator=(CudaExternalBuffer&& other) noexcept {
-        if (this == &other) return *this;
-        reset();
-        device = std::exchange(other.device, VK_NULL_HANDLE);
-        dispatch = std::exchange(other.dispatch, nullptr);
-        buffer = std::exchange(other.buffer, VK_NULL_HANDLE);
-        memory = std::exchange(other.memory, VK_NULL_HANDLE);
-        size = std::exchange(other.size, 0);
-        fd = std::exchange(other.fd, -1);
-        cuda_memory = std::exchange(other.cuda_memory, nullptr);
-        cuda_ptr = std::exchange(other.cuda_ptr, 0);
-        cuda_context = std::exchange(other.cuda_context, nullptr);
-        return *this;
-    }
-
-    ~CudaExternalBuffer() { reset(); }
-
-    explicit operator bool() const { return buffer != VK_NULL_HANDLE && cuda_ptr != 0; }
-
-    void reset() {
-        if (cuda_memory != nullptr) {
-            bool pushed = false;
-            if (cuda_context != nullptr) pushed = gst_cuda_context_push(cuda_context);
-            if (cuda_ptr) (void)CuMemFree(cuda_ptr);
-            (void)CuDestroyExternalMemory(cuda_memory);
-            if (pushed) {
-                CUcontext popped {};
-                (void)gst_cuda_context_pop(&popped);
-            }
-            cuda_memory = nullptr;
-            cuda_ptr = 0;
-        }
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
-        if (dispatch != nullptr && device != VK_NULL_HANDLE) {
-            if (buffer != VK_NULL_HANDLE) {
-                dispatch->vkDestroyBuffer(device, buffer, nullptr);
-                buffer = VK_NULL_HANDLE;
-            }
-            if (memory != VK_NULL_HANDLE) {
-                dispatch->vkFreeMemory(device, memory, nullptr);
-                memory = VK_NULL_HANDLE;
-            }
-        }
-        if (cuda_context != nullptr) {
-            gst_object_unref(cuda_context);
-            cuda_context = nullptr;
-        }
-        device = VK_NULL_HANDLE;
-        dispatch = nullptr;
-        size = 0;
-    }
-};
-
-std::optional<CudaExternalBuffer> CreateCudaExternalTransferBuffer(const Device& device,
-                                                                   VkDeviceSize size,
-                                                                   GstCudaContext* cuda_context) {
-    if (size == 0 || cuda_context == nullptr) return std::nullopt;
-    CudaExternalBuffer result;
-    result.device = *device.handle();
-    result.dispatch = &device.handle().Dispatch();
-    result.size = size;
-    result.cuda_context = reinterpret_cast<GstCudaContext*>(gst_object_ref(cuda_context));
-
-    VkExternalMemoryBufferCreateInfo external_buffer {
-        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-        .pNext = nullptr,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-    VkBufferCreateInfo buffer_info {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-        .pNext = &external_buffer,
-        .flags = 0,
-        .size = size,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .queueFamilyIndexCount = 0,
-        .pQueueFamilyIndices = nullptr,
-    };
-    if (result.dispatch->vkCreateBuffer(result.device, &buffer_info, nullptr, &result.buffer) != VK_SUCCESS) {
-        LOG_ERROR("video texture: create Vulkan external CUDA buffer failed");
-        return std::nullopt;
-    }
-
-    VkBufferMemoryRequirementsInfo2 req_info {
-        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
-        .pNext = nullptr,
-        .buffer = result.buffer,
-    };
-    VkMemoryRequirements2 reqs {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
-        .pNext = nullptr,
-    };
-    result.dispatch->vkGetBufferMemoryRequirements2(result.device, &req_info, &reqs);
-
-    const auto memory_type =
-        FindMemoryType(device.gpu(), reqs.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (! memory_type.has_value()) {
-        LOG_ERROR("video texture: no device-local memory type for CUDA interop buffer");
-        return std::nullopt;
-    }
-
-    VkExportMemoryAllocateInfo export_info {
-        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-        .pNext = nullptr,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-    VkMemoryAllocateInfo alloc_info {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .pNext = &export_info,
-        .allocationSize = reqs.memoryRequirements.size,
-        .memoryTypeIndex = memory_type.value(),
-    };
-    if (result.dispatch->vkAllocateMemory(result.device, &alloc_info, nullptr, &result.memory) != VK_SUCCESS ||
-        result.dispatch->vkBindBufferMemory(result.device, result.buffer, result.memory, 0) != VK_SUCCESS) {
-        LOG_ERROR("video texture: allocate/bind Vulkan external CUDA buffer failed");
-        return std::nullopt;
-    }
-
-    VkMemoryGetFdInfoKHR fd_info {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
-        .pNext = nullptr,
-        .memory = result.memory,
-        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-    };
-    if (result.dispatch->vkGetMemoryFdKHR(result.device, &fd_info, &result.fd) != VK_SUCCESS ||
-        result.fd < 0) {
-        LOG_ERROR("video texture: export Vulkan buffer fd for CUDA failed");
-        return std::nullopt;
-    }
-
-    bool pushed = gst_cuda_context_push(cuda_context);
-    if (! pushed) {
-        LOG_ERROR("video texture: push CUDA context for Vulkan external buffer failed");
-        return std::nullopt;
-    }
-
-    CUDA_EXTERNAL_MEMORY_HANDLE_DESC import_desc {};
-    import_desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD;
-    import_desc.handle.fd = result.fd;
-    import_desc.size = static_cast<unsigned long long>(reqs.memoryRequirements.size);
-    CUresult cuda_result = CuImportExternalMemory(&result.cuda_memory, &import_desc);
-    if (cuda_result == CUDA_SUCCESS) result.fd = -1;
-
-    CUDA_EXTERNAL_MEMORY_BUFFER_DESC buffer_desc {};
-    buffer_desc.offset = 0;
-    buffer_desc.size = static_cast<unsigned long long>(size);
-    if (cuda_result == CUDA_SUCCESS) {
-        cuda_result = CuExternalMemoryGetMappedBuffer(&result.cuda_ptr,
-                                                      result.cuda_memory,
-                                                      &buffer_desc);
-    }
-    CUcontext popped {};
-    (void)gst_cuda_context_pop(&popped);
-
-    if (cuda_result != CUDA_SUCCESS || result.cuda_ptr == 0) {
-        LOG_ERROR("video texture: import Vulkan buffer into CUDA failed result=%s",
-                  video::CudaErrorName(cuda_result));
-        return std::nullopt;
-    }
-    return result;
-}
-#endif
-
 struct DmabufImportedImage {
     vvk::DeviceMemory memory;
     vvk::Image image;
@@ -571,7 +359,7 @@ struct VideoTextureCache::Entry {
     std::shared_ptr<const Image> source;
     VmaImageParameters image;
 #ifdef WP_VIDEO_HAS_CUDA
-    CudaExternalBuffer cuda_rgba_buffer;
+    std::unique_ptr<video::CudaVulkanBuffer> cuda_rgba_buffer;
     std::shared_ptr<video::CudaKernel> cuda_kernel;
 #endif
     std::optional<DmabufImportedImage> va_imported_image;
@@ -998,7 +786,8 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
 #ifdef WP_VIDEO_HAS_CUDA
     video::CudaFrame source(info, buffer);
     if (source) {
-        if (!source.matches(entry.cuda_rgba_buffer.cuda_context, decoder.cuda_device)) {
+        auto& transfer = entry.cuda_rgba_buffer;
+        if (!source.matches(transfer ? transfer->context : nullptr, decoder.cuda_device)) {
             LOG_ERROR("video texture '%s': CUDA context does not match renderer", entry.key.c_str());
             entry.pipeline_failed = true;
             return false;
@@ -1009,26 +798,25 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
         const auto copy_height =
             std::min<uint32_t>(entry.height, static_cast<uint32_t>(GST_VIDEO_INFO_HEIGHT(&info)));
         const VkDeviceSize rgba_size = static_cast<VkDeviceSize>(entry.width) * entry.height * 4u;
-        if (! entry.cuda_rgba_buffer) {
+        if (!transfer) {
             // A decoder can choose its own context on the selected GPU.
             // Only reuse a compiled module in the context that loaded it.
             if (!entry.cuda_kernel || entry.cuda_kernel->context() != source.context) {
                 entry.cuda_kernel = std::make_shared<video::CudaKernel>(
                     kYuv420ToRgbaCudaPtx, "HanabiYuv420ToRgba");
             }
-            if (auto cuda_buffer =
-                    CreateCudaExternalTransferBuffer(m_device, rgba_size, source.context);
-                cuda_buffer.has_value()) {
-                entry.cuda_rgba_buffer = std::move(cuda_buffer.value());
-                LOG_INFO("video texture '%s': created NVIDIA CUDA/Vulkan shared RGBA buffer bytes=%llu",
-                         entry.key.c_str(),
-                         static_cast<unsigned long long>(rgba_size));
-            } else {
-                return false;
-            }
+            const auto& vk = m_device.handle().Dispatch();
+            transfer = video::CudaVulkanBuffer::Create(
+                source, rgba_size, *m_device.handle(),
+                m_device.gpu().GetMemoryProperties().memoryProperties,
+                { vk.vkCreateBuffer, vk.vkDestroyBuffer, vk.vkGetBufferMemoryRequirements2,
+                  vk.vkAllocateMemory, vk.vkFreeMemory, vk.vkBindBufferMemory, vk.vkGetMemoryFdKHR });
+            if (!transfer) return false;
+            LOG_INFO("video texture '%s': created NVIDIA CUDA/Vulkan shared RGBA buffer bytes=%llu",
+                     entry.key.c_str(), static_cast<unsigned long long>(rgba_size));
         }
 
-        CUdeviceptr rgba_ptr = entry.cuda_rgba_buffer.cuda_ptr;
+        CUdeviceptr rgba_ptr = transfer->address;
         int width = static_cast<int>(copy_width);
         int height = static_cast<int>(copy_height);
         int rgba_pitch = static_cast<int>(entry.width) * 4;
@@ -1366,7 +1154,7 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
         VkBuffer upload_buffer = entry.staging.handle ? *entry.staging.handle : VK_NULL_HANDLE;
 #ifdef WP_VIDEO_HAS_CUDA
         if (entry.upload_pending && transfer == video::Transfer::CudaYuv420) {
-            upload_buffer = entry.cuda_rgba_buffer.buffer;
+            upload_buffer = entry.cuda_rgba_buffer->buffer;
             VkBufferMemoryBarrier cuda_to_transfer {
                 .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                 .pNext = nullptr,
@@ -1376,7 +1164,7 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 .buffer = upload_buffer,
                 .offset = 0,
-                .size = entry.cuda_rgba_buffer.size,
+                .size = entry.cuda_rgba_buffer->size,
             };
             cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1525,8 +1313,8 @@ std::size_t VideoTextureCache::GetTrackedBytes() const {
         if (entry->image.handle) total += static_cast<std::size_t>(entry->image.handle.AllocationSize());
         if (entry->staging.handle) total += entry->staging.handle.AllocationSize();
 #ifdef WP_VIDEO_HAS_CUDA
-        if (entry->cuda_rgba_buffer.buffer != VK_NULL_HANDLE) {
-            total += static_cast<std::size_t>(entry->cuda_rgba_buffer.size);
+        if (entry->cuda_rgba_buffer) {
+            total += static_cast<std::size_t>(entry->cuda_rgba_buffer->size);
         }
 #endif
     }
