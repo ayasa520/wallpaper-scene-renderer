@@ -34,11 +34,9 @@ static constexpr std::string_view SHADER_PLACEHOLD { "__SHADER_PLACEHOLD__" };
 #define SHADER_SRC_SUFFIX "wpsrc"
 
 static constexpr int              kPreShaderMetadataVersion { 5 };
-static constexpr int              kPreparedShaderSourceVersion { 6 };
+static constexpr int              kPreparedShaderSourceVersion { 7 };
 static constexpr std::string_view kPreparedShaderPipelineKey {
-    // Vertex-indexed morph textures require scalar cast macros and a system vertex-id input.
-    // Rebuild stored stage sources when that input contract changes.
-    "prepared-shader-v29-morph-vertex-input\n"
+    "prepared-shader-v30-packed-varying-arrays\n"
 };
 
 using namespace wallpaper;
@@ -1091,13 +1089,67 @@ inline bool RewriteGSMain(std::string& source, std::string_view shader_name, Sha
     return true;
 }
 
+// A packed varying can reserve a vector per scalar sample while the vertex
+// shader writes one vector per group of samples. Restrict only the stage
+// interface, and only when the sole reference is the first statement of a
+// bounded loop. Other access patterns keep the full declared extent.
+inline size_t PackedVaryingCount(std::string_view source, const HlslTokens& parsed,
+                                 std::string_view name) {
+    const auto& tokens = parsed.tokens;
+    auto text = [&](size_t i) { return HlslTokenText(source, tokens[i]); };
+    size_t store = tokens.size();
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (text(i) != name) continue;
+        if (store != tokens.size()) return 0;
+        store = i;
+    }
+    if (store < 2 || store + 1 >= tokens.size() || text(store + 1) != "[") return 0;
+
+    // The condition must bound the same index at the store, before any
+    // intervening code can change it: for (...; i < count; ...) { out[...] = ...
+    const size_t close = text(store - 1) == "{" ? store - 2 : store - 1;
+    if (text(close) != ")") return 0;
+    const size_t open = parsed.matching_delimiter[close];
+    if (open == 0 || text(open - 1) != "for") return 0;
+    size_t test = open + 1;
+    while (test < close && text(test) != ";") ++test;
+    if (test + 4 >= close || text(test + 2) != "<" || text(test + 4) != ";") return 0;
+
+    const size_t end = parsed.matching_delimiter[store + 1];
+    if (end + 1 >= tokens.size() || text(end + 1) != "=") return 0;
+    auto operand = [&](size_t& pos) -> std::string_view {
+        if (pos >= end) return {};
+        if (pos + 3 < end && (text(pos) == "int" || text(pos) == "uint") &&
+            text(pos + 1) == "(" && text(pos + 3) == ")") {
+            pos += 4;
+            return text(pos - 2);
+        }
+        return text(pos++);
+    };
+    size_t pos = store + 2;
+    if (operand(pos) != text(test + 1) || pos >= end || text(pos++) != "/") return 0;
+    const auto divisor = operand(pos);
+    if (pos != end || divisor.empty()) return 0;
+
+    const auto integer = [](std::string_view token) {
+        size_t value {};
+        const auto* end = token.data() + token.size();
+        const auto [ptr, ec] = std::from_chars(token.data(), end, value);
+        return ec == std::errc {} && ptr == end ? value : 0;
+    };
+    const size_t count = integer(text(test + 3));
+    const size_t width = integer(divisor);
+    return count && width ? 1 + (count - 1) / width : 0;
+}
+
 struct DxcSynthOutput {
     std::string pre;
     std::string post;
 };
 
 inline DxcSynthOutput SynthesizeDxcEntry(ShaderType stage, std::vector<IODecl> attrs,
-                                         std::vector<IODecl> varyings) {
+                                         std::vector<IODecl> varyings,
+                                         const Map<std::string, size_t>& varying_counts) {
     DxcSynthOutput output;
 
     auto drop_position = [](std::vector<IODecl>& decls) {
@@ -1118,6 +1170,26 @@ inline DxcSynthOutput SynthesizeDxcEntry(ShaderType stage, std::vector<IODecl> a
         output.pre += "static " + ToHLSLType(decl.type) + " " + decl.name + decl.array + ";\n";
     }
 
+    // Preserve the shader's original globals, including zero-initialized
+    // elements outside the written range. Only the link between stages shrinks.
+    std::string transfers;
+    for (auto& varying : varyings) {
+        auto transfer = [&](const std::string& element) {
+            if (stage == ShaderType::VERTEX)
+                transfers += "    _ww_out." + element + " = " + element + ";\n";
+            else
+                transfers += "    " + element + " = _ww_in." + element + ";\n";
+        };
+        auto count = varying_counts.find(varying.name);
+        if (count == varying_counts.end()) {
+            transfer(varying.name);
+            continue;
+        }
+        varying.array = "[" + std::to_string(count->second) + "]";
+        for (size_t i = 0; i < count->second; ++i)
+            transfer(varying.name + "[" + std::to_string(i) + "]");
+    }
+
     output.post += "\n// === auto-generated WE HLSL entry point ===\n";
     if (stage == ShaderType::VERTEX) {
         output.post += EmitVSFSStruct("WW_VSIn", attrs, false);
@@ -1129,18 +1201,14 @@ inline DxcSynthOutput SynthesizeDxcEntry(ShaderType stage, std::vector<IODecl> a
         output.post += "    shader_main();\n";
         output.post += "    WW_VSOut _ww_out;\n";
         output.post += "    _ww_out._ww_sv_position = gl_Position;\n";
-        for (const auto& varying : varyings) {
-            output.post += "    _ww_out." + varying.name + " = " + varying.name + ";\n";
-        }
+        output.post += transfers;
         output.post += "    return _ww_out;\n";
         output.post += "}\n";
     } else if (stage == ShaderType::FRAGMENT) {
         output.post += EmitVSFSStruct("WW_PSIn", varyings, true);
         output.post += "float4 main_ps(WW_PSIn _ww_in) : SV_Target0 {\n";
         output.post += "    gl_FragCoord = _ww_in._ww_sv_position;\n";
-        for (const auto& varying : varyings) {
-            output.post += "    " + varying.name + " = _ww_in." + varying.name + ";\n";
-        }
+        output.post += transfers;
         output.post += "    shader_main();\n";
         output.post += "    return glOutColor;\n";
         output.post += "}\n";
@@ -2610,6 +2678,7 @@ inline bool FinalprocessDxcWeSource(const WPShaderUnit& unit,
                                     const WPShaderUnit* pre,
                                     const WPShaderUnit* next,
                                     const Map<std::string, std::string>& uniforms_union,
+                                    Map<std::string, size_t>& varying_counts,
                                     std::string& finalized) {
     const auto shader_name = ShaderUnitDebugName(unit);
     auto [io_decls, without_io]      = ScanAndStripIO(unit.src);
@@ -2708,7 +2777,19 @@ inline bool FinalprocessDxcWeSource(const WPShaderUnit& unit,
                                   shader_name,
                                   varyings);
         if (! interface_ok) return false;
-        synth = SynthesizeDxcEntry(unit.stage, std::move(canonical_attrs), std::move(varyings));
+        if (unit.stage == ShaderType::VERTEX && next && next->stage == ShaderType::FRAGMENT) {
+            HlslTokens tokens;
+            for (const auto& decl : varyings) {
+                const size_t declared = ParseArrayCount(decl.array);
+                if (declared <= 1) continue;
+                if (tokens.tokens.empty() &&
+                    ! TokenizeHlslForRewrite(body, shader_name, unit.stage, tokens)) return false;
+                const size_t count = PackedVaryingCount(body, tokens, decl.name);
+                if (count && count < declared) varying_counts.emplace(decl.name, count);
+            }
+        }
+        synth = SynthesizeDxcEntry(unit.stage, std::move(canonical_attrs),
+                                   std::move(varyings), varying_counts);
         generated += synth.pre;
     }
 
@@ -2761,13 +2842,14 @@ inline bool PrepareShaderUnitsForDxc(std::span<WPShaderUnit> units,
         }
     }
 
+    Map<std::string, size_t> varying_counts;
     for (usize i = 0; i < units.size(); i++) {
         auto&               unit      = units[i];
         const WPShaderUnit* pre_info  = i >= 1 ? &units[i - 1] : nullptr;
         const WPShaderUnit* post_info = i + 1 < units.size() ? &units[i + 1] : nullptr;
         std::string finalized;
         if (! FinalprocessDxcWeSource(
-                unit, pre_info, post_info, uniforms_union, finalized)) {
+                unit, pre_info, post_info, uniforms_union, varying_counts, finalized)) {
             return false;
         }
         unit.src = std::move(finalized);
