@@ -58,10 +58,11 @@ GstElement* CreatePipeline(const Source& source, const DecodePlan& plan);
 class FrameFormat {
 public:
     FrameFormat() = default;
-    ~FrameFormat();
+    ~FrameFormat() { reset(); }
     FrameFormat(const FrameFormat&) = delete;
     FrameFormat& operator=(const FrameFormat&) = delete;
 
+    void reset();
     bool update(GstCaps* caps);
     const GstVideoInfo& info() const { return input_; }
 

@@ -50,6 +50,7 @@ public:
     CudaKernel& operator=(const CudaKernel&) = delete;
 
     CUresult launch(const CudaFrame& frame, unsigned width, unsigned height, void** params);
+    GstCudaContext* context() const { return context_; }
     void reset();
 
 private:

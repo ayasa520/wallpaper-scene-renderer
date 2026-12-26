@@ -689,8 +689,8 @@ bool VideoTextureCache::preroll(Entry& entry) {
     // A replacement decoder must use the context owning the retained CUDA kernel
     // and external-memory mapping, even when both contexts refer to the same GPU.
     if (entry.plan.current().transfer == video::Transfer::CudaYuv420 &&
-        entry.cuda_rgba_buffer.cuda_context) {
-        g_autoptr(GstContext) context = gst_context_new_cuda_context(entry.cuda_rgba_buffer.cuda_context);
+        entry.cuda_kernel.context()) {
+        g_autoptr(GstContext) context = gst_context_new_cuda_context(entry.cuda_kernel.context());
         gst_element_set_context(entry.pipeline, context);
     }
 #endif
@@ -822,10 +822,19 @@ bool VideoTextureCache::setPaused(Entry& entry, bool paused) {
 bool VideoTextureCache::stopPlayback(Entry& entry) {
     if (entry.stopped && entry.pipeline == nullptr) return true;
 
-    // stop() is intentionally stronger than pause(): authored intro videos call it after their
-    // fade-out and expect decoder, colorspace conversion, appsink polling, and Vulkan upload work
-    // to end. Keep the already-created Vulkan image alive for descriptor stability, but release the
-    // GStreamer graph so future frames are not decoded until play() rebuilds the pipeline.
+    // Playback commands run after the preceding frame has drained. Keep
+    // the sampled image for existing descriptors, but release the upload
+    // source so a finished intro cannot pin an entire decoder pool.
+    entry.upload_pending = false;
+    entry.va_imported_image.reset();
+    gst_clear_buffer(&entry.va_source);
+#ifdef WP_VIDEO_HAS_CUDA
+    // Replaying can recreate the transfer buffer without recompiling the
+    // conversion kernel or creating another CUDA context.
+    entry.cuda_rgba_buffer.reset();
+#endif
+    entry.staging = {};
+    entry.format.reset();
     entry.stopPipeline();
     // Runtime state stays readable after decoder teardown. Reset the stopped clock while
     // retaining duration and completion identity; pause and natural completion keep their
@@ -982,7 +991,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
 #ifdef WP_VIDEO_HAS_CUDA
     video::CudaFrame source(info, buffer);
     if (source) {
-        if (!source.matches(entry.cuda_rgba_buffer.cuda_context, decoder.cuda_device)) {
+        if (!source.matches(entry.cuda_kernel.context(), decoder.cuda_device)) {
             LOG_ERROR("video texture '%s': CUDA context does not match renderer", entry.key.c_str());
             entry.pipeline_failed = true;
             return false;

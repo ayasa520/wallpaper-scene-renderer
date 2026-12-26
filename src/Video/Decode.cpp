@@ -233,8 +233,8 @@ GstElement* CreatePipeline(const Source& source, const DecodePlan& plan) {
     return g_steal_pointer(&pipeline);
 }
 
-FrameFormat::~FrameFormat() {
-    if (converter_) gst_video_converter_free(converter_);
+void FrameFormat::reset() {
+    g_clear_pointer(&converter_, gst_video_converter_free);
     gst_clear_caps(&caps_);
 }
 
