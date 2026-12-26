@@ -16,11 +16,8 @@ CUresult CUDAAPI CuDeviceGetUuid(CUuuid* uuid, CUdevice device);
 CUresult CUDAAPI CuDeviceGetAttribute(int* value, CUdevice_attribute attribute, CUdevice device);
 #endif
 
-typedef struct _GstCudaMemory GstCudaMemory;
-typedef struct _GstCudaStream GstCudaStream;
-gboolean gst_is_cuda_memory(GstMemory* mem);
-GstCudaStream* gst_cuda_memory_get_stream(GstCudaMemory* mem);
-CUstream gst_cuda_stream_get_handle(GstCudaStream* stream);
+GstCudaContext* wp_video_map_cuda_frame(GstVideoFrame* frame, const GstVideoInfo* info,
+                                        GstBuffer* buffer, CUstream* stream);
 
 CUresult CUDAAPI CuGetErrorName(CUresult error, const char** name);
 CUresult CUDAAPI CuModuleLoadData(CUmodule* module, const void* image);
@@ -99,28 +96,13 @@ const char* CudaErrorName(CUresult result) {
 CudaFrame::CudaFrame(const GstVideoInfo& info, GstBuffer* buffer) {
     const auto format = GST_VIDEO_INFO_FORMAT(&info);
     if (format != GST_VIDEO_FORMAT_NV12 && format != GST_VIDEO_FORMAT_P010_10LE) return;
-    if (!gst_buffer_n_memory(buffer)) return;
-    auto* memory = gst_buffer_peek_memory(buffer, 0);
-    if (!gst_is_cuda_memory(memory)) return;
-
-    // The public GstCudaMemory prefix is GstMemory followed by the owning
-    // GstCudaContext pointer. Read only this field, without aliasing the object.
-    struct MemoryHeader {
-        GstMemory memory;
-        GstCudaContext* context;
-    } header;
-    std::memcpy(&header, memory, sizeof(header));
-    auto* owner = header.context;
+    auto* owner = wp_video_map_cuda_frame(&frame_, &info, buffer, &stream);
     if (!owner) return;
-    constexpr auto read_cuda = static_cast<GstMapFlags>(GST_MAP_READ | (GST_MAP_FLAG_LAST << 1));
-    if (!gst_video_frame_map(&frame_, &info, buffer, read_cuda)) return;
     if (!gst_cuda_context_push(owner)) {
         gst_video_frame_unmap(&frame_);
         return;
     }
     context = owner;
-    auto* gst_stream = gst_cuda_memory_get_stream(reinterpret_cast<GstCudaMemory*>(memory));
-    stream = gst_stream ? gst_cuda_stream_get_handle(gst_stream) : nullptr;
 
     // P010 stores the most significant eight bits in the high byte of
     // each little-endian component. Both formats report byte pitches.
