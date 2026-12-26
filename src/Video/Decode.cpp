@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 
 namespace wallpaper::video {
@@ -99,10 +100,21 @@ void AppendVa(DecodePlan& plan, const GstCaps* input, const char* node) {
 }
 #endif
 
+const char* Demuxer(const char* path) {
+    // Scene textures embed MP4. Both supported file demuxers expose
+    // video_0 and audio_%u so probing and playback select the same tracks.
+    const char* ext = path ? std::strrchr(path, '.') : nullptr;
+    if (ext && (!g_ascii_strcasecmp(ext, ".webm") || !g_ascii_strcasecmp(ext, ".mkv")))
+        return "matroskademux";
+    return "qtdemux";
+}
+
 GstElement* MakePipeline(const Source& source, const std::string& branch) {
     const auto* path = std::get_if<const char*>(&source);
     std::string launch = path ? "filesrc" : "giostreamsrc";
-    launch += " name=src ! qtdemux name=demux demux.video_0 ! ";
+    launch += " name=src ! ";
+    launch += Demuxer(path ? *path : nullptr);
+    launch += " name=demux demux.video_0 ! ";
     launch += branch;
     g_autoptr(GError) error = nullptr;
     g_autoptr(GstElement) pipeline = gst_parse_launch(launch.c_str(), &error);
