@@ -473,18 +473,14 @@ void WPPuppetLayer::prepared(std::span<const AnimationLayer> alayers) {
             });
             const bool has_animation = it != anims.end();
 
-            auto runtime_layer = layer;
-            if (has_animation && it->mode == WPPuppet::PlayMode::Single) {
-                // Wallpaper Engine uses single-shot puppet layers for event-driven motions such
-                // as clicks, so they must start paused until the script explicitly plays them.
-                runtime_layer.playing = false;
-            }
-
+            // A single-shot layer can be an intro synchronized with a camera animation.
+            // Its mode controls how playback ends. Preserve the initial playback state so
+            // intros start with the scene and callers can still prepare a paused pose.
             // Keep the animation definition even when the authored/user initial state is hidden.
             // User properties may enable the layer later, and dropping the pointer here would make
             // false->true toggles impossible without reparsing the entire puppet.
             return Layer {
-                .anim_layer = runtime_layer,
+                .anim_layer = layer,
                 .anim       = has_animation ? std::addressof(*it) : nullptr,
             };
         });
