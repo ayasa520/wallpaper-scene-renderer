@@ -1297,18 +1297,25 @@ void VideoTextureCache::PublishRuntimeStates(
         auto& entry = *entry_ptr;
 
         if (entry.pipeline != nullptr) {
-            gint64 position = -1;
-            if (gst_element_query_position(entry.pipeline, GST_FORMAT_TIME, &position) &&
-                position >= 0) {
-                entry.current_time =
-                    static_cast<double>(position) / static_cast<double>(GST_SECOND);
-            }
             if (entry.duration <= 0.0) {
                 gint64 duration = -1;
                 if (gst_element_query_duration(entry.pipeline, GST_FORMAT_TIME, &duration) &&
                     duration >= 0) {
                     entry.duration =
                         static_cast<double>(duration) / static_cast<double>(GST_SECOND);
+                }
+            }
+            // The pipeline clock can run past EOS before the render thread
+            // pauses it. Keep a completed video at its endpoint until a
+            // script seeks, replays or stops it.
+            if (entry.ended && entry.duration > 0.0) {
+                entry.current_time = entry.duration;
+            } else {
+                gint64 position = -1;
+                if (gst_element_query_position(entry.pipeline, GST_FORMAT_TIME, &position) &&
+                    position >= 0) {
+                    entry.current_time =
+                        static_cast<double>(position) / static_cast<double>(GST_SECOND);
                 }
             }
         }
