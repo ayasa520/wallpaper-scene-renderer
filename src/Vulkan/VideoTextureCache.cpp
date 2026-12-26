@@ -56,6 +56,12 @@ constexpr char kYuv420ToRgbaCudaPtx[] = R"ptx(
     .param .u32 y_pitch_param,
     .param .u32 uv_pitch_param,
     .param .u32 rgba_pitch_param,
+    .param .s32 y_offset_param,
+    .param .s32 y_scale_param,
+    .param .s32 r_v_param,
+    .param .s32 g_u_param,
+    .param .s32 g_v_param,
+    .param .s32 b_u_param,
     .param .u32 sample_bytes_param
 )
 {
@@ -72,6 +78,12 @@ constexpr char kYuv420ToRgbaCudaPtx[] = R"ptx(
     ld.param.u32 %r4, [uv_pitch_param];
     ld.param.u32 %r5, [rgba_pitch_param];
     ld.param.u32 %r6, [sample_bytes_param];
+    ld.param.s32 %r55, [y_offset_param];
+    ld.param.s32 %r56, [y_scale_param];
+    ld.param.s32 %r57, [r_v_param];
+    ld.param.s32 %r58, [g_u_param];
+    ld.param.s32 %r59, [g_v_param];
+    ld.param.s32 %r60, [b_u_param];
     cvt.u64.u32 %rd4, %r6;
 
     mov.u32 %r10, %ctaid.x;
@@ -105,30 +117,30 @@ constexpr char kYuv420ToRgbaCudaPtx[] = R"ptx(
     add.u64 %rd12, %rd11, %rd4;
     ld.global.u8 %r36, [%rd12];
 
-    sub.s32 %r37, %r31, 16;
+    sub.s32 %r37, %r31, %r55;
     max.s32 %r37, %r37, 0;
     sub.s32 %r38, %r35, 128;
     sub.s32 %r39, %r36, 128;
 
-    mul.lo.s32 %r40, %r37, 298;
+    mul.lo.s32 %r40, %r37, %r56;
 
-    mul.lo.s32 %r41, %r39, 459;
+    mul.lo.s32 %r41, %r39, %r57;
     add.s32 %r41, %r41, %r40;
     add.s32 %r41, %r41, 128;
     shr.s32 %r41, %r41, 8;
     max.s32 %r41, %r41, 0;
     min.s32 %r41, %r41, 255;
 
-    mul.lo.s32 %r42, %r38, 55;
+    mul.lo.s32 %r42, %r38, %r58;
     sub.s32 %r42, %r40, %r42;
-    mul.lo.s32 %r43, %r39, 136;
+    mul.lo.s32 %r43, %r39, %r59;
     sub.s32 %r42, %r42, %r43;
     add.s32 %r42, %r42, 128;
     shr.s32 %r42, %r42, 8;
     max.s32 %r42, %r42, 0;
     min.s32 %r42, %r42, 255;
 
-    mul.lo.s32 %r44, %r38, 541;
+    mul.lo.s32 %r44, %r38, %r60;
     add.s32 %r44, %r44, %r40;
     add.s32 %r44, %r44, 128;
     shr.s32 %r44, %r44, 8;
@@ -820,6 +832,7 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
         int width = static_cast<int>(copy_width);
         int height = static_cast<int>(copy_height);
         int rgba_pitch = static_cast<int>(entry.width) * 4;
+        auto color = entry.format.yuv();
         void* params[] {
             &source.y,
             &source.uv,
@@ -829,6 +842,12 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
             &source.y_pitch,
             &source.uv_pitch,
             &rgba_pitch,
+            &color.y_offset,
+            &color.y_scale,
+            &color.r_v,
+            &color.g_u,
+            &color.g_v,
+            &color.b_u,
             &source.sample_bytes,
         };
 

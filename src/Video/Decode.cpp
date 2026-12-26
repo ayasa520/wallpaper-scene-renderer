@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 
@@ -237,6 +238,36 @@ GstElement* CreatePipeline(const Source& source, const DecodePlan& plan) {
     return g_steal_pointer(&pipeline);
 }
 
+static YuvConversion YuvForFormat(const GstVideoInfo& info) {
+    auto matrix = info.colorimetry.matrix;
+    double kr, kb;
+    if (!gst_video_color_matrix_get_Kr_Kb(matrix, &kr, &kb)) {
+        matrix = GST_VIDEO_INFO_HEIGHT(&info) > 576 ? GST_VIDEO_COLOR_MATRIX_BT709
+                                                    : GST_VIDEO_COLOR_MATRIX_BT601;
+        gst_video_color_matrix_get_Kr_Kb(matrix, &kr, &kb);
+    }
+    const double kg = 1.0 - kr - kb;
+    const bool full = info.colorimetry.range == GST_VIDEO_COLOR_RANGE_0_255;
+    const double chroma = full ? 1.0 : 255.0 / 224.0;
+    const auto fixed = [](double v) { return static_cast<int32_t>(std::lround(v * 256.0)); };
+
+    // A co-sited chroma sample sits on an even luma sample. Otherwise its
+    // centre lies half a luma pixel further along the corresponding axis.
+    const auto site = info.chroma_site == GST_VIDEO_CHROMA_SITE_UNKNOWN
+        ? GST_VIDEO_CHROMA_SITE_MPEG2 : info.chroma_site;
+    return {
+        .y_offset = full ? 0 : 16,
+        .y_scale = fixed(full ? 1.0 : 255.0 / 219.0),
+        .r_v = fixed(2 * (1 - kr) * chroma),
+        .g_u = fixed(2 * kb * (1 - kb) / kg * chroma),
+        .g_v = fixed(2 * kr * (1 - kr) / kg * chroma),
+        .b_u = fixed(2 * (1 - kb) * chroma),
+        .chroma_off_x_fp = (site & GST_VIDEO_CHROMA_SITE_H_COSITED) ? 0u : 1u << 15,
+        .chroma_off_y_fp = (site & GST_VIDEO_CHROMA_SITE_V_COSITED) ? 0u : 1u << 15,
+        .matrix = matrix,
+    };
+}
+
 void FrameFormat::reset() {
     g_clear_pointer(&converter_, gst_video_converter_free);
     gst_clear_caps(&caps_);
@@ -263,6 +294,7 @@ bool FrameFormat::update(GstCaps* caps) {
     drm_modifier_ = modifier;
     gst_caps_replace(&caps_, caps);
     input_ = input;
+    if (GST_VIDEO_INFO_IS_YUV(&input_)) yuv_ = YuvForFormat(input_);
     g_clear_pointer(&converter_, gst_video_converter_free);
     return true;
 }

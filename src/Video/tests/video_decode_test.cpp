@@ -43,6 +43,25 @@ void SelectSoftware() {
     g_assert_cmpuint(count, ==, plan.decoders.size());
 }
 
+void UpdateYuvConversion() {
+    FrameFormat format;
+    g_autoptr(GstCaps) sd = gst_caps_from_string(
+        "video/x-raw,format=NV12,width=720,height=480,colorimetry=bt601");
+    g_assert_true(format.update(sd));
+    g_assert_cmpint(format.yuv().y_offset, ==, 16);
+    g_assert_cmpint(format.yuv().r_v, ==, 409);
+
+    GstVideoInfo hd;
+    gst_video_info_set_format(&hd, GST_VIDEO_FORMAT_P010_10LE, 1920, 1080);
+    hd.colorimetry.matrix = GST_VIDEO_COLOR_MATRIX_BT709;
+    hd.colorimetry.range = GST_VIDEO_COLOR_RANGE_0_255;
+    g_autoptr(GstCaps) full = gst_video_info_to_caps(&hd);
+    g_assert_true(format.update(full));
+    g_assert_cmpint(format.yuv().y_offset, ==, 0);
+    g_assert_cmpint(format.yuv().y_scale, ==, 256);
+    g_assert_cmpint(format.yuv().r_v, ==, 403);
+}
+
 void ConvertPaddedFrame() {
     FrameFormat format;
     g_autoptr(GstCaps) caps = gst_caps_from_string(
@@ -133,6 +152,7 @@ int main(int argc, char** argv) {
     gst_init(&argc, &argv);
     g_test_init(&argc, &argv, nullptr);
     g_test_add_func("/video/software-selection", SelectSoftware);
+    g_test_add_func("/video/yuv-conversion", UpdateYuvConversion);
     g_test_add_func("/video/padded-frame", ConvertPaddedFrame);
 #if GST_CHECK_VERSION(1, 24, 0)
     g_test_add_func("/video/dmabuf-layout", ImportDmaBufLayout);

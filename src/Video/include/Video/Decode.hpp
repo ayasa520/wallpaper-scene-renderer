@@ -53,6 +53,14 @@ DecodePlan SelectDecoders(const GstCaps* input, const Device& device);
 // to "demux" and install callbacks on "sink" before preroll.
 GstElement* CreatePipeline(const Source& source, const DecodePlan& plan);
 
+// Both GPU conversion kernels read eight significant bits per YUV sample.
+// The matrix uses 8.8 fixed point and the chroma offsets are in 16.16 luma units.
+struct YuvConversion {
+    int32_t y_offset, y_scale, r_v, g_u, g_v, b_u;
+    uint32_t chroma_off_x_fp, chroma_off_y_fp;
+    GstVideoColorMatrix matrix;
+};
+
 // A decoder may renegotiate mid-stream. Holding the current caps makes
 // identity comparison safe and avoids parsing caps for every GPU frame.
 class FrameFormat {
@@ -65,6 +73,7 @@ public:
     void reset();
     bool update(GstCaps* caps);
     const GstVideoInfo& info() const { return input_; }
+    const YuvConversion& yuv() const { return yuv_; }
 
     struct Rect {
         int x, y, width, height;
@@ -88,6 +97,7 @@ private:
     uint64_t drm_modifier_ {};
     GstCaps* caps_ {};
     GstVideoInfo input_ {};
+    YuvConversion yuv_ {};
     GstVideoInfo output_ {};
     GstVideoConverter* converter_ {};
     Target target_ {};
