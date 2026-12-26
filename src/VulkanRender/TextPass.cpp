@@ -20,6 +20,8 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
+#include <optional>
 
 using namespace wallpaper::vulkan;
 
@@ -125,7 +127,7 @@ std::optional<TextVertexInputLayout> ResolveTextVertexInputLayout(
 }
 
 std::optional<PreparedTextShaders> CompileTextShaders() {
-    static const char* kVertexSource = R"(
+    static constexpr char kVertexSource[] = R"(
 [[vk::binding(0, 0)]] cbuffer TextUniformBlock {
     column_major float4x4 g_ModelViewProjectionMatrix;
     float4 g_Color4;
@@ -154,7 +156,7 @@ VSOutput main_vs(VSInput input) {
 }
 )";
 
-    static const char* kFragmentSource = R"(
+    static constexpr char kFragmentSource[] = R"(
 [[vk::combinedImageSampler]][[vk::binding(1, 0)]] Texture2D<float4> g_Texture0;
 [[vk::combinedImageSampler]][[vk::binding(1, 0)]] SamplerState g_Texture0_ww_sampler;
 
@@ -203,6 +205,18 @@ float4 main_ps(PSInput input) : SV_Target0 {
         return std::nullopt;
     }
     return prepared;
+}
+
+const PreparedTextShaders* GetTextShaders() {
+    // The embedded sources, entry points and Vulkan target are fixed for this renderer build.
+    // Share only immutable SPIR-V across warmup and preparation. Each pipeline still gets its
+    // own stage copies and the requesting device's render pass, layout and raster state.
+    static std::mutex mutex;
+    static std::optional<PreparedTextShaders> compiled;
+    const std::lock_guard lock(mutex);
+    // A transient compiler failure leaves the next request free to retry.
+    if (!compiled) compiled = CompileTextShaders();
+    return compiled ? &*compiled : nullptr;
 }
 
 bool BindTextPassOutput(wallpaper::Scene& scene, const Device& device, TextPass::Desc& desc) {
@@ -281,8 +295,8 @@ bool CreateTextPipelinesForPrimitive(const Device&                         devic
                                     std::string                           debug_name,
                                     PipelineParameters&                   glyph_pipeline,
                                     PipelineParameters&                   background_pipeline) {
-    const auto compiled_shaders = CompileTextShaders();
-    if (!compiled_shaders.has_value()) return false;
+    const auto* compiled_shaders = GetTextShaders();
+    if (!compiled_shaders) return false;
 
     constexpr std::array descriptors {
         VkDescriptorSetLayoutBinding {
