@@ -1,4 +1,5 @@
 #include "Diagnostics.h"
+#include "AssetComparison.h"
 
 #include <charconv>
 #include <cstdlib>
@@ -86,6 +87,38 @@ const Settings& Options() {
         return result;
     }();
     return settings;
+}
+
+bool PreferSharedAssets() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("WESCENE_LOCKSTEP_ASSETS");
+        return Options().lockstep && value && std::string_view(value) == "shared";
+    }();
+    return enabled;
+}
+
+bool IgnoreSharedAssets() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("WESCENE_LOCKSTEP_ASSETS");
+        return Options().lockstep && value && std::string_view(value) == "none";
+    }();
+    return enabled;
+}
+
+bool HoldVideoPreroll() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("WESCENE_LOCKSTEP_VIDEO");
+        return Options().lockstep && value && std::string_view(value) == "preroll";
+    }();
+    return enabled;
+}
+
+bool TraceSharedAssets() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("WESCENE_TRACE_SHARED_ASSETS");
+        return Options().lockstep && value && std::string_view(value) == "1";
+    }();
+    return enabled;
 }
 
 } // namespace wallpaper::diagnostics

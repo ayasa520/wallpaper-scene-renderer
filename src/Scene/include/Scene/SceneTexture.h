@@ -37,6 +37,7 @@ struct SceneTexture {
     // material binding decisions need the same channel-layout metadata that WPSceneParser already
     // reads from the .tex header; storing it here avoids re-parsing images on the render thread.
     TextureFormat   format { TextureFormat::RGBA8 };
+    u8              shaderComponents { 0 };
     bool            isVideo { false };
     bool            isSprite { false };
     i32             width { 0 };

@@ -56,62 +56,31 @@ void Scene::SetSystemTextureBinding(const std::string& name, const std::string& 
 
 std::shared_ptr<const std::optional<std::string>> Scene::RegisterUserTextureBinding(
     std::string property, std::string authored_key, std::optional<std::string> selected_key,
-    TextureKeyResolver resolve) {
+    TextureKeyResolver resolve, bool has_authored_input) {
     auto selection = std::make_shared<std::optional<std::string>>(std::move(selected_key));
     m_user_texture_bindings.push_back({ std::move(property), std::move(authored_key),
-                                       selection, std::move(resolve) });
+                                       selection, std::move(resolve), has_authored_input });
     return selection;
 }
 
-void Scene::RefreshUserTextureBindings() {
-    std::optional<LayerResidencyResources> previous;
-    for (auto it = m_user_texture_bindings.begin(); it != m_user_texture_bindings.end();) {
-        const auto selection = it->selection.lock();
-        if (!selection) {
-            it = m_user_texture_bindings.erase(it);
-            continue;
-        }
-        const auto* property = LookupUserPropertyString(&userProperties, it->property);
-        std::optional<std::string> next;
-        if (property != nullptr && !property->empty()) next = it->resolve(*this, *property);
-        if (next != *selection) {
-            // Snapshot once before the first changed binding. Material copies share selection
-            // handles, and system inputs have lower precedence than user overrides, so the old
-            // resolved material slots are the ownership source for the entire property batch.
-            if (!previous) previous = CollectRetainedResidencyResources(*this);
-            // Resolve metadata before publishing the selected key. The next source refresh and
-            // graph build must see one coherent image, sampler and extent even when this texture
-            // has never been used in the scene. Empty resets retain each material's own input;
-            // they must not reuse the nondefault selection that happened to be active at load.
-            const auto& key = next ? *next : it->authoredKey;
-            const bool register_texture = !key.empty() && !IsSpecTex(key) &&
-                !renderTargets.contains(key) && !textures.contains(key);
-            if (register_texture) {
-                RegisterTextureFromHeader(key, imageParser->ParseHeader(key));
-            }
-            LOG_INFO("SceneUserTextureChange: property='%s' authored='%s' previous='%s' "
-                     "current='%s' override=%s registered=%s",
-                     it->property.c_str(), it->authoredKey.c_str(),
-                     selection->has_value() ? (**selection).c_str() : it->authoredKey.c_str(),
-                     key.c_str(), next ? "true" : "false", register_texture ? "true" : "false");
-            *selection = std::move(next);
-            // A material selection changes the graph's imported or named-target read, not just
-            // its pixels. Diff the resident graph after all property writes, while keeping the
-            // material, script instances and retained image-source resource policy unchanged.
-            MarkRenderGraphTopologyDirty();
-        }
-        ++it;
+namespace
+{
+u8 ShaderComponents(const ImageHeader& header) {
+    if (!header.extraHeader.contains("compo1")) return 0;
+    u8 mask = 1;
+    for (auto name : { "compo1", "compo2", "compo3", "compo4" }) {
+        const auto it = header.extraHeader.find(name);
+        mask = static_cast<u8>((mask << 1) | (it != header.extraHeader.end() && it->second.val));
     }
-    if (previous) QueueReplacedImportedTextures(*this, *previous);
+    return mask;
 }
 
-void Scene::RegisterTextureFromHeader(const std::string& name, const ImageHeader& header) {
-    if (textures.contains(name)) return;
-
+SceneTexture MakeSceneTexture(const std::string& name, const ImageHeader& header) {
     SceneTexture texture;
     texture.sample    = header.sample;
     texture.url       = name;
     texture.format    = header.format;
+    texture.shaderComponents = ShaderComponents(header);
     texture.isVideo   = header.isVideoTexture;
     texture.width     = header.width;
     texture.height    = header.height;
@@ -124,7 +93,138 @@ void Scene::RegisterTextureFromHeader(const std::string& name, const ImageHeader
         texture.spriteAnim = header.spriteAnim;
         texture.spritePlayback = std::make_shared<SpritePlayback>(header.spriteAnim);
     }
-    textures.emplace(name, std::move(texture));
+    return texture;
+}
+} // namespace
+
+void Scene::RegisterTextureFromHeader(const std::string& name, const ImageHeader& header) {
+    if (header.count <= 0 || textures.contains(name)) return;
+    textures.emplace(name, MakeSceneTexture(name, header));
+}
+
+Scene::UserTextureUpdate Scene::RefreshUserTextureBindings(UserPropertyMap& requested) {
+    struct Update {
+        const UserTextureBinding& binding;
+        std::shared_ptr<std::optional<std::string>> selection;
+        std::optional<std::string> next;
+
+        const std::string& key() const { return next ? *next : binding.authoredKey; }
+    };
+    std::erase_if(m_user_texture_bindings, [](const auto& b) { return b.selection.expired(); });
+    std::vector<Update> updates;
+    for (const auto& binding : m_user_texture_bindings) {
+        auto selection = binding.selection.lock();
+        if (!selection) continue;
+        const auto* property = LookupUserPropertyString(&requested, binding.property);
+        std::optional<std::string> next;
+        if (property && !property->empty()) next = binding.resolve(*this, *property);
+        if (next != *selection)
+            updates.push_back({ binding, std::move(selection), std::move(next) });
+    }
+    if (updates.empty()) return {};
+
+    // A single setting can feed several slots. In particular, clearing it can restore
+    // different authored files in each slot. Validate all those files before publishing
+    // any of the new keys. Other properties in the same message remain independent.
+    const auto previous = CollectRetainedResidencyResources(*this);
+    struct Candidate {
+        ImageHeader header;
+        std::shared_ptr<Image> image;
+        std::chrono::steady_clock::time_point started;
+        bool ready() const { return header.count > 0 && (header.isVideoTexture || image); }
+    };
+    std::unordered_map<std::string, Candidate> candidates;
+    std::unordered_set<std::string> rejected;
+    for (const auto& update : updates) {
+        const auto& key = update.key();
+        if (key.empty() || IsSpecTex(key) || renderTargets.contains(key)) continue;
+        // A retained consumer already owns a live texture and its playback timeline.
+        // A metadata entry alone can outlive GPU retirement and needs revalidation.
+        if (textures.contains(key) && (previous.static_textures.contains(key) ||
+                                       previous.video_textures.contains(key))) continue;
+        auto [it, inserted] = candidates.try_emplace(key);
+        auto& candidate = it->second;
+        if (inserted && imageParser) {
+            candidate.started = std::chrono::steady_clock::now();
+            candidate.header = imageParser->ParseHeader(key, ImageRead::Probe);
+            if (candidate.header.count > 0 && !candidate.header.isVideoTexture)
+                candidate.image = imageParser->Parse(key, ImageRead::Probe);
+        }
+        if (!candidate.ready() && rejected.insert(update.binding.property).second) {
+            LOG_ERROR("SceneUserTextureChange: cannot load '%s' for property '%s'",
+                      key.c_str(), update.binding.property.c_str());
+        }
+    }
+
+    // Scripts must see the value that is actually displayed. The producer can resubmit
+    // the original request after a file becomes readable, without polling each frame.
+    for (const auto& property : rejected) {
+        auto old = userProperties.find(property);
+        if (old != userProperties.end()) requested.insert_or_assign(property, old->second);
+        else requested.erase(property);
+    }
+    // A fallback declared by the shader does not enable an optional sampler.
+    // Adding an explicit file can change the program even if the selected
+    // file and that fallback have the very same texture key. Other live swaps
+    // can reuse the program as long as its channel and sprite inputs agree.
+    for (const auto& update : updates) {
+        const auto& binding = update.binding;
+        if (rejected.contains(binding.property)) continue;
+        const auto& current = *update.selection;
+        if (!binding.hasAuthoredInput && current.has_value() != update.next.has_value())
+            return { rejected.empty(), true };
+        const auto& from = current ? *current : binding.authoredKey;
+        const auto& to = update.key();
+        if (from == to) continue;
+        if (from.empty() || to.empty() || IsSpecTex(from) || IsSpecTex(to) ||
+            renderTargets.contains(from) || renderTargets.contains(to))
+            return { rejected.empty(), true };
+        const auto before = textures.find(from);
+        if (before == textures.end()) continue;
+        const auto& old = before->second;
+        if (const auto fresh = candidates.find(to); fresh != candidates.end()) {
+            const auto& header = fresh->second.header;
+            if (old.isSprite || header.isSprite || old.format != header.format ||
+                old.shaderComponents != ShaderComponents(header))
+                return { rejected.empty(), true };
+        } else if (const auto retained = textures.find(to); retained != textures.end()) {
+            const auto& next = retained->second;
+            if (old.isSprite || next.isSprite || old.format != next.format ||
+                old.shaderComponents != next.shaderComponents)
+                return { rejected.empty(), true };
+        }
+    }
+
+    bool changed = false;
+    for (auto& update : updates) {
+        const auto& binding = update.binding;
+        if (rejected.contains(binding.property)) continue;
+        const auto& key = update.key();
+        auto candidate = candidates.extract(key);
+        if (candidate) {
+            auto& ready = candidate.mapped();
+            DropParsedImageCache(key);
+            textures.insert_or_assign(key, MakeSceneTexture(key, ready.header));
+            if (ready.image) {
+                std::lock_guard lock(m_parsed_image_mutex);
+                CacheParsedImageResultLocked(key, std::move(ready.image), ready.started,
+                                             "SceneUserTexturePrepared", "SceneUserTextureFailed");
+            }
+        }
+        auto& selection = *update.selection;
+        LOG_INFO("SceneUserTextureChange: property='%s' authored='%s' previous='%s' "
+                 "current='%s' override=%s registered=%s",
+                 binding.property.c_str(), binding.authoredKey.c_str(),
+                 selection ? selection->c_str() : binding.authoredKey.c_str(),
+                 key.c_str(), update.next ? "true" : "false", candidate ? "true" : "false");
+        selection = std::move(update.next);
+        changed = true;
+    }
+    if (changed) {
+        MarkRenderGraphTopologyDirty();
+        QueueReplacedImportedTextures(*this, previous);
+    }
+    return { rejected.empty(), false };
 }
 
 void Scene::AdvanceSpriteAnimations() {
@@ -274,6 +374,8 @@ void ApplyLayerVisibilityRecursive(Scene& scene, int32_t layer_id, std::unordere
     if (layer_id == 0 || !visited.insert(layer_id).second) return;
 
     const bool effective_visible = scene.IsLayerVisible(layer_id);
+    if (effective_visible && scene.deferredTextLayerIds.contains(layer_id))
+        scene.deferredTextVisibilityDirty = true;
 
     for (auto* node : scene.GetLayerRuntimeNodes(layer_id)) {
         if (node != nullptr) {
@@ -369,8 +471,7 @@ void ApplyCameraProjectionState(Scene& scene,
         camera.SetFov(fov);
     } else {
         const double safe_zoom = SanitizeCameraZoom(zoom, layer_id);
-        camera.SetWidth(std::max(1.0, static_cast<double>(scene.ortho[0]) / safe_zoom));
-        camera.SetHeight(std::max(1.0, static_cast<double>(scene.ortho[1]) / safe_zoom));
+        camera.SetCanvasFrame(scene.ortho[0], scene.ortho[1], safe_zoom);
     }
 
     camera.Update();
@@ -714,6 +815,7 @@ void Scene::DestroySceneObject(int32_t layer_id) {
             layerNodeIndex.erase(index_it);
         }
     }
+    deferredTextLayerIds.erase(layer_id);
     sceneObjects.erase(it);
     modelData.Prune();
 }

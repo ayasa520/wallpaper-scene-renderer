@@ -48,6 +48,10 @@ struct SceneImageLayerRuntimeState {
     // Source selection and destination blending read this same value after script writes; they
     // must not retain separate parse-time copies of copybackground.
     bool                 copy_background { true };
+    // Keep layer controls readable even when the selected image program has
+    // separate material opacity and brightness, or no active tint uniform.
+    float                alpha { 1.0f };
+    float                brightness { 1.0f };
 };
 
 // These are owner properties, not material controls. A shape retains them even without a source

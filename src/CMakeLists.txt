@@ -105,6 +105,7 @@ target_include_directories(${PROJECT_NAME}
                                    ${PANGOFT2_INCLUDE_DIRS}
                                    ${FONTCONFIG_INCLUDE_DIRS}
                                    ${FREETYPE2_INCLUDE_DIRS})
+add_subdirectory(BuiltinShaders)
 target_compile_options(${PROJECT_NAME}
                        PRIVATE ${PANGOCAIRO_CFLAGS_OTHER}
                                ${PANGOFT2_CFLAGS_OTHER}

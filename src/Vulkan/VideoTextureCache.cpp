@@ -6,6 +6,7 @@
 #include "TextureCache.hpp"
 #include "Util.hpp"
 #include "Utils/Logging.h"
+#include "Utils/AssetComparison.h"
 #ifdef WP_VIDEO_HAS_CUDA
 #include "Video/CudaVulkanBuffer.hpp"
 #endif
@@ -431,7 +432,7 @@ struct VideoTextureCache::Entry {
 };
 
 VideoTextureCache::VideoTextureCache(const Device& device, std::string_view render_node)
-    : m_device(device) {
+    : m_device(device), m_globally_paused(diagnostics::HoldVideoPreroll()) {
     if (!render_node.empty()) m_render_node.emplace(render_node);
 }
 
@@ -467,6 +468,11 @@ bool VideoTextureCache::startPipeline(Entry& entry) {
                  decoder.factory.c_str(), decoder.name());
         if (preroll(entry)) return true;
         LOG_ERROR("video texture '%s': failed to start %s", entry.key.c_str(), decoder.factory.c_str());
+        // A route can fail after accepting a sample. Its staging resources
+        // cannot be consumed with the transfer mode of another decoder.
+        entry.upload_pending = false;
+        entry.va_imported_image.reset();
+        gst_clear_buffer(&entry.va_source);
         entry.stopPipeline();
     } while (entry.plan.advance());
     entry.pipeline_failed = true;
@@ -588,6 +594,7 @@ bool VideoTextureCache::loopPipeline(Entry& entry) {
 }
 
 bool VideoTextureCache::applyPipelinePlaybackState(Entry& entry) {
+    if (entry.pipeline_failed) return false;
     if (entry.pipeline == nullptr || entry.stopped) return true;
 
     const auto target_state =
@@ -605,15 +612,10 @@ bool VideoTextureCache::applyPipelinePlaybackState(Entry& entry) {
 }
 
 bool VideoTextureCache::setPaused(Entry& entry, bool paused) {
-    if (! paused && entry.pipeline == nullptr) {
-        return startPipeline(entry);
-    }
+    // The persistent pause map is read every frame. Starting a stopped
+    // decoder belongs to the one-shot play command, including retries.
+    if (entry.pipeline_failed || !entry.pipeline) return false;
     if (entry.paused == paused) return true;
-    if (entry.pipeline == nullptr) {
-        entry.paused = paused;
-        entry.stopped = false;
-        return true;
-    }
 
     entry.paused = paused;
     entry.stopped = false;
@@ -655,7 +657,7 @@ bool VideoTextureCache::setPlaybackRate(Entry& entry, double rate) {
     const double normalized_rate = std::max(0.0, rate);
     entry.rate = normalized_rate;
     const bool should_pause_for_rate = normalized_rate <= 0.000001;
-    if (entry.pipeline == nullptr || entry.stopped) {
+    if (entry.pipeline == nullptr || entry.stopped || entry.pipeline_failed) {
         entry.rate_paused = should_pause_for_rate;
         return true;
     }
@@ -692,7 +694,7 @@ bool VideoTextureCache::setPlaybackRate(Entry& entry, double rate) {
 }
 
 bool VideoTextureCache::seekTo(Entry& entry, double seconds) {
-    if (entry.pipeline == nullptr) return false;
+    if (entry.pipeline == nullptr || entry.pipeline_failed) return false;
 
     const double clamped_seconds = std::max(0.0, seconds);
     const auto   target_time =
@@ -889,12 +891,13 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
     auto source = parser ? parser->OpenVideo(key) : VideoPayload {};
     if (!source.read) {
         LOG_ERROR("video texture '%s' is missing embedded payload", key.c_str());
+        m_unavailable.insert(key);
         return {};
     }
 
     auto entry = std::make_unique<Entry>();
     entry->key = key;
-    entry->source = video::Stream { source.size, std::move(source.read) };
+    entry->source = video::Stream { source.size, std::move(source.read), source.matroska };
     entry->width = static_cast<uint32_t>(std::max(
         1, texture.mapWidth > 0 ? texture.mapWidth
                                 : (texture.width > 0 ? texture.width : source.width)));
@@ -915,6 +918,7 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
     if (!entry->plan) {
         LOG_ERROR("video texture '%s': no decoder for %s on %s", entry->key.c_str(),
                   entry->plan.codec.c_str(), device.render_node);
+        m_unavailable.insert(key);
         return {};
     }
 
@@ -932,6 +936,7 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
         entry->image = std::move(opt.value());
     } else {
         LOG_ERROR("create video texture image for '%s' failed", entry->key.c_str());
+        m_unavailable.insert(key);
         return {};
     }
 
@@ -940,11 +945,13 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
         entry->stopped = true;
     } else {
         if (!startPipeline(*entry)) {
+            m_unavailable.insert(key);
             return {};
         }
         if (initial_state == VideoTexturePlaybackState::Paused) setPaused(*entry, true);
     }
 
+    m_unavailable.erase(key);
     m_entries.emplace_back(std::move(entry));
     ImageSlotsRef ref;
     ref.slots.push_back(ImageParameters(m_entries.back()->image));
@@ -982,12 +989,20 @@ void VideoTextureCache::ApplyPlayRequests(std::unordered_set<std::string>& keys)
     for (auto it = keys.begin(); it != keys.end();) {
         auto* entry = find(*it);
         if (entry == nullptr) {
-            ++it;
+            if (m_unavailable.contains(*it)) it = keys.erase(it);
+            else ++it;
             continue;
         }
-        // Pause/stop state has already been applied. Rewind only a naturally completed decoder;
-        // play() on an active or paused video must preserve its current playback position.
-        if (entry->ended) {
+        if (!entry->pipeline || entry->pipeline_failed) {
+            // Retry the entire candidate list once per explicit play. A
+            // failed fallback may have left the plan on its last decoder.
+            if (entry->pipeline_failed) entry->plan.index = 0;
+            if (startPipeline(*entry)) {
+                entry->current_time = 0.0;
+                (void)setPlaybackRate(*entry, entry->rate);
+            }
+        } else if (entry->ended) {
+            // A paused or active decoder keeps its position.
             entry->ended = false;
             if (loopPipeline(*entry)) entry->current_time = 0.0;
         }
@@ -996,6 +1011,9 @@ void VideoTextureCache::ApplyPlayRequests(std::unordered_set<std::string>& keys)
 }
 
 void VideoTextureCache::SetGlobalPaused(bool paused) {
+    // Lockstep advances the scene clock independently of the media clock.
+    // Hold the same decoded sample on both sides of a material comparison.
+    if (diagnostics::HoldVideoPreroll()) return;
     if (m_globally_paused == paused) return;
     m_globally_paused = paused;
 
@@ -1063,7 +1081,11 @@ void VideoTextureCache::Poll() {
             gst_message_unref(message);
         }
 
-        if (reached_end && !entry.pipeline_failed) {
+        if (entry.pipeline_failed) {
+            entry.stopPipeline();
+            continue;
+        }
+        if (reached_end) {
             // A repeated EOS with no decoded sample after a loop seek is recovery of the same
             // completion, not another playback cycle. Preserve the existing bounded recovery and
             // publish each real completion once, independently of whether a script registered.
@@ -1109,14 +1131,17 @@ void VideoTextureCache::pullLatestSample(Entry& entry) {
 
 void VideoTextureCache::PublishRuntimeStates(VideoTextureRuntimeStates& states) {
     if (states.empty()) return;
-    for (auto& [key, state] : states) state.reset();
+    for (auto& [key, state] : states) {
+        if (m_unavailable.contains(key)) state.emplace();
+        else state.reset();
+    }
 
     for (const auto& entry_ptr : m_entries) {
         auto& entry = *entry_ptr;
         auto it = states.find(entry.key);
         if (it == states.end()) continue;
 
-        if (entry.pipeline != nullptr) {
+        if (entry.pipeline != nullptr && !entry.pipeline_failed) {
             if (entry.duration <= 0.0) {
                 gint64 duration = -1;
                 if (gst_element_query_duration(entry.pipeline, GST_FORMAT_TIME, &duration) &&
@@ -1144,7 +1169,7 @@ void VideoTextureCache::PublishRuntimeStates(VideoTextureRuntimeStates& states) 
             .currentTime = entry.current_time,
             .duration = entry.duration,
             .rate = entry.rate,
-            .isPlaying = entry.pipeline && !entry.paused && !entry.ended &&
+            .isPlaying = entry.pipeline && !entry.pipeline_failed && !entry.paused && !entry.ended &&
                 !entry.rate_paused && !entry.stopped && !m_globally_paused,
             .completionSerial = entry.completion_serial,
         };
@@ -1294,9 +1319,11 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
 
 void VideoTextureCache::Clear() {
     m_entries.clear();
+    m_unavailable.clear();
 }
 
 bool VideoTextureCache::Release(std::string_view key) {
+    m_unavailable.erase(std::string(key));
     const auto iter =
         std::find_if(m_entries.begin(), m_entries.end(), [key](const auto& entry) {
             return entry != nullptr && entry->key == key;

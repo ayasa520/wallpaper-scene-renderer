@@ -1,6 +1,7 @@
 #include "SceneCamera.h"
 #include "SceneNode.h"
 #include "Utils/Logging.h"
+#include <algorithm>
 #include <iostream>
 #include "Utils/Eigen.h"
 
@@ -75,8 +76,30 @@ void SceneCamera::CalculateViewProjectionMatrix() {
 		double bottom = m_hasExplicitOrthoRect ? m_orthoBottom : -m_height/2.0f;
 		double up = m_hasExplicitOrthoRect ? m_orthoTop : m_height/2.0f;
 		m_projectionMat = Ortho(left, right, bottom, up, m_nearClip, m_farClip);
+		if (m_canvasScale.x() > 0.0f) {
+			m_projectionMat(0, 0) = m_canvasScale.x();
+			m_projectionMat(1, 1) = m_canvasScale.y();
+			m_viewProjectionMat =
+				(m_projectionMat.cast<float>() * m_viewMat.cast<float>()).cast<double>();
+			return;
+		}
 	}
 	m_viewProjectionMat = m_projectionMat * m_viewMat;
+}
+
+void SceneCamera::SetCanvasFrame(double width, double height, double zoom) {
+	// Layout and picking use the visible extent. Rasterization applies zoom
+	// to the unzoomed projection scale at uniform precision. Reconstructing
+	// that scale from the visible extent shifts subpixel samples near edges.
+	m_width = std::max(1.0, width / zoom);
+	m_height = std::max(1.0, height / zoom);
+	m_aspect = m_width / m_height;
+	m_hasExplicitOrthoRect = false;
+	auto scale = [zoom](double extent) {
+		return extent > zoom ? (2.0f / static_cast<float>(extent)) * static_cast<float>(zoom)
+		                     : 2.0f;
+	};
+	m_canvasScale = Vector2f(scale(width), scale(height));
 }
 
 void SceneCamera::SetOrthographicViewRect(double left, double right, double bottom, double top) {
@@ -97,6 +120,7 @@ void SceneCamera::SetOrthographicViewRect(double left, double right, double bott
 	m_height = top - bottom;
 	m_aspect = m_height > 0.0 ? m_width / m_height : 1.0;
 	m_hasExplicitOrthoRect = true;
+	m_canvasScale.setZero();
 	Update();
 }
 

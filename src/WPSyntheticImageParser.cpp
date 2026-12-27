@@ -26,22 +26,39 @@ size_t EstimateImageBytes(const std::shared_ptr<Image>& image) {
 
 WPSyntheticImageParser::~WPSyntheticImageParser() = default;
 
-std::shared_ptr<Image> WPSyntheticImageParser::Parse(const std::string& name) {
+std::shared_ptr<Image> WPSyntheticImageParser::Parse(const std::string& name, ImageRead mode) {
     {
         std::lock_guard lock(m_mutex);
         if (const auto it = m_images.find(name); it != m_images.end()) return it->second;
     }
-    return m_fallback ? m_fallback->Parse(name) : nullptr;
+    return m_fallback ? m_fallback->Parse(name, mode) : nullptr;
 }
 
-ImageHeader WPSyntheticImageParser::ParseHeader(const std::string& name) {
+ImageHeader WPSyntheticImageParser::ParseHeader(const std::string& name, ImageRead mode) {
+    bool cache = false;
     {
         std::lock_guard lock(m_mutex);
         if (const auto it = m_images.find(name); it != m_images.end() && it->second != nullptr) {
             return it->second->header;
         }
+        if (m_loadHeaders) {
+            if (auto it = m_loadHeaders->find(name); it != m_loadHeaders->end()) return it->second;
+            cache = true;
+        }
     }
-    return m_fallback ? m_fallback->ParseHeader(name) : ImageHeader {};
+    if (!m_fallback) return {};
+    auto header = m_fallback->ParseHeader(name, mode);
+    if (cache && header.count > 0) {
+        std::lock_guard lock(m_mutex);
+        if (m_loadHeaders) m_loadHeaders->try_emplace(name, header);
+    }
+    return header;
+}
+
+void WPSyntheticImageParser::CacheHeadersDuringLoad(bool enabled) {
+    std::lock_guard lock(m_mutex);
+    if (enabled) m_loadHeaders.emplace();
+    else m_loadHeaders.reset();
 }
 
 void WPSyntheticImageParser::RegisterImage(std::string key, std::shared_ptr<Image> image) {

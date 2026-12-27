@@ -16,21 +16,25 @@ namespace
 {
 constexpr std::string_view PKG_CACHE_DIR { "hanabi-scene/pkg-index01" };
 
+constexpr int PKG_CACHE_VERSION = 2;
+
 struct CachePkgFile {
     std::string path;
     idx         offset { 0 };
     idx         length { 0 };
 };
 
-std::string ReadSizedString(IBinaryStream& f) {
-    idx ilen = f.ReadInt32();
-    assert(ilen >= 0);
+bool ReadSizedString(IBinaryStream& file, isize end, std::string& value) {
+    if (end - file.Tell() < 4) return false;
+    const auto size = file.ReadInt32();
+    if (size <= 0 || size > end - file.Tell()) return false;
+    value.resize(static_cast<usize>(size));
+    return file.Read(value.data(), value.size()) == value.size();
+}
 
-    usize       len = (usize)ilen;
-    std::string result;
-    result.resize(len);
-    f.Read(result.data(), len);
-    return result;
+void WriteSizedString(IBinaryStreamW& file, std::string_view value) {
+    file.WriteInt32(static_cast<i32>(value.size()));
+    file.Write(value.data(), value.size());
 }
 
 template<typename T>
@@ -43,23 +47,40 @@ void WritePod(IBinaryStreamW& file, const T& value) {
     file.Write(&value, sizeof(value));
 }
 
-struct PkgFileStamp {
-    uint64_t size { 0 };
-    int64_t  mtime { 0 };
-};
+// A package stores offsets relative to the end of its directory. Cached
+// offsets are already absolute and may extend past the signed 32-bit range.
+bool ReadDirectory(IBinaryStream& input, isize end, isize package_size, bool cached,
+                   std::string& version, std::vector<CachePkgFile>& files) {
+    if (!ReadSizedString(input, end, version) || end - input.Tell() < 4) return false;
+    const auto count = input.ReadInt32();
+    const int record_size = cached ? 16 : 8;
+    if (count < 0 || count > (end - input.Tell()) / (5 + record_size)) return false;
 
-bool QueryPkgFileStamp(std::string_view pkgpath, PkgFileStamp& stamp) {
-    std::error_code         ec;
-    const std::filesystem::path path { pkgpath };
-
-    const auto size = std::filesystem::file_size(path, ec);
-    if (ec) return false;
-
-    const auto mtime = std::filesystem::last_write_time(path, ec);
-    if (ec) return false;
-
-    stamp.size  = static_cast<uint64_t>(size);
-    stamp.mtime = static_cast<int64_t>(mtime.time_since_epoch().count());
+    files.clear();
+    files.reserve(static_cast<usize>(count));
+    for (i32 i = 0; i < count; ++i) {
+        auto& file = files.emplace_back();
+        if (!ReadSizedString(input, end, file.path) || end - input.Tell() < record_size)
+            return false;
+        if (cached) {
+            int64_t offset, length;
+            if (!ReadPod(input, offset) || !ReadPod(input, length) || offset < 0 || length < 0 ||
+                offset > package_size || length > package_size - offset) return false;
+            file.offset = static_cast<idx>(offset);
+            file.length = static_cast<idx>(length);
+        } else {
+            file.path.insert(0, 1, '/');
+            file.offset = input.ReadInt32();
+            file.length = input.ReadInt32();
+        }
+    }
+    if (cached) return input.Tell() == end;
+    const auto start = input.Tell();
+    for (auto& file : files) {
+        if (file.offset < 0 || file.length < 0 || file.offset > package_size - start ||
+            file.length > package_size - start - file.offset) return false;
+        file.offset += start;
+    }
     return true;
 }
 
@@ -79,8 +100,8 @@ std::string PkgLookupKey(std::string_view path) {
     return key;
 }
 
-bool LoadPkgFilesFromCache(std::string_view pkgpath, const PkgFileStamp& stamp, std::string& version,
-                           std::vector<CachePkgFile>& files) {
+bool LoadPkgFilesFromCache(std::string_view pkgpath, std::string_view identity, isize package_size,
+                           std::string& version, std::vector<CachePkgFile>& files) {
     const auto cache_path = GetPkgCachePath(pkgpath);
     std::error_code ec;
     // The index is optional on first package load. Its absence is a normal miss, so do not
@@ -91,99 +112,59 @@ bool LoadPkgFilesFromCache(std::string_view pkgpath, const PkgFileStamp& stamp, 
     auto cache_file = CreateCBinaryStream(cache_path.string());
     if (! cache_file) return false;
 
-    if (ReadVersion("WPKG", *cache_file) != 1) return false;
-
-    uint64_t cached_size { 0 };
-    int64_t  cached_mtime { 0 };
-    if (! ReadPod(*cache_file, cached_size) || ! ReadPod(*cache_file, cached_mtime)) return false;
-    if (cached_size != stamp.size || cached_mtime != stamp.mtime) return false;
-
-    version = ReadSizedString(*cache_file);
-
-    const auto entry_count = cache_file->ReadInt32();
-    if (entry_count < 0) return false;
-
-    files.clear();
-    files.reserve(static_cast<size_t>(entry_count));
-    for (i32 i = 0; i < entry_count; i++) {
-        CachePkgFile file;
-        file.path   = ReadSizedString(*cache_file);
-        file.offset = cache_file->ReadInt32();
-        file.length = cache_file->ReadInt32();
-        files.push_back(std::move(file));
-    }
-    return true;
+    if (ReadVersion("WPKG", *cache_file) != PKG_CACHE_VERSION) return false;
+    const auto end = cache_file->Size();
+    std::string stored;
+    if (!ReadSizedString(*cache_file, end, stored) || stored != identity) return false;
+    return ReadDirectory(*cache_file, end, package_size, true, version, files);
 }
 
-void SavePkgFilesToCache(std::string_view pkgpath, const PkgFileStamp& stamp, std::string_view version,
-                         std::span<const CachePkgFile> files) {
+void SavePkgFilesToCache(std::string_view pkgpath, std::string_view identity,
+                         std::string_view version, std::span<const CachePkgFile> files) {
     const auto cache_path = GetPkgCachePath(pkgpath);
     std::error_code ec;
     std::filesystem::create_directories(cache_path.parent_path(), ec);
 
-    auto cache_file = CreateCBinaryStreamW(cache_path.string());
+    auto cache_file = CreateAtomicBinaryStreamW(cache_path.string());
     if (! cache_file) return;
 
-    WriteVersion("WPKG", *cache_file, 1);
-    WritePod(*cache_file, stamp.size);
-    WritePod(*cache_file, stamp.mtime);
-
-    cache_file->WriteInt32(static_cast<i32>(version.size()));
-    if (! version.empty()) cache_file->Write(version.data(), version.size());
-
+    WriteVersion("WPKG", *cache_file, PKG_CACHE_VERSION);
+    WriteSizedString(*cache_file, identity);
+    WriteSizedString(*cache_file, version);
     cache_file->WriteInt32(static_cast<i32>(files.size()));
     for (const auto& file : files) {
-        cache_file->WriteInt32(static_cast<i32>(file.path.size()));
-        if (! file.path.empty()) cache_file->Write(file.path.data(), file.path.size());
-        cache_file->WriteInt32(file.offset);
-        cache_file->WriteInt32(file.length);
+        WriteSizedString(*cache_file, file.path);
+        WritePod<int64_t>(*cache_file, file.offset);
+        WritePod<int64_t>(*cache_file, file.length);
     }
 }
 } // namespace
 
 std::unique_ptr<WPPkgFs> WPPkgFs::CreatePkgFs(std::string_view pkgpath) {
-    auto pkgfs       = std::unique_ptr<WPPkgFs>(new WPPkgFs());
-    pkgfs->m_pkgPath = pkgpath;
+    auto pkgfs = std::unique_ptr<WPPkgFs>(new WPPkgFs());
+    auto& package = pkgfs->m_package;
+    package = CreateCBinaryStream(pkgpath);
+    if (!package) return nullptr;
 
-    PkgFileStamp              stamp;
-    std::string               version;
-    std::vector<CachePkgFile> pkgfiles;
-    if (QueryPkgFileStamp(pkgpath, stamp) && LoadPkgFilesFromCache(pkgpath, stamp, version, pkgfiles)) {
-        LOG_INFO("pkg version: %s", version.c_str());
-        for (const auto& el : pkgfiles) {
-            pkgfs->AddEntry(el.path, el.offset, el.length);
+    // Bind both the index and later lazy reads to this open revision. A
+    // workshop update can replace the path while the old scene is still live.
+    const auto size = package->Size();
+    const auto stamp = package->CacheIdentity();
+    const auto identity = stamp + ':' + std::to_string(size);
+    std::string version;
+    std::vector<CachePkgFile> files;
+    if (stamp.empty() || !LoadPkgFilesFromCache(pkgpath, identity, size, version, files)) {
+        if (!ReadDirectory(*package, size, size, false, version, files)) {
+            LOG_ERROR("Invalid package directory in %.*s", static_cast<int>(pkgpath.size()),
+                      pkgpath.data());
+            return nullptr;
         }
-        return pkgfs;
+        if (!stamp.empty() && stamp == package->CacheIdentity())
+            SavePkgFilesToCache(pkgpath, identity, version, files);
     }
-
-    auto ppkg = fs::CreateCBinaryStream(pkgpath);
-    if (! ppkg) return nullptr;
-
-    auto&       pkg = *ppkg;
-    std::string ver = ReadSizedString(pkg);
-    LOG_INFO("pkg version: %s", ver.c_str());
-
-    i32 entryCount = pkg.ReadInt32();
-    if (entryCount < 0) return nullptr;
-
-    pkgfiles.clear();
-    pkgfiles.reserve(static_cast<size_t>(entryCount));
-    for (i32 i = 0; i < entryCount; i++) {
-        std::string path   = "/" + ReadSizedString(pkg);
-        idx         offset = pkg.ReadInt32();
-        idx         length = pkg.ReadInt32();
-        pkgfiles.push_back({ path, offset, length });
-    }
-
-    idx headerSize   = pkg.Tell();
-    for (auto& el : pkgfiles) {
-        el.offset += headerSize;
-        pkgfs->AddEntry(el.path, el.offset, el.length);
-    }
-
-    if (QueryPkgFileStamp(pkgpath, stamp)) {
-        SavePkgFilesToCache(pkgpath, stamp, ver, pkgfiles);
-    }
+    LOG_INFO("pkg version: %s", version.c_str());
+    pkgfs->m_files.reserve(files.size());
+    for (const auto& file : files) pkgfs->AddEntry(file.path, file.offset, file.length);
     return pkgfs;
 }
 
@@ -202,9 +183,7 @@ std::shared_ptr<IBinaryStream> WPPkgFs::Open(std::string_view path) {
     const auto entry = m_files.find(PkgLookupKey(path));
     if (entry == m_files.end()) return nullptr;
 
-    auto pkg = fs::CreateCBinaryStream(m_pkgPath);
-    if (! pkg) return nullptr;
-    return std::make_shared<LimitedBinaryStream>(pkg, entry->second.offset, entry->second.length);
+    return std::make_shared<LimitedBinaryStream>(m_package, entry->second.offset, entry->second.length);
 }
 
 std::shared_ptr<IBinaryStreamW> WPPkgFs::OpenW(std::string_view) { return nullptr; }

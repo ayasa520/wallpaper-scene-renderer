@@ -1,4 +1,5 @@
 #include "WPImageObject.h"
+#include "wpscene/WPMaterial.h"
 #include "Utils/Logging.h"
 #include "Fs/VFS.h"
 #include "WPTexImageParser.hpp"
@@ -57,20 +58,26 @@ void ReadVisibleProperty(const nlohmann::json& json, bool* visible,
 
 bool WPImageObject::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
     reflected = wallpaper::ReadJsonLiteralBoolean(json, "reflected", true);
-    GET_JSON_NAME_VALUE(json, "image", image);
+    config.billboard = (!json.contains("image") || json.at("image").is_null()) &&
+                       json.contains("sprite") && json.at("sprite").is_string();
+    if (config.billboard) {
+        GET_JSON_NAME_VALUE(json, "sprite", image);
+        GET_JSON_NAME_VALUE_NOWARN(json, "camerarelative", config.camera_relative);
+        GET_JSON_NAME_VALUE_NOWARN(json, "occlusiontestscale", config.occlusion_test_scale);
+    } else {
+        GET_JSON_NAME_VALUE(json, "image", image);
+    }
     ReadVisibleProperty(json, &visible, &visible_binding);
     GET_JSON_NAME_VALUE_NOWARN(json, "alignment", alignment);
     nlohmann::json jImage;
     const std::string imagePath = "/assets/" + image;
-    if (!vfs.Contains(imagePath)) {
-        // Report missing authored image models as missing assets, not as JSON parse failures on an
-        // empty string returned by the VFS read helper. This keeps broken workshop references
-        // obvious without hiding or rewriting the bad path.
-        LOG_ERROR("ImageObject: image json asset not found: %s", image.c_str());
-        return false;
-    }
-    if(!PARSE_JSON(fs::GetFileContent(vfs, imagePath), jImage)) {
-        LOG_ERROR("Can't load image json: %s", image.c_str());
+    if (config.billboard) {
+        // A sprite names a material directly. The camera-facing transform
+        // applies the current image aspect to this unit card.
+        jImage["material"] = image;
+        jImage["width"] = 1;
+        jImage["height"] = 1;
+    } else if (!ReadAssetObject(vfs, imagePath, jImage)) {
         return false;
     }
     GET_JSON_NAME_VALUE_NOWARN(jImage, "fullscreen", fullscreen);
@@ -107,37 +114,26 @@ bool WPImageObject::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
     GET_JSON_NAME_VALUE_NOWARN(json, "brightness", brightness);
 
 	GET_JSON_NAME_VALUE_NOWARN(jImage, "puppet", puppet);	
-    if(jImage.contains("material")) {
-        std::string matPath;
-		GET_JSON_NAME_VALUE(jImage, "material", matPath);	
-        nlohmann::json jMat;
-        const std::string materialPath = "/assets/" + matPath;
-        if (!vfs.Contains(materialPath)) {
-            // Keep material lookup diagnostics at the asset layer as well; otherwise a missing
-            // material follows the same empty-string JSON parse path and obscures the real author
-            // reference that needs to be fixed.
-            LOG_ERROR("ImageObject: material json asset not found: %s", matPath.c_str());
-            return false;
-        }
-        if(!PARSE_JSON(fs::GetFileContent(vfs, materialPath), jMat)) {
-            LOG_ERROR("Can't load material json: %s", matPath.c_str());
-            return false;
-        }
-        // The instance participates in material input selection, including shader and raster
-        // fields. Resolve it before decoding the material or deriving source texture metadata.
-        material.FromJson(jMat, json.value("instance", nlohmann::json()));
-    } else {
-        LOG_INFO("image object no material");
+    const auto model_material = jImage.find("material");
+    if (model_material == jImage.end() || !model_material->is_string() ||
+        model_material->get_ref<const std::string&>().empty()) {
+        vfs.ReportInvalidFile(imagePath);
+        LOG_ERROR("Image model has no material: %s", imagePath.c_str());
         return false;
     }
+    const auto material_path = "/assets/" + model_material->get<std::string>();
+    if (!LoadMaterialAsset(vfs, material_path, material, json.value("instance", nlohmann::json())))
+        return false;
     if (!fullscreen) {
-        if (jImage.contains("width")) {
-            int32_t w, h;
+        // A model can back several differently sized layers. Its dimensions
+        // are the fallback for an ordinary layer without an authored size.
+        if (!config.billboard && json.contains("size")) {
+            GET_JSON_NAME_VALUE(json, "size", size);
+        } else if (jImage.contains("width")) {
+            int32_t w {}, h {};
             GET_JSON_NAME_VALUE(jImage, "width", w);
             GET_JSON_NAME_VALUE(jImage, "height", h);
             size = { (float)w, (float)h };
-        } else if (json.contains("size")) {
-            GET_JSON_NAME_VALUE(json, "size", size);
         } else if (autosize) {
             const auto texture_it =
                 std::find_if(material.textures.begin(), material.textures.end(), [](const auto& name) {
@@ -145,7 +141,9 @@ bool WPImageObject::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
                 });
             if (texture_it != material.textures.end()) {
                 WPTexImageParser texture_parser(&vfs);
-                const auto header = texture_parser.ParseHeader(*texture_it);
+                // The material can select a user texture later. Only the selected
+                // binding is required, so this preliminary size estimate is optional.
+                const auto header = texture_parser.ParseHeader(*texture_it, ImageRead::Probe);
                 if (header.isSprite && !header.spriteAnim.Frames().empty()) {
                     const auto& first_frame = header.spriteAnim.Frames().front();
                     if (first_frame.width > 0.0f && first_frame.height > 0.0f) {
@@ -188,6 +186,7 @@ bool WPImageObject::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
         for(const auto& jLayer:json.at("animationlayers")) {
              WPPuppetLayer::AnimationLayer layer;
              GET_JSON_NAME_VALUE(jLayer, "animation", layer.id);
+             GET_JSON_NAME_VALUE_NOWARN(jLayer, "name", layer.name);
              GET_JSON_NAME_VALUE(jLayer, "blend", layer.blend);
              GET_JSON_NAME_VALUE(jLayer, "rate", layer.rate);
              GET_JSON_NAME_VALUE_NOWARN(jLayer, "additive", layer.additive);

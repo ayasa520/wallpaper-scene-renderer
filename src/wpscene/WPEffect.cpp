@@ -1,5 +1,6 @@
 #include "wpscene/WPEffect.h"
 #include "wpscene/WPEffectInput.hpp"
+#include "wpscene/WPMaterial.h"
 
 #include <algorithm>
 #include <cmath>
@@ -221,10 +222,13 @@ bool WPImageEffect::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
     }
 	GET_JSON_NAME_VALUE_NOWARN(json, "id", id);
     nlohmann::json jEffect;
-    if(!PARSE_JSON(fs::GetFileContent(vfs, "/assets/" + filePath), jEffect))
+    const auto path = "/assets/" + filePath;
+    if (!ReadAssetObject(vfs, path, jEffect))
         return false;
-    if(!FromFileJson(jEffect, vfs, json))
+    if (!FromFileJson(jEffect, vfs, json)) {
+        vfs.ReportInvalidFile(path);
         return false;
+    }
     // Parse-time mechanism marker for log-driven tooling: which effect resources a scene uses.
     LOG_INFO("SceneEffectParsed: id=%d file='%s' passes=%zu", id, filePath.c_str(), passes.size());
 
@@ -263,7 +267,7 @@ bool WPImageEffect::FromFileJson(const nlohmann::json& json, fs::VFS& vfs,
             if (fbo.FromJson(jF)) fbos.push_back(std::move(fbo));
         }
     }
-    if(json.contains("passes")) {
+    if (json.contains("passes") && json.at("passes").is_array()) {
         const auto& jEPasses = json.at("passes");
         const nlohmann::json no_override;
         std::size_t input_index = 0;
@@ -291,11 +295,9 @@ bool WPImageEffect::FromFileJson(const nlohmann::json& json, fs::VFS& vfs,
             std::string matPath;
             GET_JSON_NAME_VALUE(jP, "material", matPath);
             matPath = NormalizeMaterialResourceName(std::move(matPath));
-            nlohmann::json jMat;
-            if(!PARSE_JSON(fs::GetFileContent(vfs, "/assets/" + matPath), jMat))
-                return false;
+            const auto path = "/assets/" + matPath;
             WPMaterial material;
-            material.FromJson(jMat, material_input);
+            if (!LoadMaterialAsset(vfs, path, material, material_input)) return false;
             material_records.emplace_back(matPath);
             materials.push_back(std::move(material));
             WPMaterialPass pass;

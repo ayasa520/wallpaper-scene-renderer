@@ -1,5 +1,9 @@
 #include "WPSceneParser.hpp"
 #include "WPSceneParserShared.hpp"
+#include "BuiltinImageShaders.hpp"
+#include "BuiltinClassicShaders.hpp"
+#include "BuiltinPrograms.hpp"
+#include "wpscene/WPMaterial.h"
 #include "WPJson.hpp"
 #include "WPUserProperties.hpp"
 
@@ -16,6 +20,7 @@
 #include "Scene/LightingV1.hpp"
 #include "Scene/SceneImageEffectLayer.h"
 #include "Scene/SceneImageSource.h"
+#include "Scene/ImageCard.hpp"
 #include "Scene/SceneTexture.h"
 
 #include "WPShaderParser.hpp"
@@ -119,7 +124,8 @@ ImageDestinationExtent ResolveImageDestinationExtent(const ParseContext&        
         result.uses_card_size = true;
         return result;
     };
-    if (policy.fullscreen) {
+    if (policy.fullscreen || (!policy.card_sized && !material.textures.empty() &&
+                              material.Texture(0) == SpecTex_Default)) {
         const auto output = OutputFramebufferEffectTargetSize(context);
         result.extent     = { static_cast<int32_t>(std::lround(output[0])),
                               static_cast<int32_t>(std::lround(output[1])) };
@@ -536,6 +542,7 @@ bool WPModelObject::FromJson(const nlohmann::json& json, fs::VFS&) {
             for (const auto& animation_json : json.at("animationlayers")) {
                 WPPuppetLayer::AnimationLayer layer;
                 GET_JSON_NAME_VALUE(animation_json, "animation", layer.id);
+                GET_JSON_NAME_VALUE_NOWARN(animation_json, "name", layer.name);
                 GET_JSON_NAME_VALUE(animation_json, "blend", layer.blend);
                 GET_JSON_NAME_VALUE(animation_json, "rate", layer.rate);
                 GET_JSON_NAME_VALUE_NOWARN(animation_json, "additive", layer.additive);
@@ -660,45 +667,20 @@ int32_t AllocateDynamicLayerId(const Scene& scene) {
     return max_id + 1;
 }
 
-// mapRate < 1.0
 void GenCardMesh(SceneMesh& mesh, const std::array<uint16_t, 2> size,
-                 const std::array<float, 2> mapRate = { 1.0f, 1.0f }) {
-    float left   = -(size[0] / 2.0f);
-    float right  = size[0] / 2.0f;
-    float bottom = -(size[1] / 2.0f);
-    float top    = size[1] / 2.0f;
-    float z      = 0.0f;
-
-    float tw = mapRate[0], th = mapRate[1];
-
-    // The strip's two triangles must face forward in the same local-space convention as
-    // authored shape/model geometry. Keep the bottom-left/top-right diagonal and move each UV
-    // with its position; changing winding must not mirror the sampled image. This applies to
-    // both layer-sized cards and the unit card used by intermediate effects.
-    // clang-format off
-	const std::array pos = {
-		left,  top, z,
-		left, bottom, z,
-		right,  top, z,
-		right, bottom, z,
-	};
-	const std::array texCoord = {
-		0.0f, 0.0f,
-		0.0f, th,
-		tw, 0.0f,
-		tw, th,
-	};
-    // clang-format on
-
+                 const std::array<float, 8>& texCoord = ImageCardTexCoords()) {
     SceneVertexArray vertex(
         {
             { WE_IN_POSITION.data(), VertexType::FLOAT3 },
             { WE_IN_TEXCOORD.data(), VertexType::FLOAT2 },
         },
         4);
-    vertex.SetVertex(WE_IN_POSITION, pos);
+    vertex.SetVertex(WE_IN_POSITION, ImageCardPositions(size[0], size[1]));
     vertex.SetVertex(WE_IN_TEXCOORD, texCoord);
     mesh.AddVertexArray(std::move(vertex));
+    SceneIndexArray indices(2);
+    indices.AssignHalf(0, ImageCardIndices);
+    mesh.AddIndexArray(std::move(indices));
 }
 
 void CompleteImageSourceMappings(ParseContext& context) {
@@ -717,20 +699,10 @@ void CompleteImageSourceMappings(ParseContext& context) {
         }
         const auto resolution = array_cast<float>(target->second.ResolutionVector());
         material.customShader.constValues[WE_GLTEX_RESOLUTION_NAMES[0]] = resolution;
-        const float u = pending.crop_card_uvs ? resolution[2] / resolution[0] : 1.0f;
-        const float v = pending.crop_card_uvs ? resolution[3] / resolution[1] : 1.0f;
-        if (pending.crop_card_uvs) {
-            // Mutate the retained payload in place. Replacing a mesh's payload here would leave
-            // its source/direct consumers pointing at the earlier unit mapping. The shared
-            // revision also lets every later upload consumer observe these completed bytes.
-            pending.geometry->GetVertexArray(0).SetVertex(
-                WE_IN_TEXCOORD, std::array { 0.0f, 0.0f, 0.0f, v, u, 0.0f, u, v });
-            pending.geometry->SetDirty();
-        }
         LOG_INFO("SceneImageSourceMappingReady: layer=%d texture='%s' "
-                 "physical=[%.0f %.0f] content=[%.0f %.0f] card-uv=[%.6f %.6f] crop=%s",
+                 "physical=[%.0f %.0f] content=[%.0f %.0f]",
                  pending.layer_id, name.c_str(), resolution[0], resolution[1],
-                 resolution[2], resolution[3], u, v, pending.crop_card_uvs ? "true" : "false");
+                 resolution[2], resolution[3]);
         // Source dimensions may have been unresolved while this owner was constructed. Complete
         // its display size before selecting card-derived destinations or remembering the source
         // descriptor, including direct images without an effect bridge.
@@ -765,18 +737,14 @@ void CompleteImageSourceMappings(ParseContext& context) {
 }
 
 
-void ParseSpecTexName(std::string& name, const std::string& shader_name, const Scene* scene,
-                      bool has_blendmode) {
-    if (name == "_alias_lightCookie") name = "cookie/flashlight1";
+void ParseSpecTexName(std::string& name, const Scene* scene, bool skip_blend_background) {
+    if (name == "_alias_lightCookie") {
+        name = scene && !scene->lighting.cookie_texture.empty() ? scene->lighting.cookie_texture
+                                                               : "cookie/flashlight1";
+    }
     if (IsSpecTex(name)) {
         if (name == "_rt_FullFrameBuffer") {
-            name = SpecTex_Default;
-            if (shader_name == "genericimage2" && !has_blendmode) name = "";
-            /*
-            if(wpmat.shader == "genericparticle") {
-                name = "_rt_ParticleRefract";
-            }
-            */
+            name = skip_blend_background ? std::string_view {} : SpecTex_Default;
         } else if (IsImageLayerCompositeTex(name)) {
             // The private slot is registered under its complete authored name and sampled through
             // ordinary named texture lookup. Rewriting it to a layer id loses the physical slot
@@ -806,6 +774,26 @@ void ParseSpecTexName(std::string& name, const std::string& shader_name, const S
 
 void ApplyKnownShaderSourceFixes(std::string_view shader_name, ShaderType stage,
                                  std::string& source) {
+    if (stage == ShaderType::FRAGMENT && shader_name == "editor/lightclusters" &&
+        source.find("g_LClusterData[") != source.npos &&
+        source.find("StructuredBuffer<") == source.npos) {
+        source.insert(0, "[[vk::binding(30, 0)]] StructuredBuffer<uint> g_LClusterData;\n"
+                         "#if LIGHTS_DIRECTIONAL\n"
+                         "uniform vec4 g_LDirectional_Color[LIGHTS_DIRECTIONAL];\n#endif\n");
+    }
+
+    // Image layers index the columns of the tangent frame. DXC indexes
+    // its rows, even when the underlying matrix storage is column-major.
+    if (stage == ShaderType::VERTEX &&
+        (shader_name == "genericimage3" || shader_name == "genericimage4") &&
+        source.find("BuildTangentSpace(") != std::string::npos) {
+        constexpr std::string_view read = "normalize(tangentSpace[";
+        constexpr std::string_view column = "normalize(transpose(tangentSpace)[";
+        for (auto pos = source.find(read); pos != std::string::npos;
+             pos = source.find(read, pos + column.size()))
+            source.replace(pos, read.size(), column);
+    }
+
     // Wallpaper Engine's stock `genericropeparticle.vert` expands the ribbon with
     // `position += right * uvs.x * 2.0 - 1.0;`, which offsets the whole rope instead
     // of scaling `right` symmetrically around the centerline.
@@ -840,13 +828,9 @@ bool IsMaterialRuntimeRenderTarget(const Scene* scene, const std::string& name) 
     return scene != nullptr && scene->renderTargets.count(name) != 0;
 }
 
-bool SelectCompiledMaterialDescriptors(SceneMaterialCustomShader& material_shader,
-                                        WPShaderInfo& info) {
-    Set<std::string> accessed_uniforms;
-    if (!WPShaderParser::ReflectUniforms(material_shader.shader->codes, accessed_uniforms)) {
-        return false;
-    }
-
+void SelectCompiledMaterialDescriptors(SceneMaterialCustomShader& material_shader,
+                                       WPShaderInfo& info,
+                                       const Set<std::string>& accessed_uniforms) {
     // Raw metadata describes every authored combo. Publish a separate runtime view containing
     // only controls consumed by at least one compiled stage, without pruning the raw aliases,
     // types or defaults that the metadata cache stores. Remove inactive material defaults and
@@ -871,7 +855,6 @@ bool SelectCompiledMaterialDescriptors(SceneMaterialCustomShader& material_shade
                      uniform_name.c_str(), active ? "true" : "false");
         }
     }
-    return true;
 }
 
 std::optional<std::array<float, 2>> ResolveSystemTextureReferenceSize(
@@ -912,7 +895,7 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
              const UserPropertyMap* user_properties,
              WPShaderInfo*          pWPShaderInfo,
              GeometryStagePolicy geometry_stage) {
-    bool geometry_stage_loaded { false };
+    MaterialLoadResult result;
 
     auto& svData   = *pSvData;
     auto& material = *pMaterial;
@@ -929,41 +912,13 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
     shader       = std::make_shared<SceneShader>();
     shader->name = wpmat.shader;
 
-    std::string shaderPath("/assets/shaders/" + wpmat.shader);
-
-    std::vector<WPShaderUnit> sd_units;
-    sd_units.push_back(WPShaderUnit {
-        .stage           = ShaderType::VERTEX,
-        .src             = fs::GetFileContent(vfs, shaderPath + ".vert"),
-        .preprocess_info = {},
-        .debug_name      = wpmat.shader + ".vert",
-    });
-    if (geometry_stage == GeometryStagePolicy::MatchMaterial && pScene->geometryShadersEnabled) {
-        const auto geometry_path = shaderPath + ".geom";
-        if (vfs.Contains(geometry_path)) {
-            sd_units.push_back(WPShaderUnit {
-                .stage           = ShaderType::GEOMETRY,
-                .src             = fs::GetFileContent(vfs, geometry_path),
-                .preprocess_info = {},
-                .debug_name      = wpmat.shader + ".geom",
-            });
-            geometry_stage_loaded = true;
-        }
-    }
-    sd_units.push_back(WPShaderUnit {
-        .stage           = ShaderType::FRAGMENT,
-        .src             = fs::GetFileContent(vfs, shaderPath + ".frag"),
-        .preprocess_info = {},
-        .debug_name      = wpmat.shader + ".frag",
-    });
-
-    for (auto& unit : sd_units) {
-        ApplyKnownShaderSourceFixes(wpmat.shader, unit.stage, unit.src);
-    }
-
     auto textures = wpmat.textures;
     if (wpmat.usertextures.size() > textures.size()) {
         textures.resize(wpmat.usertextures.size());
+    }
+    if (textures.size() > kMaterialTextureCount) {
+        LOG_ERROR("SceneMaterial: shader '%s' exceeds the texture slot limit", wpmat.shader.c_str());
+        return std::nullopt;
     }
     const auto authored_textures = textures;
     for (usize i = 0; i < wpmat.usertextures.size(); i++) {
@@ -999,8 +954,14 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         if (el.empty()) {
             texinfos.push_back({ false });
         } else if (! IsSpecTex(el) && ! IsMaterialRuntimeRenderTarget(pScene, el)) {
-            const auto& texh = pScene->imageParser->ParseHeader(el);
+            const auto& texh = pScene->imageParser->ParseHeader(el, ImageRead::Probe);
             texHeaders[el]   = texh;
+            if (texh.count == 0) {
+                // Keep the authored sampler enabled. Disabling it here would
+                // hide a missing texture behind its own conditional branch.
+                texinfos.push_back({ true });
+                continue;
+            }
             if (texh.extraHeader.count("compo1") == 0) {
                 texinfos.push_back({ false });
                 continue;
@@ -1034,6 +995,95 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         }
     }
 
+    const bool uses_geometry = wpmat.shader != "HLSL/dx11playlisttransition" ||
+        (wpmat.combos.contains("FADEEFFECT") && wpmat.combos.at("FADEEFFECT") == 16);
+    const bool allow_geometry = geometry_stage == GeometryStagePolicy::MatchMaterial &&
+                                pScene->geometryShadersEnabled && uses_geometry;
+    const auto& lights = pScene->lighting;
+    const auto header = [&](size_t slot) -> const ImageHeader* {
+        if (slot >= textures.size()) return nullptr;
+        const auto it = texHeaders.find(textures[slot]);
+        return it == texHeaders.end() ? nullptr : &it->second;
+    };
+    const auto* texture = header(0);
+    std::optional<BuiltinShaderProgram> builtin;
+    if ((wpmat.shader == "genericparticle" || wpmat.shader == "genericropeparticle") &&
+        allow_geometry) {
+        builtin = FindBuiltinParticleShader(vfs, wpmat, texture, pWPShaderInfo->combos, header(1));
+    } else if (wpmat.shader.starts_with("effects/")) {
+        builtin = FindBuiltinEffectShader(vfs, wpmat);
+    } else if (wpmat.shader == "generic4") {
+        builtin = FindBuiltinModelShader(vfs, wpmat, texture, pWPShaderInfo->combos);
+    } else if ((wpmat.shader == "genericimage4" || wpmat.shader == "genericimage3" ||
+                wpmat.shader == "genericimage2") && wpmat.combos.contains("LIGHTING") &&
+               wpmat.combos.at("LIGHTING") == 1 && pWPShaderInfo->combos.empty()) {
+        builtin = FindBuiltinLitLayer(vfs, wpmat, texture);
+    } else {
+        // An unlit layer remains unlit even in a scene with other illuminated
+        // layers. Select it using pass-local features, including the inputs
+        // produced by effect publication and text capture.
+        const bool target = textures.size() == 1 &&
+            (textures.front() == "_rt_FullFrameBuffer" ||
+             IsMaterialRuntimeRenderTarget(pScene, textures.front()));
+        builtin = FindBuiltinImageShader(vfs, wpmat, texture,
+                                         target && !texinfos.front().screenSpaceSampleYFlip,
+                                         pWPShaderInfo->combos);
+        if (!builtin && pWPShaderInfo->combos.empty()) {
+            builtin = FindBuiltinVolumeShader(vfs, wpmat);
+            if (!builtin) builtin = FindBuiltinClassicShader(vfs, wpmat, texture);
+        }
+    }
+    if (!builtin) builtin = FindBuiltinProgram(vfs, wpmat.shader);
+    if (builtin && builtin->framebuffer_slot)
+        pWPShaderInfo->defTexs.emplace_back(*builtin->framebuffer_slot, "_rt_FullFrameBuffer");
+    if (builtin && wallpaper::diagnostics::Options().trace_material_state)
+        LOG_INFO("SceneBuiltinShader: name='%s'", wpmat.shader.c_str());
+
+    const std::string shaderPath("/assets/shaders/" + wpmat.shader);
+
+    const bool use_vertex = builtin && !builtin->vertex.empty();
+    const bool use_fragment = builtin && !builtin->fragment.empty();
+    if (vfs.UsesBuiltinShaders() &&
+        ((!use_vertex && !vfs.Contains(shaderPath + ".vert")) ||
+         (!use_fragment && !vfs.Contains(shaderPath + ".frag")))) {
+        pScene->failedMaterialShaders.insert(wpmat.shader);
+        LOG_ERROR("Unavailable built-in shader or incomplete project program: %s",
+                  wpmat.shader.c_str());
+        return std::nullopt;
+    }
+
+    std::vector<WPShaderUnit> sd_units;
+    const auto append_stage = [&](ShaderType type, std::string_view suffix, std::string_view source) {
+        const auto name = wpmat.shader + std::string(suffix);
+        const auto file = "/assets/shaders/" + name;
+        std::string content = source.empty() ? fs::GetFileContent(vfs, file) : std::string(source);
+        if (content.empty()) {
+            if (source.empty()) vfs.ReportInvalidFile(file);
+            if (pScene->failedMaterialShaders.insert(wpmat.shader).second)
+                LOG_ERROR("SceneMaterial: missing shader stage '%s'", name.c_str());
+            return false;
+        }
+        if (source.empty()) ApplyKnownShaderSourceFixes(wpmat.shader, type, content);
+        sd_units.push_back(WPShaderUnit {
+            .stage = type,
+            .src = std::move(content),
+            .preprocess_info = {},
+            .debug_name = name,
+        });
+        return true;
+    };
+    if (!append_stage(ShaderType::VERTEX, ".vert", builtin ? builtin->vertex : std::string_view {}))
+        return std::nullopt;
+    if (allow_geometry) {
+        const auto geometry = builtin ? builtin->geometry : std::string_view {};
+        if (!geometry.empty() || vfs.Contains(shaderPath + ".geom")) {
+            if (!append_stage(ShaderType::GEOMETRY, ".geom", geometry)) return std::nullopt;
+            result.geometry_stage_loaded = true;
+        }
+    }
+    if (!append_stage(ShaderType::FRAGMENT, ".frag", builtin ? builtin->fragment : std::string_view {}))
+        return std::nullopt;
+
     for (auto& unit : sd_units) {
         unit.src = WPShaderParser::PreShaderSrc(vfs, unit.src, pWPShaderInfo, texinfos);
     }
@@ -1059,9 +1109,30 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
     for (const auto& el : wpmat.combos) {
         pWPShaderInfo->combos[el.first] = std::to_string(el.second);
     }
+    if (builtin && wpmat.shader == "genericimage2" && wpmat.combos.contains("LIGHTING") &&
+        wpmat.combos.at("LIGHTING") == 1)
+        pWPShaderInfo->combos["VIVID_PACKED_LIGHTS"] = "1";
+    // Legacy surface programs declare one uniform array per light type.
+    // Its extent is part of the executable, independent of live visibility.
+    if (wpmat.shader == "genericimage3" || wpmat.shader == "generic3") {
+        const auto count = [&](const char* name, int n) {
+            if (n > 0) pWPShaderInfo->combos[name] = std::to_string(n);
+            else pWPShaderInfo->combos.erase(name);
+        };
+        count("LIGHTS_POINT", lights.point);
+        count("LIGHTS_SPOT", lights.spot);
+        count("LIGHTS_TUBE", lights.tube);
+        count("LIGHTS_DIRECTIONAL", lights.directional);
+    }
+    if (builtin && wpmat.shader.starts_with("effects/")) {
+        if (UseLegacyBuiltinEffect(vfs, wpmat.shader))
+            pWPShaderInfo->combos["VIVID_LEGACY_EFFECTS"] = "1";
+        else
+            pWPShaderInfo->combos.erase("VIVID_LEGACY_EFFECTS");
+    }
     // The compiled stages and the mesh must agree even when an authored combo
     // requests geometry expansion on a device without geometry shaders.
-    if (geometry_stage_loaded)
+    if (result.geometry_stage_loaded)
         pWPShaderInfo->combos["GS_ENABLED"] = "1";
     else if (geometry_stage != GeometryStagePolicy::Disabled)
         pWPShaderInfo->combos.erase("GS_ENABLED");
@@ -1072,8 +1143,44 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
     // The combo list is part of the prepared-shader key; the selected executable also owns
     // descriptor membership, rather than mutating controls on an already compiled program.
     if (pScene->UsesHdrMaterials()) pWPShaderInfo->combos["HDR"] = "1";
+    // In a 2D scene every point on a lit layer has the same direction to
+    // the viewer. Keep the flag out of unrelated materials' cache keys.
+    if (std::any_of(sd_units.begin(), sd_units.end(), [](const WPShaderUnit& unit) {
+            return unit.src.find("SCENE_ORTHO") != std::string::npos;
+        })) {
+        if (pScene->cameraOrthographic) pWPShaderInfo->combos["SCENE_ORTHO"] = "1";
+        else pWPShaderInfo->combos.erase("SCENE_ORTHO");
+    }
+
+    if (wpmat.shader == "editor/lightclusters") {
+        // LightingV1 supplies all non-directional lights to every draw.
+        // Describe this single grid cell in pages of at most 63 lights
+        // per type, using the same compact header as the debug shader.
+        const auto cones = static_cast<uint32_t>(lights.point + lights.spot);
+        const auto tubes = static_cast<uint32_t>(lights.tube);
+        const auto count = cones + tubes;
+        const auto pages = std::max(1u, (std::max(cones, tubes) + 62u) / 63u);
+        auto& grid = shader->storage_words;
+        grid.resize(pages + count);
+        uint32_t index = 0;
+        for (uint32_t page = 0; page < pages; ++page) {
+            const auto portion = [page](uint32_t n) {
+                return n > page * 63 ? std::min(63u, n - page * 63) : 0u;
+            };
+            const uint32_t a = portion(cones), b = portion(tubes);
+            grid[page] = (pages + index) | (a << 20u) | (b << 26u);
+            index += a + b;
+        }
+        for (uint32_t i = 0; i < count; ++i) grid[pages + i] = i;
+        pWPShaderInfo->combos["LIGHTS_MAX"] = std::to_string(std::max(count, 1u));
+        pWPShaderInfo->combos["LIGHTS_DIRECTIONAL"] = std::to_string(lights.directional);
+        pWPShaderInfo->baseConstSvs["g_LCluster_GridParams"] = std::array { 1.f, 1.f, 1.f, 1.f };
+        pWPShaderInfo->baseConstSvs["g_LCluster_ZParams"] =
+            std::array { 0.f, 0.f, static_cast<float>(pages - 1), 0.f };
+    }
 
     if (lighting_v1 && pScene != nullptr) {
+        if (!lights.cookie_texture.empty()) pWPShaderInfo->combos["LIGHTS_COOKIE"] = "1";
         if (pScene->shadows.quality != 0 && SceneHasShadowLights(*pScene)) {
             pWPShaderInfo->combos["LIGHTS_SHADOW_MAPPING"]         = "1";
             pWPShaderInfo->combos["LIGHTS_SHADOW_MAPPING_QUALITY"] =
@@ -1081,37 +1188,73 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         }
     }
 
-    // ALPHATOCOVERAGE is a compile-time combo injected when the material blending
-    // mode is alphatocoverage. Live msaa changes do not recompile materials;
-    // rasterizer A2C is a separate draw-state bit and follows the current sample
-    // count. Shaders may contain an unused #if ALPHATOCOVERAGE block without
-    // this blending mode; those stay combo-off so 2D translucent layers are not
-    // coverage-tested.
-    const bool blending_alpha_to_coverage = wpmat.blending == "alphatocoverage";
-    if (blending_alpha_to_coverage) {
-        pWPShaderInfo->combos["ALPHATOCOVERAGE"] = "1";
+    const auto feature = [&](const char* key) {
+        const auto flag = pWPShaderInfo->combos.find(key);
+        return flag != pWPShaderInfo->combos.end() && flag->second != "0";
+    };
+    if (feature("LIGHTS_SHADOW_MAPPING_QUALITY") && feature("SHADOW_PCSS_ENABLED"))
+        pWPShaderInfo->defTexs.emplace_back(kShadowDepthSlot, SpecTex_ShadowAtlas);
+    const auto version = pWPShaderInfo->combos.find("SHADERVERSION");
+    if (version != pWPShaderInfo->combos.end() &&
+        BuiltinComboNumber(version->second).value_or(0) >= 70) {
+        if (feature("LIGHTS_SHADOW_MAPPING_QUALITY"))
+            pWPShaderInfo->defTexs.emplace_back(kShadowCompareSlot, SpecTex_ShadowAtlas);
+        if (feature("LIGHTS_COOKIE"))
+            pWPShaderInfo->defTexs.emplace_back(kLightCookieSlot, "_alias_lightCookie");
     }
 
+    // Both generations prepare opacity before the rasterizer selects samples.
+    // Keep the material program independent of live sample-count changes.
+    if (wpmat.blending == "alphatocoverage") {
+        pWPShaderInfo->combos["NATIVEBLENDPREP"] = "2";
+        pWPShaderInfo->combos["ALPHATOCOVERAGE"] = "1";
+        // These layers share a program for ordinary draws. Only their coverage
+        // ramps differ, and genericimage2 passes its opacity through unchanged.
+        if (builtin && (wpmat.shader == "genericimage3" || wpmat.shader == "genericimage4"))
+            pWPShaderInfo->combos["VIVID_IMAGE_COVERAGE"] = wpmat.shader.back();
+    }
+
+    std::array<std::optional<TextureFormat>, WE_GLTEX_NAMES.size()> deferred_formats {};
+    bool has_deferred_formats = false;
     if (pWPShaderInfo->defTexs.size() > 0) {
         for (const auto& t : pWPShaderInfo->defTexs) {
+            const auto slot = static_cast<usize>(t.first);
+            if (slot >= deferred_formats.size()) continue;
             if (textures.size() > t.first) {
                 if (! textures.at(t.first).empty()) continue;
             } else {
                 textures.resize(t.first + 1);
             }
             textures[t.first] = t.second;
+            // Metadata includes defaults from inactive branches. Preserve
+            // their sampler formats in the compile key and open them only
+            // if the compiled stages access a sampler or its dimensions.
+            // Project overrides still need full header and sprite handling.
+            const auto& key = t.second;
+            const bool cookie = key == "_alias_lightCookie" && lights.cookie_texture.empty();
+            const bool single_channel = key == "gradient/gradient_toon_smooth";
+            if (!cookie && !single_channel && key != "util/noise" && key != "util/clouds_256" &&
+                key != "gradient/gradient_fire" && key != "gradient/gradient_iridescent")
+                continue;
+            if (slot < wpmat.usertextures.size() && !wpmat.usertextures[slot].empty()) continue;
+            const auto file = cookie ? "/assets/materials/cookie/flashlight1.tex" :
+                                       "/assets/materials/" + key + ".tex";
+            if (vfs.ContainsBeforeMount(file, "assets")) continue;
+            deferred_formats[slot] = single_channel ? TextureFormat::R8 : TextureFormat::RGBA8;
+            has_deferred_formats = true;
         }
     }
 
-    // Retain only the selected program's immutable texture-name policy. Live bindings can use it
-    // after this load context has gone away, without holding material pointers or shader metadata.
-    const auto resolve_texture_key = [shader_name = wpmat.shader,
-                                      has_blendmode = exists(pWPShaderInfo->combos, "BLENDMODE")]
-        (Scene& scene, std::string key) {
-            ParseSpecTexName(key, shader_name, &scene, has_blendmode);
-            return key;
-        };
+    // genericimage2 declares a background sampler for its optional blend operation.
+    // A framebuffer selected as the actual layer image is independent of that sampler.
+    const bool no_blend_background = wpmat.shader == "genericimage2" &&
+        !exists(pWPShaderInfo->combos, "BLENDMODE");
     for (usize i = 0; i < textures.size(); i++) {
+        const auto resolve_texture_key = [skip = i == 4 && no_blend_background]
+            (Scene& scene, std::string key) {
+                ParseSpecTexName(key, &scene, skip);
+                return key;
+            };
         std::string name = textures.at(i);
         name = resolve_texture_key(*pScene, std::move(name));
         const auto* binding = i < wpmat.usertextures.size() ? &wpmat.usertextures[i] : nullptr;
@@ -1133,13 +1276,19 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
             const auto* property = LookupUserPropertyString(user_properties, binding->name);
             const auto selected = property != nullptr && !property->empty()
                 ? std::optional<std::string>(name) : std::nullopt;
-            material.userTextureBindings.emplace(i, pScene->RegisterUserTextureBinding(
-                binding->name, std::move(authored), selected, resolve_texture_key));
+            material.userTextureBindings.emplace(i, SceneMaterial::UserTextureSlot {
+                pScene->RegisterUserTextureBinding(binding->name, std::move(authored), selected,
+                                                   resolve_texture_key, !authored_textures[i].empty())
+            });
         } else {
             material.textures.push_back(name);
         }
         material.defines.push_back("g_Texture" + std::to_string(i));
         if (name.empty()) {
+            continue;
+        }
+        if (i < deferred_formats.size() && deferred_formats[i]) {
+            SetTextureFormatShaderDefine(*pWPShaderInfo, i, *deferred_formats[i]);
             continue;
         }
 
@@ -1162,10 +1311,17 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
                 LOG_ERROR("%s not found in render targets", name.c_str());
             }
         } else {
-            const ImageHeader& texh = texHeaders.count(name) == 0
-                                          ? pScene->imageParser->ParseHeader(name)
-                                          : texHeaders.at(name);
+            auto [entry, inserted] = texHeaders.try_emplace(name);
+            if (inserted) entry->second = pScene->imageParser->ParseHeader(name, ImageRead::Probe);
+            const auto& texh = entry->second;
             SetTextureFormatShaderDefine(*pWPShaderInfo, i, texh.format);
+            if (texh.count == 0) {
+                // Both explicit slots and defaults can come from an inactive
+                // shader branch. Only a live sampler or dimension needs the file.
+                deferred_formats[i] = texh.format;
+                has_deferred_formats = true;
+                continue;
+            }
             if (texh.mipmap_larger) {
                 resolution = { texh.width, texh.height, texh.mapWidth, texh.mapHeight };
             } else {
@@ -1177,6 +1333,7 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
             // bind-path GPU extent.
 
             pScene->RegisterTextureFromHeader(name, texh);
+            if (i == 0) result.primary_sprite = pScene->textures.at(name).isSprite;
             if ((pScene->textures.at(name)).isSprite) {
                 material.hasSprite = true;
                 const auto& f1     = texh.spriteAnim.GetCurFrame();
@@ -1200,14 +1357,55 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
             materialShader.constValues[gResolution] = array_cast<float>(resolution);
         }
     }
-    if (exists(pWPShaderInfo->combos, "LIGHTING")) {
-        // pWPShaderInfo->combos["PRELIGHTING"] =
-        // pWPShaderInfo->combos.at("LIGHTING");
-    }
+    Set<std::string> accessed_uniforms;
+    Set<uint> accessed_slots;
+    const auto uses_default = [&](uint i) {
+        return accessed_slots.contains(i) ||
+               accessed_uniforms.contains(WE_GLTEX_RESOLUTION_NAMES[i]) ||
+               accessed_uniforms.contains(WE_GLTEX_TEXEL_NAMES[i]) ||
+               accessed_uniforms.contains(WE_GLTEX_ROTATION_NAMES[i]) ||
+               accessed_uniforms.contains(WE_GLTEX_TRANSLATION_NAMES[i]) ||
+               accessed_uniforms.contains(WE_GLTEX_MIPMAPINFO_NAMES[i]);
+    };
+    const auto deferred_name = [&](uint i) -> const std::string& {
+        // A user selection replaces the file. A system image retains
+        // the authored file's reference extent.
+        return material.userTextureBindings.contains(i)
+            ? material.Texture(i) : material.textures[i];
+    };
 
-    if (! WPShaderParser::CompileToSpv(
-            pScene->scene_id, sd_units, shader->codes, vfs, pWPShaderInfo, texinfos)) {
-        return std::nullopt;
+    // A shared library can supply a different texture format from the
+    // default. Resolve only the slots reached by the compiled program.
+    // Each retry fixes at least one slot to its actual header and may
+    // expose another sampler in a previously inactive branch. Compilation
+    // rewrites the stages, so restart from the unprocessed sources.
+    std::vector<WPShaderUnit> original_units;
+    if (has_deferred_formats) original_units = sd_units;
+    for (;;) {
+        if (!WPShaderParser::CompileToSpv(
+                pScene->scene_id, sd_units, shader->codes, vfs, pWPShaderInfo, texinfos)) {
+            if (pScene->failedMaterialShaders.insert(wpmat.shader).second)
+                LOG_ERROR("SceneMaterial: shader '%s' compilation failed", wpmat.shader.c_str());
+            return std::nullopt;
+        }
+        if (!WPShaderParser::ReflectUniforms(shader->codes, accessed_uniforms,
+                                             has_deferred_formats ? &accessed_slots : nullptr))
+            return std::nullopt;
+        if (!has_deferred_formats) break;
+        bool recompile = false;
+        for (uint i = 0; i < material.textures.size(); ++i) {
+            if (i >= deferred_formats.size() || !deferred_formats[i] || !uses_default(i)) continue;
+            const auto& name = deferred_name(i);
+            auto& header = texHeaders[name];
+            if (header.count <= 0) header = pScene->imageParser->ParseHeader(name);
+            if (header.count <= 0) return std::nullopt;
+            if (*deferred_formats[i] == header.format) continue;
+            deferred_formats[i] = header.format;
+            SetTextureFormatShaderDefine(*pWPShaderInfo, i, header.format);
+            recompile = true;
+        }
+        if (!recompile) break;
+        sd_units = original_units;
     }
 
     if (wallpaper::diagnostics::Options().trace_material_state) {
@@ -1223,7 +1421,6 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
     material.alphaWriting = wpmat.alphawriting == "enabled" ? SceneAlphaWriting::Enabled
         : wpmat.alphawriting == "disabled" ? SceneAlphaWriting::Disabled
         : SceneAlphaWriting::Default;
-    material.alpha_to_coverage = blending_alpha_to_coverage;
     material.depthTest = wpmat.depthtest == "enabled";
     material.depthWrite = wpmat.depthwrite == "enabled";
 
@@ -1231,14 +1428,29 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         // A material texture can deform vertices before the fragment stage runs. Retain slots
         // referenced by any active stage; descriptor reflection below remains the final authority
         // for the selected compiled program, including samplers optimized out by the compiler.
-        const bool active = std::any_of(sd_units.begin(), sd_units.end(), [i](const auto& unit) {
-            return exists(unit.preprocess_info.active_tex_slots, i);
-        });
+        const bool deferred = i < deferred_formats.size() && deferred_formats[i].has_value();
+        const bool active = deferred ? uses_default(i) :
+            std::any_of(sd_units.begin(), sd_units.end(), [i](const auto& unit) {
+                return exists(unit.preprocess_info.active_tex_slots, i);
+            });
         if (!active) {
             material.textures[i].clear();
             material.systemTextureBindings.erase(i);
             material.systemTextureReferences.erase(i);
-            material.userTextureBindings.erase(i);
+            // An optional sampler can be absent from the current program.
+            // Keep the property observer alive without retaining its image.
+            if (auto user = material.userTextureBindings.find(i);
+                user != material.userTextureBindings.end()) user->second.active = false;
+        } else if (deferred) {
+            const auto& name = deferred_name(i);
+            const auto& header = texHeaders.at(name);
+            pScene->RegisterTextureFromHeader(name, header);
+            const std::array<i32, 4> resolution {
+                header.mipmap_larger ? header.width : header.mapWidth,
+                header.mipmap_larger ? header.height : header.mapHeight,
+                header.mapWidth, header.mapHeight
+            };
+            materialShader.constValues[WE_GLTEX_RESOLUTION_NAMES[i]] = array_cast<float>(resolution);
         } else if (material.systemTextureBindings.contains(i)) {
             if (const auto size = ResolveSystemTextureReferenceSize(*pScene, wpmat, material.textures[i])) {
                 const bool keep_aspect = wpmat.usertextures.at(i).keepaspect;
@@ -1258,9 +1470,7 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
     for (const auto& el : pWPShaderInfo->baseConstSvs) {
         materialShader.constValues[el.first] = el.second;
     }
-    if (!SelectCompiledMaterialDescriptors(materialShader, *pWPShaderInfo)) {
-        return std::nullopt;
-    }
+    SelectCompiledMaterialDescriptors(materialShader, *pWPShaderInfo, accessed_uniforms);
     material.customShader = materialShader;
     material.name         = wpmat.shader;
     // Runtime proxies, cold constants and dynamic registrations share the selected descriptor
@@ -1274,7 +1484,7 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
             conversion != pWPShaderInfo->materialConversions.end() && conversion->second == "rad2deg";
     }
 
-    return MaterialLoadResult { .geometry_stage_loaded = geometry_stage_loaded };
+    return result;
 }
 
 namespace
@@ -1289,10 +1499,8 @@ const char* EffectPublicationMaterialPath(uint32_t scene_version) {
 }
 
 bool LoadEffectPublicationSource(ParseContext& context, wpscene::WPMaterial& material) {
-    nlohmann::json json;
-    return PARSE_JSON(fs::GetFileContent(*context.vfs,
-                                        EffectPublicationMaterialPath(context.scene->authoredVersion)),
-                      json) && material.FromJson(json);
+    return wpscene::LoadMaterialAsset(*context.vfs, EffectPublicationMaterialPath(context.scene->authoredVersion),
+                               material);
 }
 
 void SetNeutralPublicationModulation(ShaderValueMap& values) {
@@ -1435,12 +1643,6 @@ TextureSample ResolvePrimaryMaterialSampler(const Scene& scene, const SceneMater
     return {};
 }
 
-bool PrimaryMaterialTextureIsSprite(const Scene& scene, const SceneMaterial& material) {
-    if (material.textures.empty() || material.Texture(0).empty()) return false;
-    const auto texture_it = scene.textures.find(material.Texture(0));
-    return texture_it != scene.textures.end() && texture_it->second.isSprite;
-}
-
 void MergeImageSourceProgramBindings(SceneMaterial& material, const SceneMaterial& variant) {
     // Both executables address the same authored bindings. Install additional reflected
     // slots once, before script registration, then leave their live values untouched during
@@ -1454,8 +1656,10 @@ void MergeImageSourceProgramBindings(SceneMaterial& material, const SceneMateria
                                            variant.systemTextureBindings.end());
     material.systemTextureReferences.insert(variant.systemTextureReferences.begin(),
                                              variant.systemTextureReferences.end());
-    material.userTextureBindings.insert(variant.userTextureBindings.begin(),
-                                         variant.userTextureBindings.end());
+    for (const auto& [slot, binding] : variant.userTextureBindings) {
+        auto [it, inserted] = material.userTextureBindings.emplace(slot, binding);
+        if (!inserted && !it->second.active && binding.active) it->second = binding;
+    }
     for (size_t slot = 0; slot < variant.textures.size(); ++slot) {
         if (slot >= material.textures.size()) {
             material.textures.push_back(variant.textures[slot]);
@@ -1497,10 +1701,8 @@ bool LoadImageMaskedDrawMaterials(
     LoadUserShaderValue(programs->clipped, image.material, clipped_info, context.user_properties);
 
     wpscene::WPMaterial mask_source;
-    nlohmann::json mask_json;
-    if (!PARSE_JSON(fs::GetFileContent(*context.vfs,
-                                      "/assets/materials/util/clippingmaskimage4.json"), mask_json) ||
-        !mask_source.FromJson(mask_json)) {
+    if (!wpscene::LoadMaterialAsset(*context.vfs, "/assets/materials/util/clippingmaskimage4.json",
+                             mask_source)) {
         LOG_ERROR("SceneImageMaskedMaterial: layer=%d name='%s' mask material load failed",
                   image.id, image.name.c_str());
         return false;
@@ -2199,7 +2401,7 @@ void LoadModelCameraPaths(ParseContext& context, const wpscene::WPSceneCamera& a
     for (const auto& relative_path : authored_camera.paths) {
         const std::string asset_path = "/assets/" + relative_path;
         nlohmann::json    camera_path_json;
-        if (! context.vfs->Contains(asset_path) ||
+        if (! context.vfs->Require(asset_path) ||
             ! PARSE_JSON(fs::GetFileContent(*context.vfs, asset_path), camera_path_json)) {
             LOG_ERROR("Scene3DModelCameraPath: failed to read path='%s'", relative_path.c_str());
             continue;
@@ -2289,10 +2491,12 @@ void ParseCamera(ParseContext& context, const wpscene::WPScene& scene_config) {
     // Construct the canvas camera from its authored extent. Scene zoom is floating-point
     // projection state and is applied by camera selection below; narrowing it into an integer
     // divisor here loses fractional values and prevents sub-unit zoom from loading any scene.
+    // The canvas has a fixed, symmetric depth range. Project near/far
+    // settings belong to the perspective camera.
     scene.cameras["global"] = std::make_shared<SceneCamera>(context.ortho_w,
                                                             context.ortho_h,
-                                                            -5000.0f,
-                                                            5000.0f);
+                                                            -2000.0f,
+                                                            2000.0f);
     scene.activeCamera      = scene.cameras.at("global").get();
     Vector3f cori { (float)context.ortho_w / 2.0f, (float)context.ortho_h / 2.0f, 0 },
         cscale { 1.0f, 1.0f, 1.0f }, cangle(Vector3f::Zero());
@@ -2632,6 +2836,8 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
             .size = wpimgobj.size,
             .alignment = wpimgobj.alignment,
             .copy_background = wpimgobj.copybackground,
+            .alpha = ClampParserOpacityScalar(wpimgobj.alpha),
+            .brightness = wpimgobj.brightness,
         });
 
     const int32_t count_eff = static_cast<int32_t>(wpimgobj.effects.size());
@@ -2682,6 +2888,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
         for (const auto& mask : puppet->masks) {
             if (context.scene->textures.count(mask.material) != 0) continue;
             const auto& header = context.scene->imageParser->ParseHeader(mask.material);
+            if (header.count <= 0) return;
             context.scene->RegisterTextureFromHeader(mask.material, header);
         }
     }
@@ -2700,8 +2907,15 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
 
     SceneMaterial     material;
     WPShaderValueData svData;
+    if (wpimgobj.config.billboard) {
+        svData.sprite_space = wpimgobj.config.camera_relative
+            ? WPShaderValueData::SpriteSpace::CameraRelative
+            : WPShaderValueData::SpriteSpace::World;
+        svData.sprite_probe_scale = wpimgobj.config.occlusion_test_scale;
+    }
     TextureSample     source_sampler;
     std::string       primary_source_texture;
+    MaterialLoadResult source_info;
     WPPuppetLayer     shared_puppet_pose;
     if (hasAnimatedPuppetMesh) {
         shared_puppet_pose = WPPuppetLayer(puppet->puppet);
@@ -2729,18 +2943,19 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
         baseConstSvs["g_UserAlpha"]  = initial_alpha;
         baseConstSvs["g_Brightness"] = wpimgobj.brightness;
 
+        // The image publishes layer opacity through g_Alpha and g_Color4.
+        // Separate material inputs retain their defaults and authored bindings.
         shaderInfo.baseConstSvs = baseConstSvs;
+        shaderInfo.baseConstSvs.erase("g_UserAlpha");
+        shaderInfo.baseConstSvs.erase("g_Brightness");
 
-        if (! LoadMaterial(vfs,
-                           wpimgobj.material,
-                           context.scene.get(),
-                           &material,
-                           &svData,
-                           context.user_properties,
-                           &shaderInfo)) {
-            LOG_ERROR("load imageobj '%s' material faild", wpimgobj.name.c_str());
+        const auto loaded = LoadMaterial(vfs, wpimgobj.material, context.scene.get(), &material,
+                                         &svData, context.user_properties, &shaderInfo);
+        if (!loaded) {
+            LOG_ERROR("Image layer '%s' could not load its material", wpimgobj.name.c_str());
             return;
-        };
+        }
+        source_info = *loaded;
         LoadConstvalue(material, wpimgobj.material, shaderInfo);
         LoadUserShaderValue(material, wpimgobj.material, shaderInfo, context.user_properties);
         source_sampler = ResolvePrimaryMaterialSampler(*context.scene, material);
@@ -2772,7 +2987,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
     std::optional<SceneImageEffectLayer::DirectPuppetSource> direct_puppet_source;
     if (hasEffect && puppet && (hasStaticImageMesh || puppet->HasImageSkinning()) &&
         !puppet->HasImagePrivateChunk() &&
-        !PrimaryMaterialTextureIsSprite(*context.scene, material) &&
+        !source_info.primary_sprite &&
         !is_offscreen_dependency_source && !has_shader_color_blend &&
         !wpimgobj.config.passthrough) {
         direct_puppet_source.emplace();
@@ -2820,12 +3035,15 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
     auto&     mesh   = *spMesh;
     const bool source_mapping_pending = IsImageLayerCompositeTex(primary_source_texture) &&
         !context.scene->renderTargets.contains(primary_source_texture);
+    ImageCardMapping mapping;
 
     {
-        const bool primary_texture_is_sprite =
-            PrimaryMaterialTextureIsSprite(*context.scene, material);
-        std::array<float, 2> mapRate { 1.0f, 1.0f };
-        if (! wpimgobj.nopadding && !source_mapping_pending &&
+        if (primary_source_texture == SpecTex_Default && !wpimgobj.config.passthrough &&
+            !wpimgobj.fullscreen && !wpimgobj.config.billboard) {
+            const auto size = OutputFramebufferEffectTargetSize(context);
+            mapping = ResolveImageCardMapping(size[0], size[1], size[0], size[1],
+                                              wpimgobj.nopadding);
+        } else if (!wpimgobj.config.billboard && !source_mapping_pending &&
             exists(material.customShader.constValues, WE_GLTEX_RESOLUTION_NAMES[0])) {
             const auto& r = material.customShader.constValues.at(WE_GLTEX_RESOLUTION_NAMES[0]);
             const std::array<float, 2> padded_map_rate { r[2] / r[0], r[3] / r[1] };
@@ -2838,7 +3056,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
              * a partial frame over the authored layer. Keep sprite cards in frame-local [0, 1]
              * space while preserving the physical/content resolution contract for shader users.
              */
-            if (primary_texture_is_sprite) {
+            if (source_info.primary_sprite) {
                 if (padded_map_rate[0] != 1.0f || padded_map_rate[1] != 1.0f) {
                     LOG_INFO("SceneImageCardUvContract: layer=%d name='%s' texture='%s' "
                              "physical=[%.0f %.0f] content=[%.0f %.0f] "
@@ -2855,9 +3073,14 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                              padded_map_rate[1]);
                 }
             } else {
-                mapRate = padded_map_rate;
+                mapping = ResolveImageCardMapping(r[0], r[1], r[2], r[3], wpimgobj.nopadding);
             }
+        } else if (!wpimgobj.config.billboard && primary_source_texture.empty() &&
+                   !wpimgobj.config.passthrough && !wpimgobj.fullscreen) {
+            mapping = ResolveImageCardMapping(wpimgobj.size[0], wpimgobj.size[1],
+                                              wpimgobj.size[0], wpimgobj.size[1], wpimgobj.nopadding);
         }
+        const auto& card_uvs = mapping.direct;
 
         if (hasAnimatedPuppetMesh) {
             if (hasEffect) {
@@ -2866,7 +3089,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                 // material; masked ranges select their separate clipped executable. Both
                 // consume the original mesh and the same immutable owner pose.
                 GenCardMesh(
-                    mesh, { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] }, mapRate);
+                    mesh, { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] }, card_uvs);
                 WPMdlParser::GenPuppetMesh(effct_final_mesh, *puppet);
             } else {
                 svData.puppet_layer = shared_puppet_pose;
@@ -2880,7 +3103,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                 // draw then uses the authored mesh to clip the resolved image without skinning;
                 // an effect's custom vertex shader must not replace this final crop geometry.
                 GenCardMesh(
-                    mesh, { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] }, mapRate);
+                    mesh, { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] }, card_uvs);
                 WPMdlParser::GenPuppetMesh(effct_final_mesh, *puppet);
             } else {
                 // No-effect static image puppets can draw the authored mesh directly. This keeps
@@ -2901,9 +3124,9 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
             }
             const auto source_mesh_size = wpimgobj.size;
             GenCardMesh(
-                mesh, { (uint16_t)source_mesh_size[0], (uint16_t)source_mesh_size[1] }, mapRate);
+                mesh, { (uint16_t)source_mesh_size[0], (uint16_t)source_mesh_size[1] }, card_uvs);
             GenCardMesh(effct_final_mesh,
-                        { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] });
+                        { (uint16_t)wpimgobj.size[0], (uint16_t)wpimgobj.size[1] }, mapping.output);
         }
     }
     mesh.SetMaskedDrawMaterials(masked_materials);
@@ -2928,15 +3151,8 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
         // Construct the card in its unit UV domain while the source name is unresolved. No draw
         // can consume this provisional mapping: both cold scene loading and dynamic creation
         // complete their pending metadata before registering scripts or preparing render passes.
-        // Keep a separate wrapper sharing these exact bytes because source selection can later
-        // select another mesh on the authored node. Only generated cards own this UV mapping;
-        // an imported image/puppet mesh retains its authored coordinates.
-        auto source_geometry = std::make_shared<SceneMesh>();
-        source_geometry->ChangeMeshDataFrom(mesh);
         context.pending_image_source_mappings.push_back({
-            source_geometry, mesh.SharedMaterial(), wpimgobj.id,
-            !wpimgobj.nopadding &&
-                (hasEffect || (!hasAnimatedPuppetMesh && !hasStaticImageMesh)),
+            mesh.SharedMaterial(), wpimgobj.id,
             hasEffect ? std::make_optional(destination_policy) : std::nullopt,
         });
     }
@@ -2946,9 +3162,11 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
         image_owner, spImgNode, mesh, SceneImageSource::Policy {
             .observe_changes = !wpimgobj.fullscreen && !wpimgobj.config.passthrough,
             .autosize = source_autosize,
-            .crop_card_uvs = !wpimgobj.nopadding &&
+            .crop_card_uvs = !wpimgobj.config.billboard &&
                 (hasEffect || (!hasAnimatedPuppetMesh && !hasStaticImageMesh)),
-        }, std::move(source_metadata)));
+            .generated_output_card = hasEffect && !hasAnimatedPuppetMesh && !hasStaticImageMesh,
+            .no_padding = wpimgobj.nopadding,
+        }, std::move(source_metadata), mapping));
     RegisterUserShaderValueBindings(
         context, wpimgobj.material, shaderInfo, spImgNode.get(), wpimgobj.id, wpimgobj.name);
 
@@ -3266,11 +3484,9 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
 static bool ConfigureTextFramebufferSource(ParseContext& context, SceneTextPrimitive& primitive,
                                             SceneImageEffectLayer& effect_layer,
                                             const WPShaderValueData& transform_data) {
-    nlohmann::json json;
     wpscene::WPMaterial source;
-    if (!PARSE_JSON(fs::GetFileContent(*context.vfs,
-                                      "/assets/materials/util/composelayer_clearalpha.json"), json) ||
-        !source.FromJson(json)) {
+    if (!wpscene::LoadMaterialAsset(*context.vfs, "/assets/materials/util/composelayer_clearalpha.json",
+                             source)) {
         LOG_ERROR("SceneTextFramebufferSource: layer=%d failed to load source material",
                   primitive.object.id);
         return false;
@@ -3355,6 +3571,13 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
     // part of the contract can later change padding and destination extent without discarding the
     // authored effect materials or creating a second text representation.
 
+    // Only leaf layers can wait. A child, an anchored neighbour or a
+    // separate pass consuming this layer can need its size while hidden.
+    const bool defer_layout = !context.scene->IsLayerVisible(text_obj.id) &&
+        !context.dependent_parent_ids.contains(text_obj.id) &&
+        !render_contract.uses_private_dependency_bridge && text_obj.attachment.empty() &&
+        (text_obj.anchor.empty() || text_obj.anchor == "none") &&
+        CanDeferExternalFont(*context.vfs, text_obj.font);
     std::shared_ptr<SceneTextPrimitive> primitive;
     std::string                         error;
     if (! BuildSceneTextPrimitive(
@@ -3364,10 +3587,12 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
             0,
             context.scene->textRenderScale,
             &primitive,
-            &error)) {
+            &error,
+            defer_layout)) {
         LOG_ERROR("build text primitive '%s' failed: %s", text_obj.name.c_str(), error.c_str());
         return;
     }
+    if (defer_layout) context.scene->deferredTextLayerIds.insert(text_obj.id);
 
     const bool has_effect = render_contract.RequiresBridge();
     auto       spTextNode = std::make_shared<SceneNode>(Vector3f(text_obj.origin.data()),
@@ -3761,7 +3986,11 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
     } else if (light_obj.light == "lspot" || light_obj.light == "spot") {
         light.setType(SceneLightType::Spot);
     } else if (light_obj.light == "ldirectional" || light_obj.light == "directional") {
-        light.setType(SceneLightType::Directional);
+        // Keep the layer available to scripts even when it has no entry
+        // in the material's directional array or cascade atlas.
+        const bool assigned = context.next_directional_slot < context.scene->lighting.directional;
+        if (assigned) ++context.next_directional_slot;
+        light.setType(assigned ? SceneLightType::Directional : SceneLightType::Other);
     } else if (light_obj.light == "ltube" || light_obj.light == "tube") {
         light.setType(SceneLightType::Tube);
     } else {
@@ -4122,13 +4351,14 @@ std::string GetObjectName(const WPObjectVar& obj) {
 
 // Registers authored identity and ancestry before materialization. A composition's resource
 // requirements include its authored children, including children appearing later in scene order.
-// Parent ids therefore belong to this prepass; runtime node/material handles and resolved
-// visibility remain in their respective registrars.
+// A hidden ancestor may follow its children in scene order. Register the
+// initial local visibility with each parent link before allocating resources.
 template <typename ValueT>
 void FillSceneObjectIdentityFor(Scene& scene, const ValueT& value) {
     if (value.id == 0) return;
     auto& object = scene.EnsureSceneObject(value.id);
     object.SetName(value.name);
+    if constexpr (requires { value.visible; }) object.SetLocalVisible(value.visible);
     if constexpr (std::is_same_v<ValueT, wpscene::WPSoundObject>) {
         object.SetKind(SceneObjectKind::Sound);
         return;
@@ -4227,7 +4457,8 @@ bool ParseDynamicSceneObject(ParseContext& context, const nlohmann::json& object
             ResolveObjectVisibility(object.visible, object.visible_binding, user_properties);
     };
 
-    if (object_json.contains("image") && ! object_json.at("image").is_null()) {
+    if ((object_json.contains("image") && !object_json.at("image").is_null()) ||
+        (object_json.contains("sprite") && object_json.at("sprite").is_string())) {
         wpscene::WPImageObject object;
         if (! object.FromJson(object_json, *context.vfs)) return false;
         resolve_visibility(object);
@@ -4359,8 +4590,7 @@ bool wallpaper::CreateDynamicSceneLayer(
     nlohmann::json normalized_object_json = object_json;
     int32_t        layer_id               = 0;
     GET_JSON_NAME_VALUE_NOWARN(normalized_object_json, "id", layer_id);
-    if (layer_id <= 0 || scene.HasLayerNodeSlot(layer_id) ||
-        ! scene.GetLayerRuntimeNodes(layer_id).empty()) {
+    if (layer_id <= 0 || scene.FindSceneObject(layer_id) != nullptr) {
         layer_id                     = AllocateDynamicLayerId(scene);
         normalized_object_json["id"] = layer_id;
     }
@@ -4372,6 +4602,13 @@ bool wallpaper::CreateDynamicSceneLayer(
     const auto property_animation_start = scene.propertyAnimationRegistrations.size();
     const auto script_start             = scene.scriptRegistrations.size();
     if (! ParseDynamicSceneObject(context, normalized_object_json, user_properties, &layer_id)) {
+        // The owner record and material callbacks are allocated before the first
+        // drawable is published. Failed construction must leave the id available
+        // for a later createLayer call when its dependencies have been supplied.
+        scene.bindingRegistrations.resize(binding_start);
+        scene.propertyAnimationRegistrations.resize(property_animation_start);
+        scene.scriptRegistrations.resize(script_start);
+        scene.DestroySceneObject(layer_id);
         return false;
     }
     CompleteImageSourceMappings(context);
@@ -4468,7 +4705,8 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
             initial_layer_config_json_by_id[object_id] = obj.dump();
         }
 
-        if (obj.contains("image") && ! obj.at("image").is_null()) {
+        if ((obj.contains("image") && !obj.at("image").is_null()) ||
+            (obj.contains("sprite") && obj.at("sprite").is_string())) {
             AddWPObject<wpscene::WPImageObject>(wp_objs, obj, vfs, user_properties);
         } else if (obj.contains("particle") && ! obj.at("particle").is_null()) {
             AddWPObject<wpscene::WPParticleObject>(wp_objs, obj, vfs, user_properties);
@@ -4551,8 +4789,17 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     }
 
     InitContext(context, vfs, sc, scene_id);
+    // During graph construction many material instances resolve the same
+    // texture. Reuse successful file headers for this parse only. Runtime
+    // replacements and subsequent loads must observe the current file.
+    auto* const images = AsSyntheticImageParser(context.scene->imageParser.get());
+    if (images) images->CacheHeadersDuringLoad(true);
     context.scene->geometryShadersEnabled = options.geometry_shaders;
     context.scene->bloom.quality = options.postprocessing_quality;
+    // The material layout depends on shadow resources. Choose the same
+    // settings here and when the render graph creates the atlas and volumes.
+    context.scene->shadows.quality = options.shadows_quality;
+    context.scene->volumetrics.quality = options.volumetrics_quality;
     // Material eligibility belongs to the authored scene at load time. Read literal flags
     // or a property's initial value without evaluating its user binding or script; the live
     // Bloom state parsed above has a different lifetime and must not select shader families.
@@ -4648,6 +4895,18 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     // built only after the parse context has reached the same identity state as authored shaders.
     ConfigureSceneBloomPass(context);
 
+    // Directional lights occupy explicitly declared slots. Limit the
+    // declaration to actual objects before allocating any shader arrays.
+    int directional_slots = 0;
+    if (general_json != json.end() && general_json->is_object()) {
+        const auto config = general_json->find("lightconfig");
+        if (config != general_json->end() && config->is_object()) {
+            const auto count = config->find("directional");
+            if (count != config->end() && count->is_number_integer() && *count > 0)
+                directional_slots = static_cast<int>(
+                    std::min<uint64_t>(count->get<uint64_t>(), wp_objs.size()));
+        }
+    }
     context.scene->lighting = {};
     for (const auto& obj : wp_objs) {
         const auto* light_obj = std::get_if<wpscene::WPLightObject>(&obj);
@@ -4661,7 +4920,12 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
             context.scene->lighting.spot_shadow.push_back(light_obj->castshadows ? 1 : 0);
             context.scene->lighting.spot_cookie.push_back(
                 (light_obj->usecookie && ! light_obj->cookie.empty()) ? 1 : 0);
+            // LightingV1 has a single shared projection sampler. Bind the first
+            // active projection in scene order before materials are evaluated.
+            auto& cookie = context.scene->lighting.cookie_texture;
+            if (cookie.empty() && light_obj->usecookie) cookie = light_obj->cookie;
         } else if (token == "ldirectional" || token == "directional") {
+            if (context.scene->lighting.directional >= directional_slots) continue;
             context.scene->lighting.directional++;
             context.scene->lighting.directional_shadow.push_back(light_obj->castshadows ? 1 : 0);
         } else if (token == "ltube" || token == "tube") {
@@ -4742,6 +5006,7 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
 
     ConfigureSceneVolumetricsImpl(*context.scene, *context.vfs);
 
+    if (images) images->CacheHeadersDuringLoad(false);
     return context.scene;
 }
 

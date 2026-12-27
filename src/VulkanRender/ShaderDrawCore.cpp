@@ -667,6 +667,9 @@ ShaderDrawRenderState wallpaper::vulkan::BuildShaderDrawRenderState(
     state.color_blend.colorWriteMask = color_mask;
 
     const auto blend_mode = desc.blend_override.value_or(material.blenmode);
+    // Rejected samples must retain the destination color. Keep the coverage decision
+    // with the effective blend state, including for single-sample and clipped draws.
+    desc.alpha_to_coverage = blend_mode == BlendMode::AlphaToCoverage;
     SetBlend(blend_mode, state.color_blend);
     ApplyPremultipliedSourceBlend(desc, writes_alpha, state.color_blend);
     ApplyAlphaWritePolicy(desc.alpha_write_policy, writes_alpha, state.color_blend);
@@ -682,8 +685,7 @@ ShaderDrawRenderState wallpaper::vulkan::BuildShaderDrawRenderState(
                  material.name.c_str(), desc.output.c_str(), static_cast<int>(material.blenmode),
                  desc.blend_override ? static_cast<int>(*desc.blend_override) : -1,
                  static_cast<int>(blend_mode), static_cast<unsigned>(desc.sample_count),
-                 desc.alpha_to_coverage && desc.sample_count > VK_SAMPLE_COUNT_1_BIT
-                     ? "true" : "false",
+                 desc.alpha_to_coverage ? "true" : "false",
                  state.color_blend.blendEnable, state.color_blend.srcColorBlendFactor,
                  state.color_blend.dstColorBlendFactor, state.color_blend.colorBlendOp,
                  state.color_blend.srcAlphaBlendFactor, state.color_blend.dstAlphaBlendFactor,
@@ -834,6 +836,8 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
             // and decoded frames already become shader-readable in their
             // upload commands. Rebuild these dependencies with the bindings
             // whenever a resize or graph change replaces a physical image.
+            if (i == wallpaper::kShadowDepthSlot && opt->allocation_owner && rt.comparisonDepth)
+                opt->sampler = *opt->allocation_owner->raw_depth_sampler;
             const bool depth = rt.comparisonDepth || tex_name == wallpaper::SpecTex_ShadowAtlas;
             desc.input_stages |= depth ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                        : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -936,7 +940,6 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
     auto& rt = output_it->second;
     desc.sample_count      = VK_SAMPLE_COUNT_1_BIT;
     desc.resolve_msaa      = false;
-    desc.alpha_to_coverage = false;
     desc.vk_resolve        = {};
     if (ShaderDrawCanUseMsaa(scene, tex_name, desc.resolved_scene_color)) {
         const auto ms_it = scene.renderTargets.find(wallpaper::SpecTex_DefaultMS);
@@ -949,12 +952,6 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
                     std::max(1u, ms_it->second.sample_count > 0
                                      ? static_cast<uint>(ms_it->second.sample_count)
                                      : 1u));
-                if (desc.draw.Valid() && desc.draw.Mesh() != nullptr &&
-                    desc.draw.Mesh()->Material() != nullptr) {
-                    desc.alpha_to_coverage = desc.blend_override.value_or(
-                        desc.draw.Mesh()->Material()->blenmode) ==
-                        wallpaper::BlendMode::AlphaToCoverage;
-                }
                 return true;
             }
         }
@@ -1070,6 +1067,7 @@ bool RecreateCustomShaderPassFramebuffer(const Device& device, RenderingResource
 }
 
 bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResources& rr) {
+    m_sprite_query.reset();
     // Prepared passes can survive resource-only refreshes, so keep the live scene pointer current
     // before binding render targets and before text/effect diagnostics read bridge metadata.
     m_desc.scene = &scene;
@@ -1231,8 +1229,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
 
         GraphicsPipeline pipeline;
         pipeline.multisample.rasterizationSamples = m_desc.sample_count;
-        pipeline.multisample.alphaToCoverageEnable =
-            m_desc.alpha_to_coverage && m_desc.sample_count > VK_SAMPLE_COUNT_1_BIT;
+        pipeline.multisample.alphaToCoverageEnable = m_desc.alpha_to_coverage;
         ApplyShaderDrawMaterialPipelineState(*mesh.Material(), m_desc, pipeline);
         m_desc.pipeline.debug_name =
             "CustomShaderPass[node=" +
@@ -1454,6 +1451,27 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
         m_desc.update_dynamic_mesh_op = std::move(update_dyn_buf_op);
     }
 
+    for (const auto& [name, binding] : ref.binding_map) {
+        if (binding.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) continue;
+        const auto& words = mesh.Material()->customShader.shader->storage_words;
+        const auto size = words.size() * sizeof(uint32_t);
+        // Immutable input shares the static mesh staging buffer. Refuse
+        // unbound inputs before creating a pipeline that could read them.
+        if (m_desc.storage_buf || !size || size > device.limits().maxStorageBufferRange ||
+            (name != "g_MorphBuffer" && name != "g_LClusterData")) {
+            LOG_ERROR("Missing or unsupported shader data '%s' for '%s'", name.c_str(),
+                      mesh.Material()->name.c_str());
+            return false;
+        }
+        if (!rr.vertex_buf->allocateSubRef(size, m_desc.storage_buf,
+                                           device.limits().minStorageBufferOffsetAlignment))
+            return false;
+        if (!rr.vertex_buf->writeToBuf(m_desc.storage_buf,
+                                      { reinterpret_cast<const uint8_t*>(words.data()), size }))
+            return false;
+        m_desc.storage_binding = binding.binding;
+    }
+
     if (!ref.blocks.empty() || m_extension != nullptr) {
         std::optional<ShaderReflected::Block> block;
         if (!ref.blocks.empty()) {
@@ -1499,6 +1517,9 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
              reflection_raster = m_desc.reflection_raster,
              reflection_snapshot = m_desc.reflection_snapshot,
              effect_snapshot_camera = m_desc.effect_snapshot_camera,
+             sprite_query = &m_sprite_query,
+             query_device = m_desc.shared_depth && device.features().occlusionQueryPrecise
+                 ? &device : nullptr,
              uniform_writes = &m_trace_uniform_writes,
              textures = &m_desc.textures]() {
                 const auto trace_uniforms = uniform_writes->beginUpdate();
@@ -1523,6 +1544,9 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
                     if (block) WriteMaterialUniforms(buf, *bufref, *block, *material);
                     if (extension != nullptr) extension->updateMaterialUniforms(buf, *material);
                 }
+                SpriteProbeFrame probe;
+                if (query_device && *sprite_query)
+                    probe.visiblePixels = (*sprite_query)->collect(*query_device);
                 const ShaderUniformOverrides overrides {
                     .camera_name = camera_override,
                     .use_active_camera_for_uniforms = use_active_camera_for_uniforms,
@@ -1534,8 +1558,11 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
                     .reflection_snapshot = reflection_snapshot,
                     .effect_snapshot_camera = effect_snapshot_camera,
                     .textures = std::span<const std::string>(*textures),
+                    .spriteProbe = query_device ? &probe : nullptr,
                 };
                 shader_updater->UpdateUniforms(draw, sprites, std::ref(update_unf_op), &overrides);
+                if (probe.next && !*sprite_query) *sprite_query = std::make_unique<SpriteOcclusion>();
+                if (*sprite_query) (*sprite_query)->update(probe.next);
                 // update image slot for sprites
                 {
                     for (auto& [i, sp] : sprites) {
@@ -1612,10 +1639,6 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
         m_desc.sample_count = static_cast<VkSampleCountFlagBits>(
             std::max(1, scene.MsaaSampleCount()));
         m_desc.resolve_msaa = false;
-        if (mesh.Material() != nullptr) {
-            m_desc.alpha_to_coverage = m_desc.blend_override.value_or(
-                mesh.Material()->blenmode) == BlendMode::AlphaToCoverage;
-        }
     }
     auto render_state = BuildShaderDrawRenderState(*mesh.Material(), m_desc);
     const auto attachment = ResolveShaderDrawAttachment(m_desc);
@@ -1632,8 +1655,7 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
 
     GraphicsPipeline pipeline;
     pipeline.multisample.rasterizationSamples = m_desc.sample_count;
-    pipeline.multisample.alphaToCoverageEnable =
-        m_desc.alpha_to_coverage && m_desc.sample_count > VK_SAMPLE_COUNT_1_BIT;
+    pipeline.multisample.alphaToCoverageEnable = m_desc.alpha_to_coverage;
     ApplyShaderDrawMaterialPipelineState(*mesh.Material(), m_desc, pipeline);
     m_desc.pipeline.debug_name =
         "CustomShaderPassWarmup[node=" +
@@ -1951,6 +1973,10 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
     if (m_desc.ubo_buf) {
         descriptors.uniform(0, rr.dyn_buf->gpuBuf(), m_desc.ubo_buf.offset, m_desc.ubo_buf.size);
     }
+    if (m_desc.storage_buf) {
+        descriptors.storage(m_desc.storage_binding, rr.vertex_buf->gpuBuf(),
+                            m_desc.storage_buf.offset, m_desc.storage_buf.size);
+    }
     if (!descriptors.bind(rr, m_desc.pipeline)) return;
 
     if (!m_desc.input_barriers.empty()) {
@@ -1976,7 +2002,12 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
         .clearValueCount = clear_count,
         .pClearValues    = clear_values.data(),
     };
+    // Reset outside the pass and sample its depth before this material can
+    // modify it. The regular draw rebinds both dynamic viewport and scissor.
+    const bool probe = m_sprite_query && m_sprite_query->reset(
+        device, rr, m_desc, ShaderDrawColorFormat(*m_desc.scene, m_desc.output));
     cmd.BeginRenderPass(pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
+    if (probe) m_sprite_query->record(cmd);
     if (m_desc.clear_before_draw) {
         TraceRenderCommand(rr, "shader-clear", "recorded", m_desc.output, m_desc.vk_output,
                            m_desc.layer_id, m_desc.reflection_pass);
@@ -2085,6 +2116,7 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
 }
 
 void ShaderDrawCore::destroy(RenderingResources& rr) {
+    m_sprite_query.reset();
     m_desc.update_op              = {};
     m_desc.update_dynamic_mesh_op = {};
     if (m_extension != nullptr) m_extension->destroy(rr);
@@ -2108,6 +2140,10 @@ void ShaderDrawCore::destroy(RenderingResources& rr) {
     if (m_desc.index_buf && mesh_buf) {
         mesh_buf->unallocateSubRef(m_desc.index_buf);
         m_desc.index_buf = {};
+    }
+    if (m_desc.storage_buf && rr.vertex_buf) {
+        rr.vertex_buf->unallocateSubRef(m_desc.storage_buf);
+        m_desc.storage_buf = {};
     }
     rr.dyn_buf->unallocateSubRef(m_desc.ubo_buf);
     m_desc.ubo_buf = {};

@@ -70,6 +70,9 @@ private:
     const Device& m_device;
     std::optional<std::string> m_render_node;
     std::vector<std::unique_ptr<Entry>> m_entries;
+    // A completed acquisition failure has a known non-playing state even
+    // when no decoder could be associated with the material slot.
+    std::unordered_set<std::string> m_unavailable;
     bool m_globally_paused { false };
     // Keep completion identities unique across decoder retirement and recreation within this
     // cache. Reusing a texture key must not hide its next completion from an existing listener.

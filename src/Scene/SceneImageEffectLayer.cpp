@@ -1,4 +1,5 @@
 #include "SceneImageEffectLayer.h"
+#include "ImageCard.hpp"
 #include "SceneNode.h"
 #include "SceneObject.h"
 #include "Scene.h"
@@ -426,12 +427,8 @@ void SceneImageEffectLayer::RefreshSourceTexture(
         // Mutate the retained source payload, not the owner's currently selected mesh. Direct
         // draws keep their authored card/UVs, imported puppet sources keep their auxiliary
         // coordinates, and reflected/main source consumers share the new payload revision.
-        const float half_width = static_cast<float>(allocation[0]) * 0.5f;
-        const float half_height = static_cast<float>(allocation[1]) * 0.5f;
-        m_prelighting_source->mesh->GetVertexArray(0).SetVertex(WE_IN_POSITION, std::array {
-            -half_width, half_height, 0.0f, -half_width, -half_height, 0.0f,
-            half_width, half_height, 0.0f, half_width, -half_height, 0.0f,
-        });
+        m_prelighting_source->mesh->GetVertexArray(0).SetVertex(
+            WE_IN_POSITION, ImageCardPositions(allocation[0], allocation[1]));
         m_prelighting_source->mesh->SetDirty();
     }
     m_destination_uses_card_size = card_sized;
@@ -448,6 +445,7 @@ void SceneImageEffectLayer::ResolveOwnerDraw(Scene& scene) {
     auto& mesh = *mesh_ptr;
     const bool direct = UsesDirectDraw();
     const bool prelighting = UsesPrelightingSource();
+    if (const auto& source = m_owner.ImageSource()) source->SelectPrivateDraw(!direct);
     // A composition source always draws the owner's card. Only an ordinary image selects the
     // alternate texture-space card or auxiliary puppet stream. Drawing into the restored
     // destination uses the authored image geometry/material instead. Re-select both blend and

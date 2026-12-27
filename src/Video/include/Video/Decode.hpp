@@ -17,6 +17,7 @@ namespace wallpaper::video {
 struct Stream {
     uint64_t size;
     std::function<bool(uint64_t, std::span<uint8_t>)> read;
+    bool matroska {};
 };
 using Source = std::variant<const char*, Stream>;
 

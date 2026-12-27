@@ -18,6 +18,7 @@ using SceneLoadErrorCallback = std::function<void(const std::string&)>;
 
 constexpr std::string_view PROPERTY_SOURCE               = "source";
 constexpr std::string_view PROPERTY_ASSETS               = "assets";
+constexpr std::string_view PROPERTY_BUILTIN_SHADERS      = "builtin-shaders";
 constexpr std::string_view PROPERTY_FPS                  = "fps";
 constexpr std::string_view PROPERTY_REFLECTIONS          = "reflections";
 constexpr std::string_view PROPERTY_VOLUMETRICS          = "volumetrics";
@@ -54,6 +55,7 @@ public:
 
     void initVulkan(const RenderInitInfo&);
     bool vulkanInitFailed() const;
+    bool userTextureRetryPending() const;
     void setOffscreenFrameReleaseCallback(
         vulkan::OffscreenFrameReleaseCallback callback);
     void setOffscreenFrameReadyCallback(
@@ -81,6 +83,7 @@ public:
     // frames made visible to the exported swapchain so a consumer can prove none were skipped.
     bool     flush(std::chrono::milliseconds timeout);
     bool     sceneLoaded() const;
+    bool     sceneLoadFailed() const;
     uint64_t publishedFrameCount() const;
 #endif
 

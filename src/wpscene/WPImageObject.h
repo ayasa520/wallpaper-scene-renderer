@@ -31,6 +31,9 @@ public:
         // `fullscreenlayer.json`): the layer is a routing helper whose destination stays active
         // while its children draw. Read from the model JSON, not from the scene object.
         bool passthrough { false };
+        bool billboard { false };
+        bool camera_relative { false };
+        float occlusion_test_scale { 2.0f };
     };
     bool                       FromJson(const nlohmann::json&, fs::VFS&);
     int32_t                    id { 0 };

@@ -21,6 +21,8 @@ public:
         std::array<uint32_t, 2> output_extent {};
         int32_t postprocessing_quality { 1 };
         bool geometry_shaders { true };
+        int32_t shadows_quality { 2 };
+        int32_t volumetrics_quality { 2 };
     };
 
     std::shared_ptr<Scene> Parse(std::string_view scene_id, const std::string&,
@@ -39,6 +41,7 @@ bool CreateDynamicSceneLayer(Scene&                                      scene,
                              int32_t*                                    out_layer_id                         = nullptr);
 
 bool ConfigureSceneVolumetrics(Scene& scene, fs::VFS& vfs);
+bool SceneHasShadowLights(const Scene& scene);
 bool RefreshGeneratedSceneModelLayer(Scene& scene, int32_t layer_id,
                                      const UserPropertyMap* user_properties);
 bool ConfigureSceneBloom(Scene& scene, fs::VFS& vfs);

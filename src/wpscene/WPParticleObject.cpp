@@ -1,4 +1,5 @@
 #include "WPParticleObject.h"
+#include "wpscene/WPMaterial.h"
 
 #include "Utils/Logging.h"
 #include "Fs/VFS.h"
@@ -11,6 +12,19 @@ using namespace wallpaper::wpscene;
 
 namespace
 {
+
+bool LoadParticleMaterial(wallpaper::fs::VFS& vfs, std::string_view name, WPMaterial& material) {
+    return LoadMaterialAsset(vfs, "/assets/" + std::string(name), material);
+}
+
+bool LoadParticle(wallpaper::fs::VFS& vfs, const std::string& name, Particle& particle) {
+    const auto path = "/assets/" + name;
+    nlohmann::json definition;
+    if (!ReadAssetObject(vfs, path, definition)) return false;
+    if (particle.FromJson(definition, vfs)) return true;
+    vfs.ReportInvalidFile(path);
+    return false;
+}
 
 void ReadVisibleBinding(const nlohmann::json& json, wallpaper::VisibleBinding* binding) {
     if (! json.is_object()) return;
@@ -40,10 +54,7 @@ bool ParticleChild::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
         return false;
     }
 
-    nlohmann::json jParticle;
-    if (! PARSE_JSON(fs::GetFileContent(vfs, "/assets/" + name), jParticle)) return false;
-
-    if (! obj.FromJson(jParticle, vfs)) return false;
+    if (!LoadParticle(vfs, name, obj)) return false;
 
     GET_JSON_NAME_VALUE_NOWARN(json, "maxcount", maxcount);
     GET_JSON_NAME_VALUE_NOWARN(json, "controlpointstartindex", controlpointstartindex);
@@ -86,7 +97,7 @@ bool ParticleRender::FromJson(const nlohmann::json& json) {
 
 bool Emitter::FromJson(const nlohmann::json& json) {
     GET_JSON_NAME_VALUE(json, "name", name);
-    GET_JSON_NAME_VALUE(json, "id", id);
+    GET_JSON_NAME_VALUE_NOWARN(json, "id", id);
 
     GET_JSON_NAME_VALUE_NOWARN(json, "speedmin", speedmin);
     GET_JSON_NAME_VALUE_NOWARN(json, "speedmax", speedmax);
@@ -226,9 +237,7 @@ bool Particle::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
     if (json.contains("material")) {
         std::string matPath;
         GET_JSON_NAME_VALUE(json, "material", matPath);
-        nlohmann::json jMat;
-        if (! PARSE_JSON(fs::GetFileContent(vfs, "/assets/" + matPath), jMat)) return false;
-        material.FromJson(jMat);
+        if (!LoadParticleMaterial(vfs, matPath, material)) return false;
     } else {
         LOG_ERROR("particle object no material");
         return false;
@@ -266,9 +275,7 @@ bool WPParticleObject::FromJson(const nlohmann::json& json, fs::VFS& vfs) {
         instanceoverride.FromJosn(json.at("instanceoverride"));
     }
 
-    nlohmann::json jParticle;
-    if (! PARSE_JSON(fs::GetFileContent(vfs, "/assets/" + particle), jParticle)) return false;
-    if (! particleObj.FromJson(jParticle, vfs)) return false;
+    if (!LoadParticle(vfs, particle, particleObj)) return false;
     // Parse-time mechanism marker: lets log-driven tooling see which scenes carry particle
     // systems without depending on a particular render-pass log line.
     LOG_INFO("SceneParticleSystemParsed: id=%d name='%s' file='%s' maxcount=%u emitters=%zu "

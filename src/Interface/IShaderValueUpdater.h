@@ -19,6 +19,7 @@ class SceneNode;
 class SceneCamera;
 class SceneShader;
 class SpriteAnimation;
+struct SpriteProbeFrame;
 
 using sprite_map_t    = Map<usize, SpriteAnimation>;
 // The updater invokes this callback synchronously. The draw owns its uniform
@@ -58,6 +59,7 @@ struct ShaderUniformOverrides {
     // dimensions must describe those exact bindings, even when another invocation of the
     // same authored material has since resolved a different FBO table.
     std::optional<std::span<const std::string>> textures;
+    SpriteProbeFrame* spriteProbe { nullptr };
 };
 
 struct ShaderSkinningPose {

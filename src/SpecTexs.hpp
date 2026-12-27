@@ -8,10 +8,18 @@
 namespace wallpaper
 {
 
+// Named scene samplers follow the indexed material slots. They never
+// displace an authored texture, even when both views use the same image.
+constexpr unsigned kMaterialTextureCount = 13;
+constexpr unsigned kShadowDepthSlot = kMaterialTextureCount;
+constexpr unsigned kShadowCompareSlot = kShadowDepthSlot + 1;
+constexpr unsigned kLightCookieSlot = kShadowCompareSlot + 1;
+
 #define BASE_GLTEX_NAMES(ext)                                                                      \
     "g_Texture0" #ext, "g_Texture1" #ext, "g_Texture2" #ext, "g_Texture3" #ext, "g_Texture4" #ext, \
         "g_Texture5" #ext, "g_Texture6" #ext, "g_Texture7" #ext, "g_Texture8" #ext,                \
-        "g_Texture9" #ext, "g_Texture10" #ext, "g_Texture11" #ext, "g_Texture12" #ext
+        "g_Texture9" #ext, "g_Texture10" #ext, "g_Texture11" #ext, "g_Texture12" #ext,                 \
+        "g_TextureShadowAtlasRaw" #ext, "g_TextureShadowAtlas" #ext, "g_TextureLightCookie" #ext
 
 constexpr std::array WE_GLTEX_NAMES { BASE_GLTEX_NAMES() };
 constexpr std::array WE_GLTEX_RESOLUTION_NAMES { BASE_GLTEX_NAMES(Resolution) };

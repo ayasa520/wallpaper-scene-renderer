@@ -1,0 +1,31 @@
+#include "BuiltinShaderHeaders.hpp"
+#include <algorithm>
+#include <iterator>
+
+namespace wallpaper
+{
+
+namespace
+{
+struct Entry {
+    std::string_view name;
+    std::string_view value;
+};
+
+@literals@
+constexpr Entry sources[] {
+@entries@
+};
+template<size_t Size>
+std::string_view Lookup(const Entry (&table)[Size], std::string_view name) {
+    const auto it = std::lower_bound(std::begin(table), std::end(table), name,
+        [](const Entry& entry, std::string_view key) { return entry.name < key; });
+    return it != std::end(table) && it->name == name ? it->value : std::string_view {};
+}
+} // namespace
+
+std::string_view BuiltinShaderSource(std::string_view name) {
+    return Lookup(sources, name);
+}
+
+} // namespace wallpaper

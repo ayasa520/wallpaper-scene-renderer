@@ -181,7 +181,6 @@ bool MaskedDrawRenderer::prepareProgram(const Device& device, RenderingResources
         static_cast<ShaderDrawRequest&>(invocation) = context.data;
         invocation.sample_count = mask ? VK_SAMPLE_COUNT_1_BIT : context.data.sample_count;
         invocation.resolve_msaa = !mask && context.data.resolve_msaa;
-        invocation.alpha_to_coverage = !mask && material.alpha_to_coverage;
         invocation.blend_override = blends[index];
         invocation.clear_before_draw = false;
         invocation.shared_depth = !mask && context.data.shared_depth;
@@ -211,8 +210,7 @@ bool MaskedDrawRenderer::prepareProgram(const Device& device, RenderingResources
 
         GraphicsPipeline pipeline;
         pipeline.multisample.rasterizationSamples = invocation.sample_count;
-        pipeline.multisample.alphaToCoverageEnable =
-            invocation.alpha_to_coverage && invocation.sample_count > VK_SAMPLE_COUNT_1_BIT;
+        pipeline.multisample.alphaToCoverageEnable = invocation.alpha_to_coverage;
         ApplyShaderDrawMaterialPipelineState(material, invocation, pipeline);
         pipeline.setColorBlendStates(spanone {blend})
             .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)

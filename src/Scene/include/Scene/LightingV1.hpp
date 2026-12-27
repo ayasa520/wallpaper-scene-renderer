@@ -77,21 +77,20 @@ inline std::string ExpandLightingV1(const LightingV1Desc& desc, bool fixed_filte
         if (flag) dir_shadow_n++;
     }
     const int cascade_n = dir_shadow_n * 3;
-    const int proj_n    = spot_shadow_n + cookie_only_n + cascade_n;
+    const int proj_n    = cookie_only_n + (desc.shadows ? spot_shadow_n + cascade_n : 0);
 
     if (desc.shadows && point_shadow_n > 0) {
         emit_vec4("g_LFeature_ShadowPointProjection", desc.point);
         emit_vec4("g_LFeature_ShadowPointProjectionTransform", desc.point);
     }
-    if (desc.shadows && proj_n > 0) {
+    if (proj_n > 0) {
         emit_mat4("g_LFeature_ShadowProjection", proj_n);
-        emit_vec4("g_LFeature_ShadowProjectionTransform", proj_n);
+        if (desc.shadows) emit_vec4("g_LFeature_ShadowProjectionTransform", proj_n);
     }
 
-    // Newer PBR headers expose a fixed PCF filter separately from their variable-radius
-    // soft shadow functions. The atlas pass produces comparison depth, so sample that
-    // filter directly. A point projection already selects a face in atlas coordinates.
-    // Spot and cascade projections still need their slot transform, exactly once.
+    // The point projector returns an atlas address. The other projectors
+    // return tile-local coordinates, so apply the transform exactly once.
+    // Derivatives for contact shadows are taken before tile scaling.
     if (fixed_filter && desc.shadows && (point_shadow_n || proj_n)) {
         out << R"(
 float vividSampleShadow(vec3 position, vec4 region) {
@@ -106,7 +105,8 @@ float vividSampleShadow(vec3 position, vec4 region) {
     }
     const char* sample = fixed_filter ? "vividSampleShadow" : "PerformShadowMapping";
 
-    out << "vec3 PerformLighting_V1(vec3 worldPos, vec3 color, vec3 normal, vec3 viewVector, "
+    out << "vec3 PerformLighting_V1(vec3 worldPos, vec3 receiver, float bias, "
+           "vec3 color, vec3 normal, vec3 viewVector, "
            "vec3 specularTint, vec3 ambient, float roughness, float metallic)\n{\n";
     out << "\tvec3 light = CAST3(0.0);\n";
 
@@ -117,14 +117,25 @@ float vividSampleShadow(vec3 position, vec4 region) {
         out << "\tconst uint i = " << i << ";\n";
         out << "\tvec3 lightDelta = g_LPoint_Origin[i].xyz - worldPos;\n";
         if (shadow) {
-            out << "\tvec4 projectedCoords = CalculateProjectedCoordsPoint(worldPos, "
+            out << "\tvec3 probe = receiver;\n"
+                   "#if PUPPET_VIRTUAL_DEPTH\n"
+                   "\tprobe += normalize(lightDelta) * bias;\n"
+                   "#endif\n";
+            out << "\tvec4 projectedCoords = CalculateProjectedCoordsPoint(probe, "
                    "g_LPoint_Origin[i].xyz, ";
             if (fixed_filter) out << "CAST2(" << desc.point_projection_scale << "), ";
             out << "g_LFeature_ShadowPointProjection[i], "
                    "g_LFeature_ShadowPointProjectionTransform[i]);\n";
             if (fixed_filter) {
-                out << "\tfloat shadowFactor = vividSampleShadow(projectedCoords.xyz, "
-                       "vec4(0.0, 0.0, 1.0, 1.0));\n";
+                out << R"(
+#if SHADOW_PCSS_ACTIVE && LIGHTING && LIGHTS_SHADOW_MAPPING_QUALITY
+    float shadowFactor = PerformPointShadowMapping(projectedCoords,
+        g_LFeature_ShadowPointProjectionTransform[i], g_LFeature_ShadowPointProjection[i],
+        1.0, gl_FragCoord.xy, ddx(projectedCoords.xyz), ddy(projectedCoords.xyz));
+#else
+    float shadowFactor = vividSampleShadow(projectedCoords.xyz, vec4(0.0, 0.0, 1.0, 1.0));
+#endif
+)";
             } else {
                 out << "\tfloat shadowFactor = PerformPointShadowMapping(projectedCoords);\n";
             }
@@ -148,43 +159,58 @@ float vividSampleShadow(vec3 position, vec4 region) {
         out << "\t{\n";
         out << "\tconst uint i = " << i << ";\n";
         out << "\tvec3 lightDelta = g_LSpot_Origin[i].xyz - worldPos;\n";
-        if (shadow) {
-            out << "\tvec3 projectedCoords = CalculateProjectedCoords(worldPos, "
+        if (shadow || cookie) {
+            out << "\tvec3 probe = receiver;\n"
+                   "#if PUPPET_VIRTUAL_DEPTH\n"
+                   "\tprobe += normalize(lightDelta) * bias;\n"
+                   "#endif\n";
+            out << "\tvec3 projectedCoords = CalculateProjectedCoords(probe, "
                    "g_LFeature_ShadowProjection[" << spot_proj << "]);\n";
-            out << "\tfloat shadowFactor = " << sample << "(projectedCoords, "
-                   "g_LFeature_ShadowProjectionTransform[" << spot_proj << "]);\n";
-            spot_proj++;
-            if (cookie) {
-                out << "\tvec3 colorCookie = texSample2D(COOKIE_SAMPLER, projectedCoords.xy).rgb;\n";
-                out << "\tlight += ComputePBRLightShadow(normal, lightDelta, viewVector, color, "
-                       "g_LSpot_Color[i].rgb * colorCookie, g_LSpot_Color[i].w, "
-                       "g_LSpot_Exponent[i].x, specularTint, ambient, roughness, metallic, "
-                       "shadowFactor);\n";
-            } else {
-                out << "\tfloat spotCookie = -dot(normalize(lightDelta), g_LSpot_Direction[i].xyz);\n";
-                out << "\tspotCookie = smoothstep(g_LSpot_Direction[i].w, g_LSpot_Origin[i].w, "
-                       "spotCookie);\n";
-                out << "\tlight += ComputePBRLightShadow(normal, lightDelta, viewVector, color, "
-                       "g_LSpot_Color[i].rgb * spotCookie, g_LSpot_Color[i].w, "
-                       "g_LSpot_Exponent[i].x, specularTint, ambient, roughness, metallic, "
-                       "shadowFactor);\n";
+            if (shadow) {
+                out << "\tvec4 tile = g_LFeature_ShadowProjectionTransform[" << spot_proj << "];\n";
+                if (fixed_filter) out << R"(
+#if SHADOW_PCSS_ACTIVE && LIGHTING && LIGHTS_SHADOW_MAPPING_QUALITY
+    float nearZ = max(g_LSpot_Color[i].w * 0.001, 0.01);
+    float farZ = max(g_LSpot_Color[i].w, nearZ + 0.01);
+    vec2 coefficients = vec2(-nearZ, nearZ * farZ) / (farZ - nearZ);
+    float shadowFactor = PerformShadowMapping(projectedCoords, tile,
+        vec4(coefficients, 1.0, 0.0), 1.0, gl_FragCoord.xy, ddx(projectedCoords), ddy(projectedCoords));
+#else
+)";
+                out << "\tfloat shadowFactor = " << sample << "(projectedCoords, tile);\n";
+                if (fixed_filter) out << "#endif\n";
             }
-        } else if (cookie) {
-            out << "\tvec3 projectedCoords = CalculateProjectedCoords(worldPos, "
-                   "g_LFeature_ShadowProjection[" << spot_proj << "]);\n";
-            out << "\tvec3 colorCookie = texSample2D(COOKIE_SAMPLER, projectedCoords.xy).rgb;\n";
-            out << "\tlight += ComputePBRLightShadow(normal, lightDelta, viewVector, color, "
-                   "g_LSpot_Color[i].rgb * colorCookie, g_LSpot_Color[i].w, "
-                   "g_LSpot_Exponent[i].x, specularTint, ambient, roughness, metallic, 1.0);\n";
-            spot_proj++;
-        } else {
-            out << "\tfloat spotCookie = -dot(normalize(lightDelta), g_LSpot_Direction[i].xyz);\n";
-            out << "\tspotCookie = smoothstep(g_LSpot_Direction[i].w, g_LSpot_Origin[i].w, "
-                   "spotCookie);\n";
-            out << "\tlight += ComputePBRLightShadow(normal, lightDelta, viewVector, color, "
-                   "g_LSpot_Color[i].rgb * spotCookie, g_LSpot_Color[i].w, "
-                   "g_LSpot_Exponent[i].x, specularTint, ambient, roughness, metallic, 1.0);\n";
+            ++spot_proj;
         }
+        if (cookie) {
+            // The projector basis already includes the texture orientation.
+            // Clip the light at its edges even with a repeating sampler.
+            out << R"(
+    vec2 uv = projectedCoords.xy;
+#if SHADERVERSION >= 70
+    vec3 projected = texSample2D(g_TextureLightCookie, uv).rgb;
+#else
+    vec3 projected = texSample2D(COOKIE_SAMPLER, uv).rgb;
+#endif
+    bool inside = uv.x >= 0.0 && uv.y >= 0.0 && uv.x <= 1.0 && uv.y <= 1.0;
+    vec3 spotCookie = inside ? projected : vec3(0.0, 0.0, 0.0);
+)";
+        } else {
+            // Round the scale and bias independently. Reassociating the
+            // subtraction ahead of the scale shifts the edge of narrow cones.
+            out << R"(
+    float facing = -dot(normalize(lightDelta), g_LSpot_Direction[i].xyz);
+    float outer = g_LSpot_Direction[i].w;
+    float width = g_LSpot_Origin[i].w - outer;
+    float factor = 1.0 / width;
+    precise float t = saturate(facing * factor - outer * factor);
+    float spotCookie = t * t * (3.0 - 2.0 * t);
+)";
+        }
+        out << "\tlight += ComputePBRLightShadow(normal, lightDelta, viewVector, color, "
+               "g_LSpot_Color[i].rgb * spotCookie, g_LSpot_Color[i].w, "
+               "g_LSpot_Exponent[i].x, specularTint, ambient, roughness, metallic, "
+            << (shadow ? "shadowFactor" : "1.0") << ");\n";
         out << "\t}\n";
     }
 
@@ -202,11 +228,12 @@ float vividSampleShadow(vec3 position, vec4 region) {
             out << "\tconst uint p1 = " << p1 << ";\n";
             out << "\tconst uint p2 = " << p2 << ";\n";
             out << "\tconst uint p3 = " << p3 << ";\n";
-            out << "\tvec4 projectedCoords1 = CalculateProjectedCoordsCascades(worldPos, "
+            out << "\tvec3 probe = receiver + g_LDirectional_Direction[i].xyz * bias;\n";
+            out << "\tvec4 projectedCoords1 = CalculateProjectedCoordsCascades(probe, "
                    "g_LFeature_ShadowProjection[p1]);\n";
-            out << "\tvec4 projectedCoords2 = CalculateProjectedCoordsCascades(worldPos, "
+            out << "\tvec4 projectedCoords2 = CalculateProjectedCoordsCascades(probe, "
                    "g_LFeature_ShadowProjection[p2]);\n";
-            out << "\tvec4 projectedCoords3 = CalculateProjectedCoordsCascades(worldPos, "
+            out << "\tvec4 projectedCoords3 = CalculateProjectedCoordsCascades(probe, "
                    "g_LFeature_ShadowProjection[p3]);\n";
             out << "\tvec4 uvTransforms = mix(g_LFeature_ShadowProjectionTransform[p1], "
                    "g_LFeature_ShadowProjectionTransform[p2], projectedCoords1.w);\n";
@@ -216,8 +243,17 @@ float vividSampleShadow(vec3 position, vec4 region) {
                    "projectedCoords1.w);\n";
             out << "\tprojectedCoords1.xyz = mix(projectedCoords1.xyz, projectedCoords3.xyz, "
                    "projectedCoords2.w);\n";
+            if (fixed_filter) out << R"(
+#if SHADOW_PCSS_ACTIVE && LIGHTING && LIGHTS_SHADOW_MAPPING_QUALITY
+    vec3 selected = projectedCoords1.xyz;
+    float visibility = PerformDirectionalShadowMapping(selected, uvTransforms,
+        vec4(1.0, 1.0, 0.0, 0.0), gl_FragCoord.xy, ddx(selected), ddy(selected));
+    float shadowFactor = max(visibility, CalculateLastShadowCascadeFade(projectedCoords3.xy));
+#else
+)";
             out << "\tfloat shadowFactor = max(projectedCoords3.w, " << sample
                 << "(projectedCoords1.xyz, uvTransforms));\n";
+            if (fixed_filter) out << "#endif\n";
             out << "\tlight += ComputePBRLightShadowInfinite(normal, "
                    "g_LDirectional_Direction[i].xyz, viewVector, color, "
                    "g_LDirectional_Color[i].rgb, specularTint, ambient, roughness, metallic, "
@@ -243,6 +279,12 @@ float vividSampleShadow(vec3 position, vec4 region) {
     }
 
     out << "\treturn light;\n}\n";
+    out << R"(
+vec3 PerformLighting_V1(vec3 p, vec3 color, vec3 normal, vec3 eye, vec3 tint,
+                       vec3 base, float roughness, float metallic) {
+    return PerformLighting_V1(p, p, 0.0, color, normal, eye, tint, base, roughness, metallic);
+}
+)";
     return out.str();
 }
 

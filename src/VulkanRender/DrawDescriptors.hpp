@@ -9,7 +9,7 @@
 namespace wallpaper::vulkan
 {
 
-// A scene draw binds one uniform block and its active texture slots in set
+// A scene draw binds its uniform block, optional data buffer and textures in set
 // zero. Keep the payloads next to the writes so their pointers remain valid
 // through a single driver call, including when a masked draw rebinds them.
 class DrawDescriptors : NoCopy, NoMove {
@@ -29,17 +29,29 @@ public:
     }
 
     void uniform(uint32_t binding, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size) {
+        writeBuffer(binding, buffer, offset, size, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    }
+
+    void storage(uint32_t binding, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size) {
+        writeBuffer(binding, buffer, offset, size, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    }
+
+private:
+    void writeBuffer(uint32_t binding, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
+                     VkDescriptorType type) {
         assert(m_count < m_writes.size());
-        m_buffer = { buffer, offset, size };
+        auto& info = m_buffers[type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? 1 : 0];
+        info = { buffer, offset, size };
         m_writes[m_count++] = {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstBinding = binding,
             .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            .pBufferInfo = &m_buffer,
+            .descriptorType = type,
+            .pBufferInfo = &info,
         };
     }
 
+public:
     [[nodiscard]] bool bind(RenderingResources& resources, const PipelineParameters& pipeline) {
         if (!m_count) return true;
         if (auto& sets = pipeline.cached_state->descriptor_sets) {
@@ -52,10 +64,10 @@ public:
     }
 
 private:
-    static constexpr size_t capacity = WE_GLTEX_NAMES.size() + 1;
+    static constexpr size_t capacity = WE_GLTEX_NAMES.size() + 2;
     std::array<VkWriteDescriptorSet, capacity> m_writes;
     std::array<VkDescriptorImageInfo, capacity> m_images;
-    VkDescriptorBufferInfo m_buffer;
+    std::array<VkDescriptorBufferInfo, 2> m_buffers;
     size_t m_count { 0 };
 };
 

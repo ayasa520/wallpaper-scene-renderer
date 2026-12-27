@@ -116,13 +116,17 @@ bool RasterizeTextPrimitiveLayout(fs::VFS&                 vfs,
                                   double                   render_scale,
                                   TextRasterLayoutResult*  out_image,
                                   std::string*             out_error = nullptr);
+bool CanDeferExternalFont(fs::VFS& vfs, const std::string& font);
+bool EnsureTextLayerLayout(Scene& scene, int32_t layer_id);
+void ResolveVisibleTextLayouts(Scene& scene);
 bool BuildSceneTextPrimitive(fs::VFS&                         vfs,
                              wpscene::WPTextObject&           object,
                              const TextLayerRenderContract&   render_contract,
                              uint32_t                         texture_version,
                              double                           render_scale,
                              std::shared_ptr<SceneTextPrimitive>* out_primitive,
-                             std::string*                     out_error = nullptr);
+                             std::string*                     out_error = nullptr,
+                             bool                             defer_layout = false);
 void RebuildTextPrimitiveVisibleMesh(SceneMesh* mesh, const SceneTextPrimitive& primitive);
 bool UpdateTextLayerSceneTransform(Scene& scene, int32_t layer_id);
 bool UpdateTextLayerSceneBridgeResources(Scene& scene, int32_t layer_id);

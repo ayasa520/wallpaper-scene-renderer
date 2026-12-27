@@ -55,6 +55,7 @@ struct WPUniformInfo {
     bool has_BONES { false };
     bool has_BONES_ALPHA { false };
     bool has_MORPH { false };
+    bool has_MORPH_COUNT { false };
     bool has_TIME { false };
     bool has_DAYTIME { false };
     // Cursor feedback shaders need these values as a coherent per-frame set. Tracking them beside
@@ -135,6 +136,7 @@ struct EffectLayerProjectionBinding {
 };
 
 struct WPShaderValueData {
+    enum class SpriteSpace : uint8_t { None, World, CameraRelative };
     std::array<float, 2> parallaxDepth { 0.0f, 0.0f };
     // index + name
 
@@ -150,6 +152,8 @@ struct WPShaderValueData {
     // Private source/surface phases rasterize in local coordinates. Their visible destination
     // applies the authored root's displacement once; raw object matrices never contain it.
     bool                  suppress_model_parallax { false };
+    SpriteSpace           sprite_space { SpriteSpace::None };
+    float                 sprite_probe_scale { 2.0f };
 
     // Volumetric util materials pack g_RenderVar0–4 and the light-volume matrices per light.
     SceneLight*           volumetric_light { nullptr };

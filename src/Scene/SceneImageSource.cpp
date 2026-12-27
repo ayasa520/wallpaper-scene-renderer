@@ -1,4 +1,5 @@
 #include "SceneImageSource.h"
+#include "ImageCard.hpp"
 
 #include "Scene.h"
 #include "SceneCamera.h"
@@ -15,14 +16,51 @@ namespace wallpaper
 {
 SceneImageSource::SceneImageSource(SceneObject& owner, std::shared_ptr<SceneNode> node,
                                    const SceneMesh& source_mesh, Policy policy,
-                                   std::optional<Metadata> metadata)
+                                   std::optional<Metadata> metadata, ImageCardMapping mapping)
     : m_owner(owner), m_node(std::move(node)), m_material(source_mesh.SharedMaterial()),
       m_source_mesh(std::make_unique<SceneMesh>()), m_policy(policy),
-      m_metadata(metadata ? std::move(*metadata) : Metadata {}) {
+      m_metadata(metadata ? std::move(*metadata) : Metadata {}), m_mapping(mapping) {
     m_source_mesh->ChangeMeshDataFrom(source_mesh);
 }
 
 SceneImageSource::~SceneImageSource() = default;
+
+ImageCardMapping SceneImageSource::Metadata::CardMapping(bool no_padding) const {
+    if (sprite) return {};
+    return ResolveImageCardMapping(padded ? static_cast<float>(allocation_size[0]) : content_size[0],
+                                   padded ? static_cast<float>(allocation_size[1]) : content_size[1],
+                                   content_size[0], content_size[1], no_padding);
+}
+
+void SceneImageSource::SetSourceCoordinates(const std::array<float, 8>& coordinates) {
+    m_source_mesh->GetVertexArray(0).SetVertex(WE_IN_TEXCOORD, coordinates);
+    m_source_mesh->SetDirty();
+    m_node->Mesh()->SetDirty();
+}
+
+void SceneImageSource::SelectPrivateDraw(bool enabled) {
+    if (!m_policy.crop_card_uvs || m_private_draw == enabled) return;
+    m_private_draw = enabled;
+    // An effect can be hidden or re-enabled without changing the texture.
+    // Keep the same vertex storage so script-driven card sizes survive either route.
+    if (m_mapping.source != m_mapping.direct)
+        SetSourceCoordinates(enabled ? m_mapping.source : m_mapping.direct);
+}
+
+void SceneImageSource::UpdateMapping(const Metadata& metadata) {
+    if (!m_policy.crop_card_uvs) return;
+    const auto next = metadata.CardMapping(m_policy.no_padding);
+    const auto& current_uvs = m_private_draw ? m_mapping.source : m_mapping.direct;
+    const auto& next_uvs = m_private_draw ? next.source : next.direct;
+    if (current_uvs != next_uvs) SetSourceCoordinates(next_uvs);
+    if (m_policy.generated_output_card && m_mapping.output != next.output) {
+        const auto& layer = m_owner.ImageEffectLayer();
+        layer->FinalMesh().GetVertexArray(0).SetVertex(WE_IN_TEXCOORD, next.output);
+        layer->FinalMesh().SetDirty();
+        layer->SyncResolvedOutputMesh();
+    }
+    m_mapping = next;
+}
 
 std::optional<SceneImageSource::Metadata> SceneImageSource::ResolveMetadata(
     const Scene& scene, std::string_view name) {
@@ -38,6 +76,7 @@ std::optional<SceneImageSource::Metadata> SceneImageSource::ResolveMetadata(
                            static_cast<float>(texture.mapHeight) };
         result.sample = texture.sample;
         result.sprite = texture.isSprite;
+        result.padded = texture.mipmap_larger;
     } else if (const auto it = scene.renderTargets.find(result.texture_key);
                it != scene.renderTargets.end()) {
         const auto& target = it->second;
@@ -45,6 +84,7 @@ std::optional<SceneImageSource::Metadata> SceneImageSource::ResolveMetadata(
         result.content_size = { static_cast<float>(target.ContentWidth()),
                                 static_cast<float>(target.ContentHeight()) };
         result.sample = target.sample;
+        result.padded = true;
     } else {
         return std::nullopt;
     }
@@ -102,13 +142,8 @@ void SceneImageSource::ApplyAutosize(Scene& scene, const Metadata& metadata) {
     // Generated display cards share these bytes with their direct/source consumers. Their
     // logical size does not resize the private texture-space card or an imported mesh, and the
     // authored origin remains the pivot while alignment follows the new display dimensions.
-    const float half_width = size[0] * 0.5f;
-    const float half_height = size[1] * 0.5f;
     const auto resize_card = [&](SceneMesh& mesh) {
-        mesh.GetVertexArray(0).SetVertex(WE_IN_POSITION, std::array {
-            -half_width, half_height, 0.0f, -half_width, -half_height, 0.0f,
-            half_width, half_height, 0.0f, half_width, -half_height, 0.0f,
-        });
+        mesh.GetVertexArray(0).SetVertex(WE_IN_POSITION, ImageCardPositions(size[0], size[1]));
         mesh.SetDirty();
     };
     resize_card(*m_source_mesh);
@@ -125,6 +160,8 @@ void SceneImageSource::ApplyAutosize(Scene& scene, const Metadata& metadata) {
         // The private prelighting projection is refreshed from destination resources by the
         // effect bridge. An ordinary source projection instead spans the resized display card.
         if (!layer->UsesPrelightingSource()) {
+            const float half_width = size[0] * 0.5f;
+            const float half_height = size[1] * 0.5f;
             scene.cameras.at(layer->BridgeCameraName())->SetOrthographicViewRect(
                 -half_width, half_width, -half_height, half_height);
         }
@@ -137,6 +174,7 @@ void SceneImageSource::CompleteInitialTexture(Scene& scene) {
         // Forward references complete after every owner has materialized. Apply their initial
         // logical size before destination setup remembers this descriptor as the applied state.
         ApplyAutosize(scene, *metadata);
+        UpdateMapping(*metadata);
         m_metadata = std::move(*metadata);
     }
 }
@@ -150,16 +188,7 @@ void SceneImageSource::Refresh(Scene& scene) {
     // interning can rehash the scene tables, and leave unchanged metadata entirely inert so
     // script-written sizes and target history survive unrelated resource-only updates.
     ApplyAutosize(scene, *next);
-    if (m_policy.crop_card_uvs && !next->sprite &&
-        (m_metadata.allocation_size != next->allocation_size ||
-         m_metadata.content_size != next->content_size)) {
-        const float u = next->content_size[0] / static_cast<float>(next->allocation_size[0]);
-        const float v = next->content_size[1] / static_cast<float>(next->allocation_size[1]);
-        m_source_mesh->GetVertexArray(0).SetVertex(
-            WE_IN_TEXCOORD, std::array { 0.0f, 0.0f, 0.0f, v, u, 0.0f, u, v });
-        m_source_mesh->SetDirty();
-        m_node->Mesh()->SetDirty();
-    }
+    UpdateMapping(*next);
     if (const auto& layer = m_owner.ImageEffectLayer()) {
         layer->RefreshSourceTexture(scene, m_metadata, *next);
     }

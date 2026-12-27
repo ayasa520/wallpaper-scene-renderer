@@ -7,6 +7,7 @@
 #include "Scene/SceneNode.h"
 #include "Scene/SceneTextPrimitive.h"
 #include "Scene/ShadowAtlas.hpp"
+#include "Scene/SpriteCoverage.hpp"
 #include "SpriteAnimation.hpp"
 #include "SpecTexs.hpp"
 #include "Core/ArrayHelper.hpp"
@@ -35,6 +36,14 @@ namespace
 constexpr float kDefaultMouseCoord = 0.5f;
 constexpr double kParallaxDelayRange = 3.0;
 constexpr double kParallaxResponseRate = 10.0;
+
+// Preserve the index of a hidden light and its shadow projection. The
+// effective visibility can change through an ancestor without changing
+// any of the light's animated material properties.
+bool LightIsVisible(const SceneLight& light) {
+    return !light.node() || light.node()->Visible();
+}
+
 constexpr std::array<uint32_t, 3> kAudioSpectrumResolutions { 16, 32, 64 };
 constexpr std::array<const char*, 3> kAudioSpectrumLeftUniforms {
     "g_AudioSpectrum16Left",
@@ -222,25 +231,29 @@ bool IsModelMaterial(const SceneDraw& draw) {
     return material != nullptr && material->modelRenderState.has_value();
 }
 
-// The vertex shader reads the scale and count in slot zero, then up to
-// eleven targets. Equal weights retain their original chunk order.
+// Legacy poses reserve one entry for scale/count. Buffer-backed poses
+// use separate uniforms and can occupy all sixteen entries. Insert the
+// largest weights first, preserving authored order for equal values.
+template<size_t Size>
 struct MorphUniforms {
-    std::array<float, 12> weights {};
-    std::array<uint32_t, 12> offsets {};
+    std::array<float, Size> weights {};
+    std::array<uint32_t, Size> offsets {};
+    uint32_t count {};
 };
 
-MorphUniforms PackMorphUniforms(std::span<const float> values, float scale, uint32_t vertex_count) {
-    MorphUniforms result;
-    auto& [weights, offsets] = result;
-    weights[0] = scale;
-    size_t count = 0;
-    const auto limit = weights.size() - 1;
+template<size_t Size, bool EmbeddedHeader>
+MorphUniforms<Size> PackMorphUniforms(std::span<const float> values, float scale,
+                                     uint32_t vertex_count) {
+    MorphUniforms<Size> result;
+    auto& [weights, offsets, count] = result;
+    constexpr size_t first = EmbeddedHeader ? 1 : 0;
+    constexpr size_t limit = Size - first;
     for (size_t target = 0; target < values.size(); ++target) {
         const auto weight = values[target];
         if (weight == 0.0f || (count == limit && weight <= weights.back())) continue;
-        count = std::min(count + 1, limit);
-        size_t slot = count;
-        while (slot > 1 && weight > weights[slot - 1]) {
+        if (count < limit) ++count;
+        size_t slot = first + count - 1;
+        while (slot > first && weight > weights[slot - 1]) {
             weights[slot] = weights[slot - 1];
             offsets[slot] = offsets[slot - 1];
             --slot;
@@ -248,7 +261,10 @@ MorphUniforms PackMorphUniforms(std::span<const float> values, float scale, uint
         weights[slot] = weight;
         offsets[slot] = static_cast<uint32_t>(target) * vertex_count;
     }
-    offsets[0] = static_cast<uint32_t>(count);
+    if constexpr (EmbeddedHeader) {
+        weights[0] = scale;
+        offsets[0] = count;
+    }
     return result;
 }
 
@@ -496,6 +512,7 @@ void WPShaderValueUpdater::InitUniforms(const SceneDraw& draw, const ExistsUnifo
     info.has_BONES            = existsOp(G_BONES);
     info.has_BONES_ALPHA      = existsOp(G_BONES_ALPHA);
     info.has_MORPH            = existsOp("g_MorphWeights") && existsOp("g_MorphOffsets");
+    info.has_MORPH_COUNT      = info.has_MORPH && existsOp("g_MorphTargetCount");
     info.has_TIME             = existsOp(G_TIME);
     info.has_DAYTIME          = existsOp(G_DAYTIME);
     info.has_FRAMETIME        = existsOp(G_FRAMETIME);
@@ -670,10 +687,19 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                 const auto& chunk = pose_data->puppet_layer.Puppet()->morph_chunks[index];
                 const std::span<const float> values = index < pose.morph_weights.size()
                     ? std::span<const float>(pose.morph_weights[index]) : std::span<const float> {};
-                const auto morph = PackMorphUniforms(values, chunk.scale, chunk.vertex_count);
-                updateOp("g_MorphWeights", morph.weights);
-                // Preserve the shader's unsigned offsets bit for bit in the float upload lanes.
-                updateOp("g_MorphOffsets", std::bit_cast<decltype(morph.weights)>(morph.offsets));
+                const auto upload = [&](const auto& morph) {
+                    updateOp("g_MorphWeights", morph.weights);
+                    // Keep the integer bit pattern when passing through the float upload API.
+                    updateOp("g_MorphOffsets", std::bit_cast<decltype(morph.weights)>(morph.offsets));
+                };
+                if (info.has_MORPH_COUNT) {
+                    const auto morph = PackMorphUniforms<16, false>(values, chunk.scale, chunk.vertex_count);
+                    upload(morph);
+                    updateOp("g_MorphPositionScale", std::array { chunk.scale });
+                    updateOp("g_MorphTargetCount", std::array { std::bit_cast<float>(morph.count) });
+                } else {
+                    upload(PackMorphUniforms<12, true>(values, chunk.scale, chunk.vertex_count));
+                }
             }
             const char* trace_layer = wallpaper::diagnostics::Options().transform_layer;
             if (draw.Phase() != nullptr && trace_layer != nullptr &&
@@ -929,13 +955,70 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         if (reqM) updateOp(G_M, ToDxcCBufferMatrixUniform(modelTrans));
         // The alternate model has a separate publication site from I and the destination stack.
         if (reqAM && !image_prelighting_source) {
-            updateOp(G_AM, ToDxcCBufferMatrixUniform(destinationTrans * modelTrans));
+            if (node_data && node_data->sprite_space != WPShaderValueData::SpriteSpace::None) {
+                // Preserve the animated world anchor and scale. Only the card's
+                // axes follow the camera, so parenting and script-visible layer
+                // transforms stay independent of the current view.
+                Matrix4d card = modelTrans;
+                const auto view = camera->GetViewMatrix();
+                for (int i = 0; i < 3; ++i) {
+                    card.col(i).head<3>() = view.row(i).head<3>().transpose() *
+                                            modelTrans.col(i).head<3>().norm();
+                }
+                const bool distant =
+                    node_data->sprite_space == WPShaderValueData::SpriteSpace::CameraRelative;
+                if (distant) card.col(3).head<3>() += camera->GetPosition();
+                // The primary image sets the height of a unit-width billboard. Resolve
+                // the current binding so replacing the texture also updates its probe.
+                double image_height_ratio = 1.0;
+                if (material && !material->textures.empty()) {
+                    const auto source = m_scene->textures.find(material->Texture(0));
+                    if (source != m_scene->textures.end()) {
+                        const auto& image = source->second;
+                        if (image.mapWidth && image.mapHeight)
+                            image_height_ratio = double(image.mapHeight) / image.mapWidth;
+                    }
+                }
+                if (camera->IsPerspective()) {
+                    const Vector4d clip = viewProTrans * card.col(3);
+                    const auto [width, height] = m_scene->physicalOutputExtent;
+                    const auto depth = clip.w();
+                    const float visibility = depth <= 0.0 ? 0.0f : SpriteCoverage(
+                        (1.0 + clip.x() / depth) * width * 0.5,
+                        (1.0 - clip.y() / depth) * height * 0.5,
+                        depth, std::abs(camera->GetProjectionMatrix()(1, 1)) * height * 0.5,
+                        card.col(0).head<3>().norm(), card.col(1).head<3>().norm(),
+                        node_data->sprite_probe_scale, width, height,
+                        overrides ? overrides->spriteProbe : nullptr, clip.z() / depth, distant,
+                        image_height_ratio);
+                    card.topLeftCorner<3, 2>() *= visibility;
+                    if (info.has_COLOR4 && material) {
+                        // Scale opacity by the visible area of the resized
+                        // card. Keep its tint intact for opaque passes and
+                        // start from the authored value on every update.
+                        auto& values = material->customShader.constValues;
+                        std::array<float, 4> color { 1, 1, 1, 1 };
+                        if (auto it = values.find("g_Color4"); it != values.end() && it->second.size() == 4)
+                            std::copy_n(it->second.data(), 4, color.data());
+                        color[3] *= visibility * visibility;
+                        updateOp("g_Color4", color);
+                    }
+                }
+                card.col(1).head<3>() *= image_height_ratio;
+                updateOp(G_AM, ToDxcCBufferMatrixUniform(destinationTrans * card));
+            } else {
+                updateOp(G_AM, ToDxcCBufferMatrixUniform(destinationTrans * modelTrans));
+            }
         }
         if (reqMI) updateOp(G_MI, ToDxcCBufferMatrixUniform(modelTrans.inverse()));
         if (reqMVP || reqMVPI) {
-            const Matrix4d mvpTrans = viewProTrans * modelTrans;
-            if (reqMVP) updateOp(G_MVP, ToDxcCBufferMatrixUniform(mvpTrans));
-            if (reqMVPI) updateOp(G_MVPI, ToDxcCBufferMatrixUniform(mvpTrans.inverse()));
+            // Compose the same single-precision inputs a shader receives
+            // separately. Downcasting only the product changes translations
+            // close to the view origin and depths near the clipping planes.
+            const Matrix4f mvp = viewProTrans.cast<float>() * modelTrans.cast<float>();
+            if (reqMVP) updateOp(G_MVP, std::span<const float>(mvp.data(), 16));
+            if (reqMVPI)
+                updateOp(G_MVPI, ToDxcCBufferMatrixUniform(mvp.cast<double>().inverse()));
         }
         if (reqLMM || reqEM || reqEMVP || reqEMVPI || reqETVP || reqETVPI) {
             Matrix4d layerModel = modelTrans;
@@ -1177,7 +1260,7 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                          std::array<float, 4> { light.radius() * 0.9900000095367432f,
                                                 std::cos(light.innerCone() * SceneLight::Deg2Rad()),
                                                 std::cos(light.outerCone() * SceneLight::Deg2Rad()),
-                                                light.intensity() });
+                                                LightIsVisible(light) ? light.intensity() : 0.0f });
             }
             if (info.has_RV2) {
                 updateOp(G_RV2,
@@ -1359,7 +1442,14 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
         updateOp(gtrans, std::array { f.x, f.y });
     }
 
-    if (info.has_LP || info.has_model_LCP || info.has_LCR) {
+    if (info.has_LP && !IsModelMaterial(draw)) {
+        // The four positions in legacy image programs are fixed defaults.
+        // The scene's live point and spot lights use separate uniform arrays.
+        static constexpr std::array<float, 16> positions {
+            0, 100, 0, 0,  0, 100, 0, 0,  0, 100, 0, 0,  0, 100, 0, 0
+        };
+        updateOp(G_LP, positions);
+    } else if (info.has_LP || info.has_model_LCP || info.has_LCR) {
         std::array<float, 16> lights { 0 };
         std::array<float, 12> lights_color { 0 };
         std::array<float, 16> lights_color_radius { 0 };
@@ -1375,19 +1465,20 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
             // core.frag feeds rgb directly into ComputeLightSpecular and keeps the falloff radius in
             // w. Sending the radius-squared premultiplied payload here overdrives the sphere into a
             // clipped red/white blob, while color*intensity matches the shader's authored contract.
-            const auto color_radius = l->colorIntensity();
+            const bool visible = LightIsVisible(*l);
+            const Vector3f color_radius = visible ? l->colorIntensity() : Vector3f::Zero();
             lights_color_radius[i * 4 + 0] = color_radius[0];
             lights_color_radius[i * 4 + 1] = color_radius[1];
             lights_color_radius[i * 4 + 2] = color_radius[2];
             lights_color_radius[i * 4 + 3] = l->radius();
-            if (i < 3) {
+            if (visible && i < 3) {
                 const auto& color = l->premultipliedColor();
                 std::copy(color.begin(), color.end(), lights_color.begin() + i * 4);
             }
             i++;
         }
         if (info.has_LP) updateOp(G_LP, lights);
-        if (info.has_LP || info.has_model_LCP) updateOp(G_LCP, lights_color);
+        if (info.has_model_LCP) updateOp(G_LCP, lights_color);
         if (info.has_LCR) updateOp(G_LCR, lights_color_radius);
     }
 
@@ -1429,7 +1520,8 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
             SceneLight& light = *light_ptr;
             const Vector3f origin  = light.WorldOrigin();
             const Vector3f forward = light.WorldForward();
-            const Vector3f color   = light.colorIntensity();
+            const bool visible = LightIsVisible(light);
+            const Vector3f color = visible ? light.colorIntensity() : Vector3f::Zero();
             if (light.type() == SceneLightType::Point) {
                 // LightingV1 array contract: the falloff radius rides the color vector's w and
                 // the origin vector's w carries the falloff exponent. Crossing these slots makes
@@ -1447,13 +1539,15 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                     append_vec4(point_xform, 0, 0, 0, 0);
                 }
             } else if (light.type() == SceneLightType::Spot) {
+                // Angular falloff interpolates from direction.w to origin.w.
+                // Cosines increase toward the axis of the spotlight.
                 append_vec4(spot_origin, origin.x(), origin.y(), origin.z(),
-                            std::cos(light.outerCone() * SceneLight::Deg2Rad()));
+                            std::cos(light.innerCone() * SceneLight::Deg2Rad()));
                 append_vec4(spot_color, color.x(), color.y(), color.z(), light.radius());
                 append_vec4(spot_direction, forward.x(), forward.y(), forward.z(),
-                            std::cos(light.innerCone() * SceneLight::Deg2Rad()));
+                            std::cos(light.outerCone() * SceneLight::Deg2Rad()));
                 append_vec4(spot_exponent, light.exponent(), 0, 0, 0);
-                if (shadows_on && (light.castsShadows() || light.hasCookie())) {
+                if ((shadows_on && light.castsShadows()) || light.hasCookie()) {
                     // Shadow sampling compares against the reversed-depth atlas; cookie lookups
                     // only consume the xy of the same projection.
                     append_mat4(feat_proj, light.ShadowSpotWorldToLightClip(false));
@@ -1461,7 +1555,8 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                     append_vec4(feat_xform, uv.x(), uv.y(), uv.z(), uv.w());
                 }
             } else if (light.type() == SceneLightType::Directional) {
-                append_vec4(dir_color, color.x(), color.y(), color.z(), light.intensity());
+                append_vec4(dir_color, color.x(), color.y(), color.z(),
+                            visible ? light.intensity() : 0.0f);
                 // SceneLight::WorldForward() is the direction in which a directional light
                 // travels. LightingV1 consumes the opposite convention: its PBR helper takes the
                 // vector from the shaded surface toward the light. Keep the authored forward axis
@@ -1495,8 +1590,9 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                     }
                 }
             } else if (light.type() == SceneLightType::Tube) {
+                const Vector3f end = light.WorldTubeEnd();
                 append_vec4(tube_a, origin.x(), origin.y(), origin.z(), light.exponent());
-                append_vec4(tube_b, origin.x(), origin.y(), origin.z(), 0);
+                append_vec4(tube_b, end.x(), end.y(), end.z(), 0);
                 append_vec4(tube_color, color.x(), color.y(), color.z(), light.radius());
             }
         }

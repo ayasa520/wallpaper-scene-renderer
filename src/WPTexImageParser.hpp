@@ -11,8 +11,8 @@ public:
         : m_vfs(vfs), m_cache_namespace(std::move(cache_namespace)) {}
     virtual ~WPTexImageParser() = default;
 
-    std::shared_ptr<Image> Parse(const std::string&) override;
-    ImageHeader            ParseHeader(const std::string&) override;
+    std::shared_ptr<Image> Parse(const std::string&, ImageRead = ImageRead::Required) override;
+    ImageHeader ParseHeader(const std::string&, ImageRead = ImageRead::Required) override;
     VideoPayload           OpenVideo(const std::string&) override;
 
 private:

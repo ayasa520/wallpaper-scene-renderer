@@ -113,6 +113,10 @@ public:
     // Dynamic layers must select the same shader stages as the initial scene.
     bool geometryShadersEnabled { true };
 
+    // A single failed material can affect hundreds of instances. Keep the first
+    // diagnostic for each shader visible even when other layers remain drawable.
+    std::set<std::string> failedMaterialShaders;
+
     // HDR materials require both authored Bloom and HDR to be enabled when the scene loads.
     // Keep that initial eligibility separate from live Bloom properties: scripts can change
     // the post-process effect without changing an already compiled material's combinations
@@ -307,8 +311,13 @@ public:
     using TextureKeyResolver = std::function<std::string(Scene&, std::string)>;
     std::shared_ptr<const std::optional<std::string>> RegisterUserTextureBinding(
         std::string property, std::string authored_key, std::optional<std::string> selected_key,
-        TextureKeyResolver resolve);
-    void RefreshUserTextureBindings();
+        TextureKeyResolver resolve, bool has_authored_input = true);
+    struct UserTextureUpdate {
+        bool accepted { true };
+        bool rebuildMaterials { false };
+    };
+    // On failure the affected properties retain their last committed values in requested.
+    UserTextureUpdate RefreshUserTextureBindings(UserPropertyMap& requested);
     void RegisterTextureFromHeader(const std::string& name, const ImageHeader& header);
 
     std::unordered_map<std::string, SceneTexture>      textures;
@@ -364,6 +373,11 @@ public:
     // Direct text rerastering changes pass-owned atlas and mesh resources without naming a
     // render-target dependency, so text layers need their own resource-refresh dirty key set.
     std::unordered_set<int32_t>          dirtyTextLayerIds;
+    // Hidden leaf text may have no layout yet. Coalesce visibility
+    // changes so transient states in a property batch do not load fonts.
+    std::unordered_set<int32_t> deferredTextLayerIds;
+    bool                        deferredTextVisibilityDirty { false };
+    std::string                 textLayoutError;
     bool                                 renderGraphDirty { false };
     bool                                 renderGraphResourcesDirty { false };
     bool                                 renderGraphTopologyDirty { false };
@@ -556,6 +570,7 @@ public:
         std::vector<char> point_shadow;
         std::vector<char> spot_shadow;
         std::vector<char> spot_cookie;
+        std::string       cookie_texture;
         std::vector<char> directional_shadow;
     };
     LightingInventory    lighting;
@@ -690,6 +705,7 @@ private:
         std::string authoredKey;
         std::weak_ptr<std::optional<std::string>> selection;
         TextureKeyResolver resolve;
+        bool hasAuthoredInput;
     };
     // Only material consumers own a selection. A discarded program variant or destroyed owner
     // must not keep receiving texture updates; copied resident materials share its live handle.

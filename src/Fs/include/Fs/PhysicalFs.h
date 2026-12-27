@@ -16,15 +16,18 @@ public:
     virtual ~PhysicalFs() = default;
     bool Contains(std::string_view path) const override {
         auto fullpath = m_path / path.substr(1);
-        return std::filesystem::exists(fullpath);
+        std::error_code error;
+        return std::filesystem::exists(fullpath, error);
     }
     std::shared_ptr<IBinaryStream> Open(std::string_view path) override {
         return CreateCBinaryStream(FullPath(path));
     }
     std::shared_ptr<IBinaryStreamW> OpenW(std::string_view path) override {
         std::filesystem::path full_path { FullPath(path) };
-        std::filesystem::create_directories(full_path.parent_path());
-        return CreateCBinaryStreamW(full_path.native());
+        std::error_code error;
+        std::filesystem::create_directories(full_path.parent_path(), error);
+        if (error) return {};
+        return CreateAtomicBinaryStreamW(full_path.native());
     }
 
 private:

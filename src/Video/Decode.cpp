@@ -105,9 +105,12 @@ void AppendVa(DecodePlan& plan, const GstCaps* input, const char* node) {
 }
 #endif
 
-const char* Demuxer(const char* path) {
-    // Scene textures embed MP4. Both supported file demuxers expose
-    // video_0 and audio_%u so probing and playback select the same tracks.
+const char* Demuxer(const Source& source) {
+    // Embedded streams have no filename. Use the container detected from
+    // the texture payload for both decoder selection and playback.
+    if (auto* stream = std::get_if<Stream>(&source))
+        return stream->matroska ? "matroskademux" : "qtdemux";
+    const auto* path = std::get<const char*>(source);
     const char* ext = path ? std::strrchr(path, '.') : nullptr;
     if (ext && (!g_ascii_strcasecmp(ext, ".webm") || !g_ascii_strcasecmp(ext, ".mkv")))
         return "matroskademux";
@@ -151,7 +154,7 @@ GstElement* MakePipeline(const Source& source, const std::string& branch) {
     const auto* path = std::get_if<const char*>(&source);
     std::string launch = path ? "filesrc" : "appsrc";
     launch += " name=src ! ";
-    launch += Demuxer(path ? *path : nullptr);
+    launch += Demuxer(source);
     launch += " name=demux demux.video_0 ! ";
     launch += branch;
     g_autoptr(GError) error = nullptr;
@@ -164,8 +167,8 @@ GstElement* MakePipeline(const Source& source, const std::string& branch) {
     if (path) {
         g_object_set(src, "location", *path, nullptr);
     } else {
-        // In pull mode qtdemux asks for an exact byte range, including seeks
-        // to MP4 metadata near EOF. Each pipeline owns its own position.
+        // Demuxers can request exact byte ranges near either end of the
+        // container. Each pipeline owns its own position.
         auto& stream = std::get<Stream>(source);
         auto* input = GST_APP_SRC(src);
         gst_app_src_set_stream_type(input, GST_APP_STREAM_TYPE_RANDOM_ACCESS);

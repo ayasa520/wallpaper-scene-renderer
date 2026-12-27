@@ -359,8 +359,14 @@ static DrawPassOptions BuildOwnerSourcePassOptions(
     // another (now hidden) layer's last output, and a translucent owner draw with zero alpha
     // writes nothing at all - compositing would then resurrect the stale content full-screen.
     const bool clear_private_effect_source = imgeff != nullptr && output != inherited_output;
+    // A framebuffer used as the layer image fills its private target just like a
+    // file-backed image. A background sampler on another slot instead projects
+    // the layer into the current scene to read the pixels behind it.
+    const bool framebuffer_card = clear_private_effect_source && !imgeff->IsFullscreen() &&
+        imgeff->Owner().ImageSource() &&
+        imgeff->Owner().ImageSource()->TextureName() == SpecTex_Default;
     const bool evaluate_framebuffer_source_with_active_camera =
-        source_route.owner_node_samples_framebuffer &&
+        source_route.owner_node_samples_framebuffer && !framebuffer_card &&
         !source_route.owner_node_uses_perspective_camera;
     // An ordinary passthrough source draws its raw owner with frame matrices, independently
     // of which textures its shader samples. The source target's extent only sizes storage;
@@ -378,7 +384,7 @@ static DrawPassOptions BuildOwnerSourcePassOptions(
     //
     // - Composition source routes write child layers into a parent-local source target. Their alpha
     //   policy comes from the parent composition layer's copybackground contract.
-    // - Other owner materials that sample the live framebuffer normally evaluate world geometry
+    // - Other owner materials that sample the live background normally evaluate world geometry
     //   against the active scene camera, including while writing a private source target. The
     //   composelayer vertex shader separately turns authored texture coordinates into the fullscreen
     //   output quad, so using the private effect camera for both roles creates the cursor-following

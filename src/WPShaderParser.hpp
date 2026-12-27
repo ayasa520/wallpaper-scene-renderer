@@ -78,7 +78,8 @@ public:
     // Preprocessor declarations alone do not establish that a texture survives optimization.
     static bool ReflectTextureSlots(std::span<const ShaderCode>, Set<uint>& slots);
 
-    // Query actual uniform-member use in any compiled stage without changing buffer layouts.
-    static bool ReflectUniforms(std::span<const ShaderCode>, Set<std::string>& uniforms);
+    // Use the same reflection pass for uniforms and optional sampler membership.
+    static bool ReflectUniforms(std::span<const ShaderCode>, Set<std::string>& uniforms,
+                                Set<uint>* texture_slots = nullptr);
 };
 } // namespace wallpaper

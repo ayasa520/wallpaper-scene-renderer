@@ -89,5 +89,8 @@ public:
 
     std::vector<ShaderAttribute> attrs;
     ShaderValues                 default_uniforms;
+    // One immutable data stream per program, used for packed morph
+    // deltas or the light grid. No allocation for ordinary materials.
+    std::vector<uint32_t>         storage_words;
 };
 } // namespace wallpaper

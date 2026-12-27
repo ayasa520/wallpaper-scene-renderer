@@ -241,7 +241,8 @@ public:
     bool hasPuppet() const { return static_cast<bool>(Runtime().puppet); };
 
     struct AnimationLayer {
-        i32    id { 0 };
+        i32         id { 0 };
+        std::string name;
         double rate { 1.0f };
         double blend { 1.0f };
         bool   additive { false };

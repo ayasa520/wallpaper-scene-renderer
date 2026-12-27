@@ -1,0 +1,5 @@
+scene_program(quickeffects/heathaze quick/haze.vert quick/haze.frag)
+scene_program(quickeffects/waterripple quick/water.vert quick/water.frag)
+scene_program(quickeffects/reactivefog quick/prism.vert quick/prism.frag)
+scene_program(2078835426/pixelate quick/pixel.vert quick/pixel.frag)
+scene_program(2084198056/Simple_Audio_Bars fx/card.vert quick/bars.frag)

@@ -84,8 +84,8 @@ public:
     float                  speedmax { 0 };
     ParticleAudioResponseParams audio_response;
     i32                    controlpoint { 0 };
-    i32                    id;
-    EFlags                 flags;
+    i32                    id { 0 };
+    EFlags                 flags { 0 };
     std::string            name;
     float                  rate { 10.0f };
     float                  duration { 0.0f };

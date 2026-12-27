@@ -21,8 +21,7 @@ inline void SetBlend(BlendMode bm, VkPipelineColorBlendAttachmentState& state) {
         state.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         break;
     case BlendMode::AlphaToCoverage:
-        // Coverage writes opaque samples; the rasterizer A2C bit is applied
-        // separately when the target is multisampled.
+        // The rasterizer selects the covered samples, even on single-sample targets.
         state.blendEnable = false;
         break;
     case BlendMode::Translucent:
@@ -42,8 +41,8 @@ inline void SetBlend(BlendMode bm, VkPipelineColorBlendAttachmentState& state) {
 inline void SetAttachmentLoadOp(BlendMode bm, VkAttachmentLoadOp& load_op) {
     switch (bm) {
     case BlendMode::Disable:
-    case BlendMode::Normal:
-    case BlendMode::AlphaToCoverage: load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE; break;
+    case BlendMode::Normal: load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE; break;
+    case BlendMode::AlphaToCoverage:
     case BlendMode::Additive:
     case BlendMode::Translucent: load_op = VK_ATTACHMENT_LOAD_OP_LOAD; break;
     }

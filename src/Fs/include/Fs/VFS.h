@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <algorithm>
@@ -37,7 +38,10 @@ public:
 		}
 	};
 public:
-	VFS(): m_identity(s_next_identity.fetch_add(1, std::memory_order_relaxed)) {}
+    explicit VFS(bool builtin_shaders = true)
+        : m_builtinShaders(builtin_shaders),
+          m_identity(s_next_identity.fetch_add(1, std::memory_order_relaxed)) {}
+    bool UsesBuiltinShaders() const { return m_builtinShaders; }
 	~VFS() = default;
 
     uint64_t Identity() const {
@@ -70,24 +74,55 @@ public:
 		}
 		return false;
 	}
+	// During loading the owner needs the first mandatory read
+	// that failed. Ordinary Contains probes and misses in other mounts
+	// (notably the cache) must never prevent a scene from loading.
+	void TrackRequiredReads(std::string_view mountPoint) {
+		std::lock_guard lock(m_readErrorMutex);
+		m_trackedMount = mountPoint;
+		m_firstReadError.clear();
+	}
+	std::string FirstReadError() {
+		std::lock_guard lock(m_readErrorMutex);
+		return m_firstReadError;
+	}
+	std::string FinishTrackingReads() {
+		std::lock_guard lock(m_readErrorMutex);
+		m_trackedMount.clear();
+		return std::move(m_firstReadError);
+	}
+	void ReportInvalidFile(std::string_view path) {
+		RecordReadError(path, "invalid file: ");
+	}
+	bool Require(std::string_view path) {
+		if (Contains(path)) return true;
+		RecordReadError(path, "missing file: ");
+		return false;
+	}
 	std::shared_ptr<IBinaryStream> Open(std::string_view path) {
-        auto find_it = std::find_if(m_mountedFss.rbegin(), m_mountedFss.rend(), [&path](const auto& mfs) {
-			return MountedFs::InMountPoint(mfs.mountPoint, path) && 
+		auto file = TryOpen(path);
+		if (!file) {
+			RecordReadError(path, "missing file: ");
+			LOG_ERROR("not found \"%.*s\" in vfs", static_cast<int>(path.size()), path.data());
+		}
+		return file;
+	}
+	std::shared_ptr<IBinaryStream> TryOpen(std::string_view path) {
+        auto find_it = std::find_if(m_mountedFss.rbegin(), m_mountedFss.rend(), [this, &path](const auto& mfs) {
+			return CanRead(mfs, path) &&
                    mfs.fs->Contains(MountedFs::GetPathInMount(mfs.mountPoint, path));
         });
-        if(find_it != std::rend(m_mountedFss)) 
-            return find_it->fs->Open(MountedFs::GetPathInMount(find_it->mountPoint, path));
-		LOG_ERROR("not found \"%s\" in vfs", path.data());
-		return nullptr;
+        if (find_it == m_mountedFss.rend()) return nullptr;
+        return find_it->fs->Open(MountedFs::GetPathInMount(find_it->mountPoint, path));
 	}
 	std::shared_ptr<IBinaryStreamW> OpenW(std::string_view path) {
-        auto find_it = std::find_if(m_mountedFss.rbegin(), m_mountedFss.rend(), [&path](const auto& mfs) {
-			return MountedFs::InMountPoint(mfs.mountPoint, path) && 
+        auto find_it = std::find_if(m_mountedFss.rbegin(), m_mountedFss.rend(), [this, &path](const auto& mfs) {
+			return CanRead(mfs, path) &&
                    mfs.fs->Contains(MountedFs::GetPathInMount(mfs.mountPoint, path));
         });
         if (find_it == std::rend(m_mountedFss)) {
-            find_it = std::find_if(m_mountedFss.rbegin(), m_mountedFss.rend(), [&path](const auto& mfs) {
-			    return MountedFs::InMountPoint(mfs.mountPoint, path);
+            find_it = std::find_if(m_mountedFss.rbegin(), m_mountedFss.rend(), [this, &path](const auto& mfs) {
+			    return CanRead(mfs, path);
             });
         }
         if(find_it != std::rend(m_mountedFss))
@@ -96,9 +131,24 @@ public:
 		return nullptr;
 	}
 	bool Contains(std::string_view path) const {
+		return ContainsBeforeMount(path, {});
+	}
+	bool ContainsInMount(std::string_view path, std::string_view name) const {
+		for (auto it = m_mountedFss.rbegin(); it != m_mountedFss.rend(); ++it) {
+			// The effect profile can probe the library layout without opening
+			// shader files or replacing a project stage.
+			if (it->name == name && MountedFs::InMountPoint(it->mountPoint, path))
+				return it->fs->Contains(MountedFs::GetPathInMount(it->mountPoint, path));
+		}
+		return false;
+	}
+	// A project may replace just one stage of a shader pair. Check for such
+	// overrides in higher-priority mounts without opening the shared file.
+	bool ContainsBeforeMount(std::string_view path, std::string_view fallback) const {
 		for(auto iter = m_mountedFss.rbegin();iter < m_mountedFss.rend();iter++) {
 			auto& el = *iter;
-			if(MountedFs::InMountPoint(el.mountPoint, path)) {
+			if(!fallback.empty() && el.name == fallback) break;
+			if(CanRead(el, path)) {
 				auto mpath = MountedFs::GetPathInMount(el.mountPoint, path);
 				if(el.fs->Contains(mpath))
 					return true;
@@ -107,6 +157,24 @@ public:
 		return false;
 	}
 private:
+    // The project mount can override either source. Library materials,
+    // fonts and textures remain available even when shaders are embedded.
+    bool CanRead(const MountedFs& mount, std::string_view path) const {
+        if (!MountedFs::InMountPoint(mount.mountPoint, path)) return false;
+        return mount.name != "assets" || !m_builtinShaders ||
+               (path.find("/shaders/") == path.npos && !path.ends_with(".vert") &&
+                !path.ends_with(".geom") && !path.ends_with(".frag") && !path.ends_with(".h"));
+    }
+    const bool m_builtinShaders;
+	void RecordReadError(std::string_view path, std::string_view reason) {
+		std::lock_guard lock(m_readErrorMutex);
+		if (!m_trackedMount.empty() && m_firstReadError.empty() &&
+		    MountedFs::InMountPoint(m_trackedMount, path))
+			m_firstReadError = std::string(reason).append(path);
+	}
+	std::mutex m_readErrorMutex;
+	std::string m_trackedMount;
+	std::string m_firstReadError;
 	std::vector<MountedFs> m_mountedFss;
     uint64_t m_identity { 0 };
     inline static std::atomic<uint64_t> s_next_identity { 1 };

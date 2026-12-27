@@ -1,5 +1,7 @@
+#include "BuiltinImageShaders.hpp"
 #include "WPSceneParser.hpp"
 #include "WPSceneParserShared.hpp"
+#include "wpscene/WPMaterial.h"
 
 // Model layer materialization: geometry-source adaptation, material path resolution, the
 // material loader and layer materializer. Split from WPSceneParser.cpp as a cohesive unit;
@@ -115,21 +117,6 @@ std::optional<nlohmann::json> LoadModelSidecarJson(fs::VFS& vfs, std::string_vie
     return json;
 }
 
-bool LoadModelMaterialJson(ParseContext& context, const std::string& material_path,
-                           nlohmann::json& material_json) {
-    const auto material_source = fs::GetFileContent(*context.vfs, "/assets/" + material_path);
-    if (material_source.empty()) return false;
-
-    // Wallpaper Engine model materials are JSON-with-comments in practice. Parse that dialect
-    // directly with nlohmann's comment-aware mode so valid first-party materials are accepted on the
-    // first pass and malformed assets still produce one clear diagnostic.
-    material_json = nlohmann::json::parse(material_source, nullptr, false, true);
-    if (! material_json.is_discarded()) return true;
-
-    LOG_ERROR("ModelMaterialJson: parse failed path='%s'", material_path.c_str());
-    return false;
-}
-
 void SeedModelCameraUniforms(ParseContext& context, WPShaderInfo& shader_info) {
     auto& scene     = *context.scene;
     const auto* camera = scene.activeCamera;
@@ -166,6 +153,24 @@ struct ModelGeometryChunk {
     std::string morph_texture;
     size_t morph_chunk_index { 0 };
 };
+
+std::vector<uint32_t> BuildMorphBuffer(const WPPuppet::MorphChunk& chunk) {
+    // Positions use four signed lanes when there is no normal. Otherwise
+    // three packed words carry the two consecutive XYZ triples.
+    const size_t stride = chunk.has_normals ? 3 : 2;
+    std::vector<uint32_t> words(chunk.targets.size() * chunk.vertex_count * stride);
+    auto* dst = words.data();
+    for (const auto& target : chunk.targets) {
+        for (size_t i = 0; i < chunk.vertex_count; ++i) {
+            std::memcpy(dst, target.positions.data() + i * 3, 3 * sizeof(int16_t));
+            if (chunk.has_normals)
+                std::memcpy(reinterpret_cast<uint8_t*>(dst) + 3 * sizeof(int16_t),
+                            target.normals.data() + i * 3, 3 * sizeof(int16_t));
+            dst += stride;
+        }
+    }
+    return words;
+}
 
 std::shared_ptr<Image> BuildMorphImage(const WPPuppet::MorphChunk& chunk) {
     const size_t components = chunk.has_normals ? 6 : 3;
@@ -279,6 +284,13 @@ public:
             return false;
         }
 
+        const auto version = shader_info.combos.find("SHADERVERSION");
+        if (node_data.morph_chunk_index && file_model && file_model->puppet &&
+            version != shader_info.combos.end() && BuiltinComboNumber(version->second).value_or(0) >= 70) {
+            const auto& chunk_data = file_model->puppet->morph_chunks[*node_data.morph_chunk_index];
+            material.customShader.shader->storage_words = BuildMorphBuffer(chunk_data);
+        }
+
         LoadConstvalue(material, effective_material, shader_info);
         LoadUserShaderValue(material, effective_material, shader_info, context_.user_properties);
         // Raw depth values come from LoadMaterial. Model-only state selects attachment lifetime
@@ -311,11 +323,9 @@ private:
     }
 
     std::optional<ModelMaterialSource> LoadSourceFromPath(const std::string& material_path) const {
-        nlohmann::json material_json;
-        if (! LoadModelMaterialJson(context_, material_path, material_json)) return std::nullopt;
-
         wpscene::WPMaterial wp_material;
-        if (! wp_material.FromJson(material_json)) return std::nullopt;
+        if (!wpscene::LoadMaterialAsset(*context_.vfs, "/assets/" + material_path, wp_material))
+            return std::nullopt;
 
         return ModelMaterialSource {
             .path         = material_path,

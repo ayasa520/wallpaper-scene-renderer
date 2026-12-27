@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -200,7 +201,6 @@ struct AssetFontCacheState {
     std::unordered_map<std::string, AssetFontCacheEntry> entries;
     std::unordered_map<std::string, std::string> scene_asset_content_keys;
     std::unordered_set<std::string> missing_scene_asset_keys;
-    std::unordered_set<std::string> registered_config_font_paths;
 };
 
 AssetFontCacheState& GetAssetFontCacheState() {
@@ -244,25 +244,6 @@ std::string MakeSceneAssetFontCacheKey(uint64_t         vfs_identity,
     return key;
 }
 
-std::string MakeFontConfigRegistrationKey(FcConfig* config, std::string_view temp_font_path) {
-    // Fontconfig can expose a different current config to different threads or after toolkit setup
-    // changes. Track app-font registration by config pointer plus file path instead of assuming that
-    // a process-global "already added" bit is enough.
-    return std::to_string(reinterpret_cast<std::uintptr_t>(config)) + "\n" +
-           std::string(temp_font_path);
-}
-
-std::string MakePangoThreadVisibilityKey(FcConfig*    config,
-                                         PangoFontMap* font_map,
-                                         std::string_view temp_font_path) {
-    // PangoFcFontMap caches Fontconfig state inside the font map owned by the calling thread. The
-    // visibility marker therefore includes both the current FcConfig and the current Pango font map,
-    // so a cache hit on another render/main thread still refreshes that thread's map before layout.
-    return std::to_string(reinterpret_cast<std::uintptr_t>(config)) + "\n" +
-           std::to_string(reinterpret_cast<std::uintptr_t>(font_map)) + "\n" +
-           std::string(temp_font_path);
-}
-
 bool WriteAssetFontTempFile(const AssetFontCacheEntry& entry, std::string_view bytes) {
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(kFontCacheDir.data()), ec);
@@ -277,8 +258,11 @@ bool WriteAssetFontTempFile(const AssetFontCacheEntry& entry, std::string_view b
 
     bool should_write = true;
     const auto existing_size = std::filesystem::file_size(entry.temp_font_path, ec);
-    if (! ec && existing_size == entry.byte_count) {
-        should_write = false;
+    if (!ec && existing_size == entry.byte_count) {
+        std::ifstream cached(entry.temp_font_path, std::ios::binary);
+        std::string existing(entry.byte_count, '\0');
+        if (cached.read(existing.data(), static_cast<std::streamsize>(existing.size())))
+            should_write = existing != bytes;
     }
 
     if (should_write) {
@@ -316,75 +300,52 @@ bool WriteAssetFontTempFile(const AssetFontCacheEntry& entry, std::string_view b
     return true;
 }
 
-bool EnsureAssetFontVisibleToCurrentPangoFontMap(AssetFontCacheState&        state,
-                                                const AssetFontCacheEntry& entry) {
-    std::error_code ec;
-    const auto      temp_size = std::filesystem::file_size(entry.temp_font_path, ec);
-    if (ec || temp_size != entry.byte_count) {
-        LOG_ERROR("cached text font temp file is not usable: request=%s asset=%s temp=%s hash=%s bytes=%zu",
-                  entry.request_path.c_str(),
-                  entry.asset_path.c_str(),
-                  entry.temp_font_path.c_str(),
-                  entry.content_hash.c_str(),
-                  entry.byte_count);
-        return false;
+// Asset fonts must not enter the process-wide application font set. A
+// hidden layer would otherwise change both explicit system-font selection
+// and the fallback glyphs of later layers. Each view includes the normal
+// system configuration plus exactly one content-addressed asset font.
+PangoFontMap* AssetFontMap(uint64_t scene, const AssetFontCacheEntry& entry) {
+    using Map = std::unique_ptr<PangoFontMap, decltype(&g_object_unref)>;
+    // Pango caches its layout state per thread. The main and render loopers
+    // each create their own map once per face, never once per clock update.
+    thread_local uint64_t active_scene {};
+    thread_local std::unordered_map<std::string, Map> maps;
+    if (active_scene != scene) {
+        maps.clear();
+        active_scene = scene;
     }
+    const auto& file = entry.temp_font_path;
+    if (const auto found = maps.find(file); found != maps.end()) return found->second.get();
 
-    FcInit();
-    auto* config = FcConfigGetCurrent();
-    if (config == nullptr) {
-        LOG_ERROR("Fontconfig current config is unavailable for text font: request=%s asset=%s temp=%s",
-                  entry.request_path.c_str(),
-                  entry.asset_path.c_str(),
-                  entry.temp_font_path.c_str());
-        return false;
+    std::error_code error;
+    if (std::filesystem::file_size(file, error) != entry.byte_count || error) return nullptr;
+    std::unique_ptr<FcConfig, decltype(&FcConfigDestroy)> config(FcInitLoadConfigAndFonts(),
+                                                               &FcConfigDestroy);
+    Map map(pango_cairo_font_map_new(), &g_object_unref);
+    if (!config || !map || !PANGO_IS_FC_FONT_MAP(map.get())) return nullptr;
+    // A file alias keeps system faces with the same family and style from
+    // taking precedence over the asset in this map.
+    const std::string rule =
+        "<fontconfig><match target=\"scan\"><test name=\"file\" compare=\"contains\">"
+        "<string>" + std::string(kFontCacheDir) + "/</string></test>"
+        "<edit name=\"family\" mode=\"assign_replace\"><name>file</name></edit></match></fontconfig>";
+    if (!FcConfigParseAndLoadFromMemory(config.get(),
+                                        reinterpret_cast<const FcChar8*>(rule.c_str()), FcTrue) ||
+        !FcConfigAppFontAddFile(config.get(), reinterpret_cast<const FcChar8*>(file.c_str()))) {
+        LOG_ERROR("cannot register text asset %s", entry.asset_path.c_str());
+        return nullptr;
     }
+    pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(map.get()), config.get());
+    return maps.emplace(file, std::move(map)).first->second.get();
+}
 
-    const auto registration_key = MakeFontConfigRegistrationKey(config, entry.temp_font_path);
-    bool       registered_now   = false;
-    if (state.registered_config_font_paths.count(registration_key) == 0) {
-        if (! FcConfigAppFontAddFile(config,
-                                     reinterpret_cast<const FcChar8*>(entry.temp_font_path.c_str()))) {
-            LOG_ERROR("Fontconfig failed to add text font file: request=%s asset=%s temp=%s family=%s",
-                      entry.request_path.c_str(),
-                      entry.asset_path.c_str(),
-                      entry.temp_font_path.c_str(),
-                      entry.family.c_str());
-            return false;
-        }
-        if (! FcConfigBuildFonts(config)) {
-            LOG_ERROR("Fontconfig failed to rebuild text font set: request=%s asset=%s temp=%s family=%s",
-                      entry.request_path.c_str(),
-                      entry.asset_path.c_str(),
-                      entry.temp_font_path.c_str(),
-                      entry.family.c_str());
-            return false;
-        }
-        state.registered_config_font_paths.insert(registration_key);
-        registered_now = true;
-    }
-
-    auto* font_map = pango_cairo_font_map_get_default();
-    if (font_map == nullptr || ! PANGO_IS_FC_FONT_MAP(font_map)) {
-        LOG_ERROR("Pango Fc font map is unavailable for text font: request=%s asset=%s temp=%s family=%s",
-                  entry.request_path.c_str(),
-                  entry.asset_path.c_str(),
-                  entry.temp_font_path.c_str(),
-                  entry.family.c_str());
-        return false;
-    }
-
-    thread_local std::unordered_set<std::string> visible_thread_font_maps;
-    const auto visibility_key = MakePangoThreadVisibilityKey(config, font_map, entry.temp_font_path);
-    if (registered_now || visible_thread_font_maps.count(visibility_key) == 0) {
-        // Cache hits still have to pass through this branch on a thread that has not used the temp
-        // font before. PangoFcFontMap snapshots Fontconfig state internally, so adding the file to
-        // Fontconfig on another thread does not guarantee that this thread's font map will see it.
-        pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(font_map));
-        visible_thread_font_maps.insert(visibility_key);
-    }
-
-    return true;
+PangoLayout* CreateTextLayout(cairo_t* cr, PangoFontMap* map) {
+    if (!map) return pango_cairo_create_layout(cr);
+    auto* context = pango_font_map_create_context(map);
+    pango_cairo_update_context(cr, context);
+    auto* layout = pango_layout_new(context);
+    g_object_unref(context);
+    return layout;
 }
 
 void ApplyTextCairoRenderOptions(cairo_t* cr) {
@@ -744,7 +705,8 @@ bool PropertyHasScriptOrAnimation(const nlohmann::json& json, const char* name) 
             (value.contains("animation") && ! value.at("animation").is_null()));
 }
 
-std::optional<std::string> ResolveFontFamily(fs::VFS& vfs, const std::string& font) {
+std::optional<std::string> ResolveFontFamily(fs::VFS& vfs, const std::string& font,
+                                             PangoFontMap*& font_map) {
     if (font.empty()) {
         return std::string("Sans");
     }
@@ -766,11 +728,9 @@ std::optional<std::string> ResolveFontFamily(fs::VFS& vfs, const std::string& fo
             scene_it != cache_state.scene_asset_content_keys.end()) {
             if (const auto entry_it = cache_state.entries.find(scene_it->second);
                 entry_it != cache_state.entries.end()) {
-                // The same scene can reraster animated text many times per second. Once a font has
-                // been resolved for this VFS, return through the Pango visibility bridge directly
-                // instead of re-opening and hashing large font files on every scripted text update.
-                if (EnsureAssetFontVisibleToCurrentPangoFontMap(cache_state, entry_it->second)) {
-                    return entry_it->second.family;
+                font_map = AssetFontMap(vfs_identity, entry_it->second);
+                if (font_map) {
+                    return entry_it->second.temp_font_path;
                 }
 
                 LOG_ERROR("rebuilding scene text font entry after visibility failure: request=%s asset=%s temp=%s hash=%s bytes=%zu",
@@ -785,18 +745,18 @@ std::optional<std::string> ResolveFontFamily(fs::VFS& vfs, const std::string& fo
         }
     }
 
-    auto       stream             = vfs.Open(asset_path);
-    if (! stream) {
+    // A file reference must resolve in this project or its selected library.
+    // Family names, including systemfont_ aliases, were handled above.
+    auto stream = vfs.Open(asset_path);
+    if (!stream) {
         std::scoped_lock lock(cache_state.mutex);
         cache_state.missing_scene_asset_keys.insert(scene_cache_key);
         LOG_ERROR("text layer font asset not found: %s", font.c_str());
         return std::nullopt;
     }
-
-    std::string bytes = stream->ReadAllStr();
+    const auto bytes = stream->ReadAllStr();
     if (bytes.empty()) {
-        std::scoped_lock lock(cache_state.mutex);
-        cache_state.missing_scene_asset_keys.insert(scene_cache_key);
+        vfs.ReportInvalidFile(asset_path);
         LOG_ERROR("text layer font asset is empty: %s", font.c_str());
         return std::nullopt;
     }
@@ -809,12 +769,9 @@ std::optional<std::string> ResolveFontFamily(fs::VFS& vfs, const std::string& fo
         std::scoped_lock lock(cache_state.mutex);
         if (const auto it = cache_state.entries.find(cache_key); it != cache_state.entries.end()) {
             cache_state.scene_asset_content_keys[scene_cache_key] = cache_key;
-            // A content-cache hit only proves that another scene already parsed these same bytes and
-            // generated the temp file. It does not prove that the PangoFcFontMap owned by this thread
-            // has refreshed after that app-font registration, so every hit still runs the visibility
-            // bridge before returning.
-            if (EnsureAssetFontVisibleToCurrentPangoFontMap(cache_state, it->second)) {
-                return it->second.family;
+            font_map = AssetFontMap(vfs_identity, it->second);
+            if (font_map) {
+                return it->second.temp_font_path;
             }
 
             LOG_ERROR("rebuilding cached text font entry after visibility failure: request=%s asset=%s temp=%s hash=%s bytes=%zu",
@@ -841,6 +798,7 @@ std::optional<std::string> ResolveFontFamily(fs::VFS& vfs, const std::string& fo
                            0,
                            &face) != 0) {
         FT_Done_FreeType(library);
+        vfs.ReportInvalidFile(asset_path);
         std::scoped_lock lock(cache_state.mutex);
         cache_state.missing_scene_asset_keys.insert(scene_cache_key);
         LOG_ERROR("FreeType failed to load text font: %s", font.c_str());
@@ -871,16 +829,15 @@ std::optional<std::string> ResolveFontFamily(fs::VFS& vfs, const std::string& fo
     // asset path, and the content identity so later scene reuse can hit the cache without inventing a
     // separate per-wallpaper font namespace.
     std::scoped_lock lock(cache_state.mutex);
-    if (! WriteAssetFontTempFile(entry, bytes)) {
-        return std::nullopt;
-    }
-    if (! EnsureAssetFontVisibleToCurrentPangoFontMap(cache_state, entry)) {
+    if (WriteAssetFontTempFile(entry, bytes)) font_map = AssetFontMap(vfs_identity, entry);
+    if (!font_map) {
+        vfs.ReportInvalidFile(asset_path);
         return std::nullopt;
     }
 
     cache_state.entries.emplace(cache_key, entry);
     cache_state.scene_asset_content_keys[scene_cache_key] = cache_key;
-    return entry.family;
+    return entry.temp_font_path;
 }
 
 void ApplyAssetColorFontSelection(PangoLayout* layout,
@@ -1213,7 +1170,19 @@ std::string MakeTextGlyphCacheKey(PangoFont* font, PangoGlyph glyph, double rast
     // atlas-raster version keeps long-lived renderer processes from reusing glyph bitmaps that
     // were generated under an older bounds contract or the pre-absolute-size font metric contract.
     // Palette rasters have their own version; the unchanged coverage encoding keeps its identity.
-    out << description << "|glyph=" << glyph << "|scaleMilli="
+    out << description;
+    // Pango describes two files with the same original family identically,
+    // even when Fontconfig selected them by distinct file aliases.
+    if (font && PANGO_IS_FC_FONT(font)) {
+        auto* pattern = pango_fc_font_get_pattern(PANGO_FC_FONT(font));
+        FcChar8* file = nullptr;
+        int index = 0;
+        if (pattern && FcPatternGetString(pattern, FC_FILE, 0, &file) == FcResultMatch) {
+            FcPatternGetInteger(pattern, FC_INDEX, 0, &index);
+            out << "|face=" << file << '#' << index;
+        }
+    }
+    out << "|glyph=" << glyph << "|scaleMilli="
         << static_cast<int>(std::lround(raster_scale * 1000.0))
         << (color_glyph ? "|atlasRasterV=6|color=1" : "|atlasRasterV=4");
     return out.str();
@@ -1821,7 +1790,8 @@ bool GenerateTextLayoutImage(fs::VFS& vfs, wpscene::WPTextObject& object,
                              TextRasterLayoutResult* out_image, std::string* out_error) {
     if (out_image == nullptr) return false;
 
-    const auto  font_family      = ResolveFontFamily(vfs, object.font).value_or("Sans");
+    PangoFontMap* font_map = nullptr;
+    const auto  font_family      = ResolveFontFamily(vfs, object.font, font_map).value_or("Sans");
     const auto  authored_padding = ResolveTextLayoutPadding(object, render_contract);
     (void)render_scale;
     const float raster_density = ResolveTextRasterDensityFactor(object, render_contract);
@@ -1853,7 +1823,7 @@ bool GenerateTextLayoutImage(fs::VFS& vfs, wpscene::WPTextObject& object,
 
     auto* measure_surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 4);
     auto* measure_cr      = cairo_create(measure_surface);
-    auto* measure_layout  = pango_cairo_create_layout(measure_cr);
+    auto* measure_layout  = CreateTextLayout(measure_cr, font_map);
     auto* desc            = pango_font_description_new();
     ApplyTextFontRenderOptions(measure_cr, measure_layout);
     ApplyTextResolution(measure_layout);
@@ -1901,7 +1871,7 @@ bool GenerateTextLayoutImage(fs::VFS& vfs, wpscene::WPTextObject& object,
 
     auto* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 4);
     auto* cr        = cairo_create(surface);
-    auto* layout    = pango_cairo_create_layout(cr);
+    auto* layout    = CreateTextLayout(cr, font_map);
     auto* draw_desc = pango_font_description_new();
     ApplyTextFontRenderOptions(cr, layout);
     ApplyTextResolution(layout);
@@ -3137,17 +3107,30 @@ bool ApplyTextLayerObjectTransform(TextLayerRuntimeState& state,
 
 } // namespace
 
+bool wallpaper::CanDeferExternalFont(fs::VFS& vfs, const std::string& font) {
+    if (!IsSupportedFontAssetPath(font)) return false;
+    return !vfs.Contains(NormalizeAssetPath(vfs, font));
+}
+
 bool wallpaper::BuildSceneTextPrimitive(fs::VFS&                         vfs,
                                         wpscene::WPTextObject&           object,
                                         const TextLayerRenderContract&   render_contract,
                                         uint32_t                         texture_version,
                                         double                           render_scale,
                                         std::shared_ptr<SceneTextPrimitive>* out_primitive,
-                                        std::string*                     out_error) {
+                                        std::string*                     out_error,
+                                        bool                             defer_layout) {
     if (out_primitive == nullptr) return false;
 
     TextRasterLayoutResult generated;
-    if (!RasterizeTextPrimitiveLayout(vfs,
+    if (defer_layout) {
+        // Register the same node, bridge and effect chain as a laid out
+        // layer. Empty atlas pages keep invisible content out of the GPU
+        // upload path. The bridge needs a nonzero extent even when idle.
+        generated.logical_size = generated.logical_source_size = { 1.0f, 1.0f };
+        generated.glyph_display_size = generated.glyph_source_size = generated.logical_size;
+        generated.alignment_width = 1.0f;
+    } else if (!RasterizeTextPrimitiveLayout(vfs,
                                       object,
                                       render_contract,
                                       MakeTextLayerTextureKey(object.id),
@@ -3441,6 +3424,35 @@ bool wallpaper::UpdateTextLayerSceneBridgeResources(Scene& scene, int32_t layer_
     return true;
 }
 
+bool wallpaper::EnsureTextLayerLayout(Scene& scene, int32_t layer_id) {
+    if (!scene.deferredTextLayerIds.erase(layer_id)) return true;
+    const auto* state = scene.FindTextLayerState(layer_id);
+    if (!state || !scene.vfs) return false;
+
+    // A size query or the first visible frame needs the actual glyph
+    // metrics of the face chosen by this scene's font policy.
+    PangoFontMap* font_map = nullptr;
+    if (!ResolveFontFamily(*scene.vfs, state->object.font, font_map)) {
+        scene.textLayoutError = "missing or invalid font: " +
+                                NormalizeAssetPath(*scene.vfs, state->object.font);
+        return false;
+    }
+    if (!RebuildTextLayerSceneLayout(scene, layer_id)) {
+        scene.textLayoutError = "cannot lay out text layer: " + state->object.name;
+        return false;
+    }
+    return true;
+}
+
+void wallpaper::ResolveVisibleTextLayouts(Scene& scene) {
+    if (!scene.deferredTextVisibilityDirty) return;
+    scene.deferredTextVisibilityDirty = false;
+    for (auto it = scene.deferredTextLayerIds.begin(); it != scene.deferredTextLayerIds.end();) {
+        const auto id = *it++;
+        if (scene.IsLayerVisible(id) && !EnsureTextLayerLayout(scene, id)) return;
+    }
+}
+
 bool wallpaper::RebuildTextLayerSceneLayout(Scene& scene, int32_t layer_id) {
     auto* text_state = scene.FindTextLayerState(layer_id);
     if (text_state == nullptr || scene.vfs == nullptr) {
@@ -3448,6 +3460,13 @@ bool wallpaper::RebuildTextLayerSceneLayout(Scene& scene, int32_t layer_id) {
     }
 
     auto&      state                 = *text_state;
+    if (scene.deferredTextLayerIds.contains(layer_id)) {
+        // Bindings still update the authored state while the layer is
+        // hidden. The first layout will shape the latest text and style.
+        state.primitive->object = state.object;
+        state.primitive->render_contract = state.render_contract;
+        return true;
+    }
     const auto previous_geometry = CaptureTextLayerSceneGeometry(state);
     // Atlas revisions now live on the scene-owned primitive itself. Runtime layout rebuilds only
     // need the next monotonically increasing atlas version so the dedicated text pass refreshes

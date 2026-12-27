@@ -1,5 +1,6 @@
 #include "WPSceneParser.hpp"
 #include "WPSceneParserShared.hpp"
+#include "wpscene/WPMaterial.h"
 
 // Post-process configuration for parsed scenes: scene bloom (LDR and HDR chains), shadow
 // atlases, and volumetric lights. Split from WPSceneParser.cpp as a cohesive unit; the only
@@ -758,7 +759,7 @@ void main() {
     return true;
 }
 
-bool SceneHasShadowLights(const Scene& scene) {
+bool wallpaper::SceneHasShadowLights(const Scene& scene) {
     for (char flag : scene.lighting.point_shadow) {
         if (flag) return true;
     }
@@ -990,15 +991,8 @@ bool LoadVolumetricUtilMaterial(fs::VFS& vfs, Scene& scene, WPShaderValueUpdater
                                 SceneCullMode cull_mode,
                                 const std::optional<SceneModelRenderState>& render_state,
                                 std::shared_ptr<SceneMesh> mesh) {
-    nlohmann::json json;
-    if (! PARSE_JSON(fs::GetFileContent(vfs, std::string(json_path)), json)) {
-        LOG_ERROR("SceneVolumetrics: failed to parse '%.*s'",
-                  static_cast<int>(json_path.size()),
-                  json_path.data());
-        return false;
-    }
     wpscene::WPMaterial wpmat;
-    if (! wpmat.FromJson(json)) {
+    if (!wpscene::LoadMaterialAsset(vfs, json_path, wpmat)) {
         LOG_ERROR("SceneVolumetrics: invalid material '%.*s'",
                   static_cast<int>(json_path.size()),
                   json_path.data());

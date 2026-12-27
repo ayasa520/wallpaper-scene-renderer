@@ -36,6 +36,16 @@ struct UserProperty {
     UserPropertyValue value;
     std::string       condition;
     bool              is_boolean { false };
+
+    bool operator==(const UserProperty& other) const {
+        if (condition != other.condition || is_boolean != other.is_boolean ||
+            value.index() != other.value.index()) return false;
+        if (const auto* text = std::get_if<std::string>(&value))
+            return *text == std::get<std::string>(other.value);
+        const auto& a = std::get<ShaderValue>(value);
+        const auto& b = std::get<ShaderValue>(other.value);
+        return a.size() == b.size() && std::equal(a.data(), a.data() + a.size(), b.data());
+    }
 };
 
 using UserPropertyMap = std::unordered_map<std::string, UserProperty>;

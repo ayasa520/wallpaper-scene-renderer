@@ -415,7 +415,8 @@ bool VulkanRender::Impl::initRes() {
     m_vertex_buf = std::make_unique<StagingBuffer>(*m_device,
                                                    2 * 1024 * 1024,
                                                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+                                                       VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     m_dyn_buf    = std::make_unique<StagingBuffer>(*m_device,
                                                 2 * 1024 * 1024,
                                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
@@ -1168,8 +1169,7 @@ void VulkanRender::Impl::UpdateCameraFillMode(wallpaper::Scene&   scene,
         break;
     }
 
-    gCam.SetWidth(std::max(1.0, framed_width / active_global_zoom));
-    gCam.SetHeight(std::max(1.0, framed_height / active_global_zoom));
+    gCam.SetCanvasFrame(framed_width, framed_height, active_global_zoom);
     gPerCam.SetAspect(perspective_aspect);
     gPerCam.SetNearClip(scene.generalProjection.nearClip);
     gPerCam.SetFarClip(scene.generalProjection.farClip);

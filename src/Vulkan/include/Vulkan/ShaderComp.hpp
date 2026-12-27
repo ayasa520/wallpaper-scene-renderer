@@ -36,11 +36,13 @@ struct ShaderCompOpt {
 
     bool auto_map_bindings { false };
     bool pack_varyings { false };
+    bool preserve_fragment_rounding { false };
 };
 
 bool CompileAndLinkShaderUnits(std::span<const ShaderCompUnit> compUnits, const ShaderCompOpt& opt,
                                std::vector<Uni_ShaderSpv>& spvs);
 bool PreprocessShaderSourceWithDxc(const std::string& src, const ShaderCompOpt& opt,
-                                   std::string& out, std::string_view debug_name = {});
+                                   std::string& out, std::string_view debug_name = {},
+                                   std::string* failure_log = nullptr);
 } // namespace vulkan
 } // namespace wallpaper

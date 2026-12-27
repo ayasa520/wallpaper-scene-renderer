@@ -2,6 +2,7 @@
 #include "SceneWallpaperSurface.hpp"
 
 #include "Core/Determinism.hpp"
+#include "Utils/AssetComparison.h"
 #include "Utils/Logging.h"
 #include "Looper/Looper.hpp"
 
@@ -17,6 +18,7 @@
 
 #include "Fs/VFS.h"
 #include "Fs/PhysicalFs.h"
+#include "Fs/SharedAssetsFs.h"
 #include "WPPkgFs.hpp"
 
 #include "Audio/SoundManager.h"
@@ -52,6 +54,27 @@ constexpr int64_t SCENE_MEDIA_APPLY_SLOW_THRESHOLD_US  = 16000;
 constexpr int64_t SCENE_RENDER_GRAPH_SLOW_THRESHOLD_US = 16000;
 
 void TrimHeap() { malloc_trim(0); }
+
+#if WESCENE_ENABLE_DIAGNOSTICS
+// Trace successful reads at the shared mount. Project overrides, optional
+// existence checks and shader-cache hits do not count as shared file reads.
+class SharedAssetTrace final : public fs::Fs {
+public:
+    explicit SharedAssetTrace(std::unique_ptr<fs::Fs> source) : m_source(std::move(source)) {}
+
+    bool Contains(std::string_view path) const override { return m_source->Contains(path); }
+    std::shared_ptr<fs::IBinaryStream> Open(std::string_view path) override {
+        auto stream = m_source->Open(path);
+        if (stream) LOG_INFO("SceneSharedAsset: %.*s", static_cast<int>(path.size()), path.data());
+        return stream;
+    }
+    std::shared_ptr<fs::IBinaryStreamW> OpenW(std::string_view path) override {
+        return m_source->OpenW(path);
+    }
+private:
+    std::unique_ptr<fs::Fs> m_source;
+};
+#endif
 
 template<typename T>
 void AddMsgCmd(looper::Message& msg, T cmd) {
@@ -182,6 +205,21 @@ namespace wallpaper
 {
 class RenderHandler;
 
+// A path can be reloaded several times while the preceding render graph is
+// still being retired. Keep completion and failure attached to that particular
+// load, including failures discovered during script initialization.
+struct SceneLoad {
+    enum State { Pending, Loaded, Failed };
+    std::atomic<State> state { Pending };
+    bool retry_user_textures { false };
+};
+
+struct LiveProperties {
+    UserPropertyMap values;
+    bool            retry_user_textures { false };
+    bool            rebuild_materials { false };
+};
+
 class MainHandler : public looper::Handler {
 public:
     enum class CMD
@@ -191,6 +229,8 @@ public:
         CMD_SET_PROPERTY,
         CMD_STOP,
         CMD_FIRST_FRAME,
+        CMD_LOAD_FAILED,
+        CMD_PROPERTIES_APPLIED,
         CMD_FLUSH,
         CMD_NO
     };
@@ -215,6 +255,8 @@ public:
                 CASE_CMD(RENDER_READY);
                 CASE_CMD(STOP);
                 CASE_CMD(FIRST_FRAME);
+                CASE_CMD(LOAD_FAILED);
+                CASE_CMD(PROPERTIES_APPLIED);
             case CMD::CMD_FLUSH:
                 if constexpr (diagnostics::Enabled) handle_FLUSH(msg);
                 break;
@@ -224,7 +266,10 @@ public:
     }
 
     void        sendRenderReady();
-    void        sendFirstFrameOk();
+    void        sendFirstFrameOk(const std::shared_ptr<SceneLoad>&);
+    void        sendLoadFailure(const std::shared_ptr<SceneLoad>&, const std::string& reason);
+    void        sendPropertiesApplied(const std::shared_ptr<LiveProperties>&);
+    auto        loadState() const { return m_load.load()->state.load(); }
     bool        isGenGraphviz() const { return m_gen_graphviz; }
 
 private:
@@ -236,16 +281,24 @@ private:
     MHANDLER_CMD(SET_PROPERTY);
     MHANDLER_CMD(STOP);
     MHANDLER_CMD(FIRST_FRAME);
+    MHANDLER_CMD(LOAD_FAILED);
+    MHANDLER_CMD(PROPERTIES_APPLIED);
     MHANDLER_CMD(FLUSH);
 
 private:
     bool m_inited { false };
     bool m_render_ready { false };
     bool m_staged_scene_load { false };
+    bool m_reload_after_properties { false };
+    bool m_retry_user_textures { false };
+    std::shared_ptr<LiveProperties> m_pending_properties;
+    std::atomic<std::shared_ptr<SceneLoad>> m_load { std::make_shared<SceneLoad>() };
     bool m_loaded_hdr_materials_eligible { false };
     std::optional<bool> m_loaded_material_hdr;
+    std::optional<int32_t> m_loaded_shadow_material_quality;
 
     std::string                              m_assets;
+    bool                                     m_builtin_shaders { true };
     std::string                              m_source;
     std::string                              m_cache_path;
     UserPropertyMap                          m_user_properties;
@@ -359,6 +412,9 @@ public:
     bool vulkanInitFailed() const {
         return m_init_state.load(std::memory_order_acquire) == InitState::Failed;
     }
+    bool userTextureRetryPending() const {
+        return m_retry_user_textures.load(std::memory_order_acquire);
+    }
     ExSwapchain* exSwapchain() const {
         return m_init_state.load(std::memory_order_acquire) == InitState::Ready
             ? m_render->exSwapchain() : nullptr;
@@ -366,22 +422,29 @@ public:
 
     bool renderInited() const { return m_render->inited(); }
 
-    // True once CMD_SET_SCENE has installed the parsed scene, run script initialization and
-    // compiled the first render graph, i.e. the next draw renders real content. Cleared by the
-    // main handler before it posts a replacement scene.
-    bool sceneLoaded() const { return m_scene_loaded.load(std::memory_order_acquire); }
-    void markSceneUnloaded() {
-        if constexpr (diagnostics::Enabled)
-            m_scene_loaded.store(false, std::memory_order_release);
-    }
-
-    WPSceneParser::RenderOptions renderOptions(int32_t quality) const {
+    WPSceneParser::RenderOptions renderOptions(int32_t quality, int32_t shadows,
+                                               int32_t volumetrics) const {
         return { .output_extent = { m_output_width, m_output_height },
                  .postprocessing_quality = quality,
-                 .geometry_shaders = m_render->supportsGeometryShaders() };
+                 .geometry_shaders = m_render->supportsGeometryShaders(),
+                 .shadows_quality = shadows,
+                 .volumetrics_quality = volumetrics };
     }
 
 private:
+    bool RejectSceneOnReadError(bool finish) {
+        if (!m_scene->vfs) return false;
+        auto error = finish ? m_scene->vfs->FinishTrackingReads() : m_scene->vfs->FirstReadError();
+        if (error.empty()) error = m_scene->textLayoutError;
+        if (error.empty()) return false;
+        if (m_rg) m_render->clearLastRenderGraph(true);
+        m_rg.reset();
+        m_scene.reset();
+        m_applied_media_state.reset();
+        main_handler.sendLoadFailure(m_load, error);
+        return true;
+    }
+
     void RefreshRenderGraphIfNeeded() {
         if (! m_scene || ! m_scene->renderGraphDirty) return;
 
@@ -476,19 +539,22 @@ private:
         }
     }
     MHANDLER_CMD(APPLY_USER_PROPERTIES) {
-        std::shared_ptr<UserPropertyMap> user_properties;
-        if (! msg->findObject("value", &user_properties)) return;
-        if (! m_scene) return;
-
-        if (user_properties) {
-            m_scene->userProperties = *user_properties;
-        } else {
-            m_scene->userProperties.clear();
+        std::shared_ptr<LiveProperties> update;
+        if (!msg->findObject("value", &update) || !update) return;
+        if (m_scene) {
+            const auto textures = m_scene->RefreshUserTextureBindings(update->values);
+            update->retry_user_textures = !textures.accepted;
+            update->rebuild_materials = textures.rebuildMaterials;
+            m_retry_user_textures.store(update->retry_user_textures, std::memory_order_release);
         }
+        const bool apply = m_scene && !update->rebuild_materials &&
+            (!update->retry_user_textures || update->values != m_scene->userProperties);
+        if (apply) m_scene->userProperties = update->values;
+        main_handler.sendPropertiesApplied(update);
+        if (!apply) return;
         LOG_INFO("SceneWallpaper: render thread applying live user-properties count=%zu keys=%s",
                  m_scene->userProperties.size(),
                  DescribeUserPropertyKeysForLog(m_scene->userProperties).c_str());
-        m_scene->RefreshUserTextureBindings();
         if (m_scene->scriptHost) {
             m_scene->scriptHost->ApplyUserProperties(m_scene->userProperties, false);
         }
@@ -553,6 +619,14 @@ private:
             if (m_scene->scriptHost) {
                 m_scene->scriptHost->FrameBegin(frame_time);
             }
+            // Visibility and text can both change several times in one
+            // update. Only materialize the final visible set, before the
+            // graph refresh consumes glyph pages and bridge dimensions.
+            ResolveVisibleTextLayouts(*m_scene);
+            if (!m_scene->textLayoutError.empty() && RejectSceneOnReadError(false)) {
+                frame_timer.FrameEnd();
+                return;
+            }
             m_scene->AdvanceSpriteAnimations();
             // Parallax and puppet state can change the projected size of a text bridge. Advance that
             // resource-affecting state before UpdateCameraFillMode() recomputes backing extents and
@@ -581,6 +655,14 @@ private:
             // every consumer one coherent resource generation in the submitted frame.
             m_render->refreshImportedTextures(*m_scene);
             RefreshRenderGraphIfNeeded();
+
+            // A first update can select a font or texture that was never
+            // referenced during initialization. Reject the load before the
+            // first frame or any of the scene's audio channels are published.
+            if (!m_scene->first_frame_ok && RejectSceneOnReadError(true)) {
+                frame_timer.FrameEnd();
+                return;
+            }
 
             // LOG_INFO("frame info, fps: %.1f, frametime: %.1f", 1.0f, 1000.0f*m_scene->frameTime);
             m_scene->shaderValueUpdater->FrameBegin();
@@ -611,7 +693,7 @@ private:
                 // update and frame submission, preserving their requested gain/playback state.
                 // The scene-owned latch also prevents an old frame from releasing a newer load.
                 m_scene->soundPlayback->Publish();
-                main_handler.sendFirstFrameOk();
+                main_handler.sendFirstFrameOk(m_load);
             }
         }
         frame_timer.FrameEnd();
@@ -715,6 +797,8 @@ private:
     }
     MHANDLER_CMD(SET_SCENE) {
         if (msg->findObject("scene", &m_scene)) {
+            msg->findObject("load", &m_load);
+            m_retry_user_textures.store(m_load->retry_user_textures, std::memory_order_release);
             // Per-frame particle emission draws from this thread's random engine. Restart it at
             // the same seed for every scene so a lockstep capture replays the same emission
             // sequence from frame one regardless of what rendered before.
@@ -767,7 +851,14 @@ private:
             // Unchanged descriptors remain inert, preserving script-authored sizes and history.
             m_scene->RefreshImageSourceTextures();
 
-            if (m_rg) m_render->clearLastRenderGraph(true);
+            if (m_rg) {
+                m_render->clearLastRenderGraph(true);
+                m_rg.reset();
+            }
+            // Scene initialization can select a different font, load another
+            // material or create a layer. Keep dependency checking alive until
+            // those callbacks and the initial media bindings have run.
+            if (RejectSceneOnReadError(false)) return;
             LOG_INFO("SceneLoad: stage=pipeline-warmup-begin");
             {
                 auto warmup_rg = sceneToPipelineWarmupRenderGraph(*m_scene);
@@ -793,8 +884,9 @@ private:
             m_scene->shaderValueUpdater->MouseInput(pos[0], pos[1]);
             m_scene->paritileSys->SetMousePos(pos[0], pos[1]);
             m_scene->scriptHost->HandleCursorMove();
+            if (RejectSceneOnReadError(false)) return;
             if constexpr (diagnostics::Enabled)
-                m_scene_loaded.store(true, std::memory_order_release);
+                m_load->state.store(SceneLoad::Loaded, std::memory_order_release);
         }
     }
     MHANDLER_CMD(SET_SPEED) { msg->findFloat("value", &m_speed); }
@@ -867,6 +959,7 @@ public:
 
 private:
     std::shared_ptr<Scene>                   m_scene { nullptr };
+    std::shared_ptr<SceneLoad>               m_load;
     std::shared_ptr<WPSceneScriptMediaState> m_applied_media_state;
     float                                    m_speed { 1.0f };
     double                                   m_render_scale { 1.0 };
@@ -875,11 +968,11 @@ private:
     uint32_t                                 m_output_width { 1920 };
     uint32_t                                 m_output_height { 1080 };
     std::atomic<bool>                        m_cursor_left_down { false };
-    std::atomic<bool>                        m_scene_loaded { false };
     // Draws since the current scene was installed; only maintained in lockstep mode.
     uint64_t                                 m_lockstep_draw_count { 0 };
 
     std::atomic<InitState> m_init_state { InitState::Pending };
+    std::atomic<bool> m_retry_user_textures { false };
     std::unique_ptr<vulkan::VulkanRender> m_render;
     std::unique_ptr<rg::RenderGraph>      m_rg { nullptr };
 
@@ -907,6 +1000,10 @@ void SceneWallpaper::initVulkan(const RenderInitInfo& info) {
 
 bool SceneWallpaper::vulkanInitFailed() const {
     return m_main_handler->renderHandler()->vulkanInitFailed();
+}
+
+bool SceneWallpaper::userTextureRetryPending() const {
+    return m_main_handler->renderHandler()->userTextureRetryPending();
 }
 
 void SceneWallpaper::setOffscreenFrameReleaseCallback(
@@ -980,7 +1077,8 @@ bool SceneWallpaper::requestFrame() {
 }
 
 #if WESCENE_ENABLE_DIAGNOSTICS
-bool SceneWallpaper::sceneLoaded() const { return m_main_handler->renderHandler()->sceneLoaded(); }
+bool SceneWallpaper::sceneLoaded() const { return m_main_handler->loadState() == SceneLoad::Loaded; }
+bool SceneWallpaper::sceneLoadFailed() const { return m_main_handler->loadState() == SceneLoad::Failed; }
 
 uint64_t SceneWallpaper::publishedFrameCount() const {
     auto* swapchain = exSwapchain();
@@ -1051,7 +1149,7 @@ MHANDLER_CMD_IMPL(MainHandler, RENDER_READY) {
     LOG_INFO("SceneWallpaper: renderer ready source=%s assets=%s",
              m_source.empty() ? "missing" : "ready",
              m_assets.empty() ? "missing" : "ready");
-    loadScene();
+    if (!m_staged_scene_load) loadScene();
 }
 
 MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
@@ -1065,6 +1163,8 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
                      m_user_properties.size(),
                      DescribeUserPropertyForLog(m_user_properties, "hrbigb2").c_str());
             CALL_MHANDLER_CMD(LOAD_SCENE, msg);
+        } else if (property == PROPERTY_BUILTIN_SHADERS) {
+            msg->findBool("value", &m_builtin_shaders);
         } else if (property == PROPERTY_ASSETS) {
             // KDE keeps one SceneWallpaper alive and updates assets before source.
             // Treat assets as load context only; source is the authoritative reload
@@ -1092,6 +1192,7 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
             int32_t quality { 2 };
             if (msg->findInt32("value", &quality)) {
                 m_volumetrics_quality = std::clamp(quality, 0, 4);
+                if (m_staged_scene_load) return;
                 auto nmsg =
                     CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_SET_VOLUMETRICS);
                 nmsg->setInt32("value", m_volumetrics_quality);
@@ -1101,6 +1202,17 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
             int32_t quality { 2 };
             if (msg->findInt32("value", &quality)) {
                 m_shadows_quality = std::clamp(quality, 0, 4);
+                if (m_staged_scene_load) return;
+                // A shadow caster changes compiled light projections and the
+                // comparison sampler layout. Rebuild those materials together
+                // with the graph so an old pass cannot sample an absent atlas.
+                if (m_loaded_shadow_material_quality &&
+                    *m_loaded_shadow_material_quality != m_shadows_quality) {
+                    LOG_INFO("SceneWallpaper: shadows quality=%d (reload scene materials)",
+                             m_shadows_quality);
+                    loadScene();
+                    return;
+                }
                 auto nmsg =
                     CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_SET_SHADOWS);
                 nmsg->setInt32("value", m_shadows_quality);
@@ -1187,6 +1299,10 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
             // while the outgoing render scene avoids a live ApplyUserProperties
             // pass that can create a visible switch-only intermediate state.
             m_staged_scene_load = true;
+            m_load.store(std::make_shared<SceneLoad>());
+            m_pending_properties.reset();
+            m_retry_user_textures = false;
+            m_reload_after_properties = false;
             std::shared_ptr<UserPropertyMap> user_properties;
             if (msg->findObject("value", &user_properties) && user_properties) {
                 m_user_properties = *user_properties;
@@ -1197,18 +1313,18 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
                      m_user_properties.size(),
                      DescribeUserPropertyForLog(m_user_properties, "hrbigb2").c_str());
         } else if (property == PROPERTY_USER_PROPERTIES) {
+            auto update = std::make_shared<LiveProperties>();
             std::shared_ptr<UserPropertyMap> user_properties;
-            if (msg->findObject("value", &user_properties) && user_properties) {
-                m_user_properties = *user_properties;
-            } else {
-                m_user_properties.clear();
-            }
+            if (msg->findObject("value", &user_properties) && user_properties)
+                update->values = *user_properties;
             LOG_INFO("SceneWallpaper: live PROPERTY_USER_PROPERTIES count=%zu keys=%s",
-                     m_user_properties.size(),
-                     DescribeUserPropertyKeysForLog(m_user_properties).c_str());
+                     update->values.size(), DescribeUserPropertyKeysForLog(update->values).c_str());
+            // The render looper owns the values until validation returns. This looper
+            // only compares identities so a later update or a new project wins.
+            m_pending_properties = update;
             auto nmsg =
                 CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_APPLY_USER_PROPERTIES);
-            nmsg->setObject("value", std::make_shared<UserPropertyMap>(m_user_properties));
+            nmsg->setObject("value", update);
             nmsg->post();
         } else if (property == PROPERTY_MEDIA_STATE) {
             std::shared_ptr<WPSceneScriptMediaState> next_media_state;
@@ -1252,7 +1368,26 @@ MHANDLER_CMD_IMPL(MainHandler, STOP) {
 }
 
 MHANDLER_CMD_IMPL(MainHandler, FIRST_FRAME) {
-    if (m_first_frame_callback) m_first_frame_callback();
+    std::shared_ptr<SceneLoad> load;
+    if (msg->findObject("load", &load) && load == m_load.load() && m_first_frame_callback)
+        m_first_frame_callback();
+}
+
+MHANDLER_CMD_IMPL(MainHandler, LOAD_FAILED) {
+    std::shared_ptr<SceneLoad> load;
+    std::string reason;
+    if (msg->findObject("load", &load) && load == m_load.load() &&
+        msg->findString("reason", &reason))
+        reportLoadError(reason.c_str());
+}
+
+MHANDLER_CMD_IMPL(MainHandler, PROPERTIES_APPLIED) {
+    std::shared_ptr<LiveProperties> update;
+    if (!msg->findObject("value", &update) || update != m_pending_properties) return;
+    m_pending_properties.reset();
+    m_user_properties = std::move(update->values);
+    m_retry_user_textures = update->retry_user_textures;
+    if (std::exchange(m_reload_after_properties, false) || update->rebuild_materials) loadScene();
 }
 
 #if WESCENE_ENABLE_DIAGNOSTICS
@@ -1271,16 +1406,26 @@ MHANDLER_CMD_IMPL(MainHandler, FLUSH) {
 void MainHandler::reportLoadError(const char* reason) const {
     const std::string message = "Failed to load scene '" + m_source + "': " + reason;
     LOG_ERROR("%s", message.c_str());
+    if constexpr (diagnostics::Enabled) m_load.load()->state.store(SceneLoad::Failed);
     if (m_load_error_callback) m_load_error_callback(message);
 }
 
 void MainHandler::loadScene() try {
-    if (m_source.empty() || m_assets.empty()) return;
+    if (m_source.empty()) return;
+    auto load = std::make_shared<SceneLoad>();
+    m_load.store(load);
+    // A single configure can submit a file selection and a quality setting
+    // that requires recompilation. Reparse with the accepted files, without
+    // blocking either looper while the renderer checks the new selection.
+    if (m_pending_properties) {
+        m_reload_after_properties = true;
+        return;
+    }
+    load->retry_user_textures = m_retry_user_textures;
 
     // Particle range parsing and start-time prewarm draw from this thread's random engine.
     // Restarting it here makes the parsed scene identical on every lockstep run.
     determinism::SeedThreadRandom();
-    m_render_handler->markSceneUnloaded();
 
     LOG_INFO("loading scene: %s user-properties=%zu hrbigb2=%s",
              m_source.c_str(),
@@ -1299,34 +1444,56 @@ void MainHandler::loadScene() try {
 
     std::shared_ptr<Scene> scene { nullptr };
 
-    // mount assets dir
-    std::unique_ptr<fs::VFS> pVfs = std::make_unique<fs::VFS>();
-    auto&                    vfs  = *pVfs;
-    if (! vfs.IsMounted("assets")) {
-        bool sus = vfs.Mount("/assets", fs::CreatePhysicalFs(m_assets), "assets");
-        if (! sus) {
+    // Self-contained scenes can resolve all of their files from the project.
+    auto pVfs = std::make_unique<fs::VFS>(m_builtin_shaders && !diagnostics::PreferSharedAssets());
+    auto& vfs = *pVfs;
+    const bool standalone = m_assets.empty() || diagnostics::IgnoreSharedAssets();
+    if (standalone) {
+        if (diagnostics::PreferSharedAssets())
+            return reportLoadError("reference capture requires an assets directory");
+    } else {
+        if (!std::filesystem::is_directory(m_assets))
+            return reportLoadError(("assets directory is unavailable: " + m_assets).c_str());
+        std::unique_ptr<fs::Fs> shared = std::make_unique<fs::SharedAssetsFs>(m_assets);
+#if WESCENE_ENABLE_DIAGNOSTICS
+        if (shared && diagnostics::TraceSharedAssets())
+            shared = std::make_unique<SharedAssetTrace>(std::move(shared));
+#endif
+        if (!vfs.Mount("/assets", std::move(shared), "assets")) {
             return reportLoadError("cannot mount assets directory");
         }
     }
-    std::filesystem::path pkgPath_fs { m_source };
-    pkgPath_fs.replace_extension("pkg");
-    std::string pkgPath  = pkgPath_fs.native();
-    std::string pkgEntry = pkgPath_fs.filename().replace_extension("json").native();
-    std::string pkgDir   = pkgPath_fs.parent_path().native();
-    std::string scene_id = pkgPath_fs.parent_path().filename().native();
+    // An existing folder may be empty or contain only part of the scene's
+    // dependencies. Its presence alone cannot establish that loading worked.
+    vfs.TrackRequiredReads("/assets");
+    if (diagnostics::TraceSharedAssets()) {
+        LOG_INFO("SceneAssetSource: %s", standalone ? "standalone" :
+                 vfs.UsesBuiltinShaders() ? "builtin" : "library");
+    }
+    // Keep the exact filename selected by the manifest on case-sensitive file systems.
+    // A loose project can sit next to an older export with the same basename.
+    const std::filesystem::path source { m_source };
+    const auto                  directory = source.parent_path();
+    const auto                  scene_id  = directory.filename().native();
+    const auto                  extension = LowerString(source.extension().native());
+    const bool loose = extension == ".json" && std::filesystem::is_regular_file(source);
+    auto package = source;
+    if (extension != ".pkg") package.replace_extension("pkg");
+    auto document = source.filename();
+    if (extension != ".json") document.replace_extension("json");
 
-    // Steam workshop scene projects usually ship as an unpacked directory while packaged
-    // wallpapers use scene.pkg. Check the package path first so the expected directory fallback
-    // does not make the low-level binary stream log a scary "can't open" error.
-    const bool has_pkg_file = std::filesystem::is_regular_file(pkgPath_fs);
-    if (! has_pkg_file || ! vfs.Mount("/assets", fs::WPPkgFs::CreatePkgFs(pkgPath))) {
-        LOG_INFO("load pkg file %s %s, fallback to use dir",
-                 pkgPath.c_str(),
-                 has_pkg_file ? "failed" : "missing");
-        // load pkg dir
-        if (! vfs.Mount("/assets", fs::CreatePhysicalFs(pkgDir))) {
-            return reportLoadError("cannot mount project directory");
+    if (!loose && std::filesystem::is_regular_file(package)) {
+        auto archive = fs::WPPkgFs::CreatePkgFs(package.native());
+        if (!archive) return reportLoadError("cannot open scene package");
+        if (!archive->Contains("/" + document.native())) {
+            if (!archive->Contains("/scene.json"))
+                return reportLoadError("scene document is missing from package");
+            document = "scene.json";
         }
+        if (!vfs.Mount("/assets", std::move(archive)))
+            return reportLoadError("cannot mount scene package");
+    } else if (!vfs.Mount("/assets", std::make_unique<fs::SharedAssetsFs>(directory.native()))) {
+        return reportLoadError("cannot mount project directory");
     }
     if (! m_cache_path.empty()) {
         if (! vfs.Mount("/cache", fs::CreatePhysicalFs(m_cache_path, true), "cache")) {
@@ -1340,7 +1507,7 @@ void MainHandler::loadScene() try {
         std::string       scene_src;
         const std::string base { "/assets/" };
         {
-            std::string scenePath = base + pkgEntry;
+            std::string scenePath = base + document.native();
             if (vfs.Contains(scenePath)) {
                 auto f = vfs.Open(scenePath);
                 if (f) scene_src = f->ReadAllStr();
@@ -1357,12 +1524,26 @@ void MainHandler::loadScene() try {
                                      vfs,
                                      *m_sound_manager,
                                      &m_user_properties,
-                                     m_render_handler->renderOptions(m_postprocessing_quality));
+                                     m_render_handler->renderOptions(m_postprocessing_quality,
+                                                                     m_shadows_quality,
+                                                                     m_volumetrics_quality));
+        if (const auto error = vfs.FirstReadError(); !error.empty())
+            return reportLoadError(error.c_str());
         if (! scene) return reportLoadError("invalid scene JSON");
+        if (!scene->failedMaterialShaders.empty()) {
+            std::string names;
+            for (const auto& name : scene->failedMaterialShaders) {
+                if (!names.empty()) names += ", ";
+                names += name;
+            }
+            const std::string source = vfs.UsesBuiltinShaders() ? "built-in" : "library";
+            return reportLoadError(("unresolved " + source + " scene shaders: " + names).c_str());
+        }
         LOG_INFO("SceneLoad: stage=parse-complete");
         scene->SetReflectionsEnabled(m_reflections_enabled);
-        scene->volumetrics.quality = m_volumetrics_quality;
-        scene->shadows.quality     = m_shadows_quality;
+        m_loaded_shadow_material_quality = SceneHasShadowLights(*scene)
+                                               ? std::optional { m_shadows_quality }
+                                               : std::nullopt;
         m_loaded_hdr_materials_eligible = scene->hdrMaterialsEligible;
         m_loaded_material_hdr     = scene->UsesHdrMaterials();
         scene->msaa.quality        = m_antialiasing_quality;
@@ -1385,6 +1566,7 @@ void MainHandler::loadScene() try {
 
     {
         auto msg = CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_SET_SCENE);
+        msg->setObject("load", load);
         msg->setObject("scene", scene);
         msg->setObject("media_state", m_media_state);
         msg->setObject("audio_samples", m_audio_samples);
@@ -1411,11 +1593,29 @@ void MainHandler::sendRenderReady() {
     auto msg = CreateMsgWithCmd(self, MainHandler::CMD::CMD_RENDER_READY);
     msg->post();
 }
-void MainHandler::sendFirstFrameOk() {
+void MainHandler::sendFirstFrameOk(const std::shared_ptr<SceneLoad>& load) {
     auto self = weak_from_this().lock();
     if (! self) return;
 
     auto msg = CreateMsgWithCmd(self, MainHandler::CMD::CMD_FIRST_FRAME);
+    msg->setObject("load", load);
+    msg->post();
+}
+
+void MainHandler::sendLoadFailure(const std::shared_ptr<SceneLoad>& load, const std::string& reason) {
+    auto self = weak_from_this().lock();
+    if (!self) return;
+    auto msg = CreateMsgWithCmd(self, CMD::CMD_LOAD_FAILED);
+    msg->setObject("load", load);
+    msg->setString("reason", reason);
+    msg->post();
+}
+
+void MainHandler::sendPropertiesApplied(const std::shared_ptr<LiveProperties>& update) {
+    auto self = weak_from_this().lock();
+    if (!self) return;
+    auto msg = CreateMsgWithCmd(self, CMD::CMD_PROPERTIES_APPLIED);
+    msg->setObject("value", update);
     msg->post();
 }
 

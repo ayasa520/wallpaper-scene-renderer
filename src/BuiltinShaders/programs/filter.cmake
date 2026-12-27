@@ -1,0 +1,6 @@
+scene_program(blur_h_bloom passes/columns.vert passes/gaussian.frag)
+scene_program(downsample_eighth_blur_v passes/rows.vert passes/gaussian.frag)
+scene_program(downsample_quarter passes/reduce.vert passes/reduce.frag)
+scene_program(downsample_quarter_bloom passes/bright.vert passes/bright.frag)
+scene_program(downsample_quarter_linear passes/gamma.vert passes/gamma.frag)
+scene_program(hdr_downsample screen.vert passes/pyramid.frag)

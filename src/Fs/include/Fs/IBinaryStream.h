@@ -106,6 +106,10 @@ public:
 
     virtual isize Size() const = 0;
 
+    // Persistent metadata must belong to this revision of the backing file.
+    // An empty identity keeps transient streams out of the disk cache.
+    virtual std::string CacheIdentity() const { return {}; }
+
 protected:
     virtual usize Write_impl(const void* buffer, usize sizeInByte) = 0;
 

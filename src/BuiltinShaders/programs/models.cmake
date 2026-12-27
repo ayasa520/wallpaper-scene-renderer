@@ -1,0 +1,7 @@
+scene_program(chroma4 models/chroma.vert models/chroma.frag)
+scene_program(foliage4 models/foliage.vert models/foliage.frag)
+scene_program(fur4 models/fur.vert models/fur.frag)
+scene_program(generic2 models/four_lights.vert models/four_lights.frag)
+scene_program(generic3 models/generic3.vert models/generic3.frag)
+scene_program(generic4 models/generic4.vert models/generic4.frag)
+scene_program(billboard4 models/billboard.vert models/billboard.frag)

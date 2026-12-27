@@ -25,6 +25,7 @@
 #include "Core/Determinism.hpp"
 #include "Scene/Scene.h"
 #include "Scene/include/Scene/SceneImageEffectLayer.h"
+#include "Scene/include/Scene/ImageCard.hpp"
 #include "Scene/include/Scene/SceneMaterial.h"
 #include "Scene/include/Scene/SceneMesh.h"
 #include "Scene/include/Scene/SceneNode.h"
@@ -826,7 +827,7 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "    return builder;\n"
         << "  }\n"
         << "  function createTextureAnimation(slot = 0, nodeId = __nodeId) {\n"
-        << "    if (!__native.hasTextureAnimation(nodeId, slot)) return undefined;\n"
+        << "    if (!__native.hasTextureAnimation(nodeId, slot)) return null;\n"
         << "    return {\n"
         << "      get frameCount() { return __native.textureAnimationGet(nodeId, slot, "
            "'frameCount'); },\n"
@@ -846,11 +847,7 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "    };\n"
         << "  }\n"
         << "  function createVideoTexture(nodeId = __nodeId) {\n"
-        << "    // Authored WE scenes call getVideoTexture().play()/pause() on ordinary layer "
-           "proxies.\n"
-        << "    // Return a stable command object even when a layer has no video texture so those "
-           "scripts\n"
-        << "    // degrade to cheap no-ops instead of throwing on every render tick.\n"
+        << "    if (!__native.hasVideoTexture(nodeId)) return null;\n"
         << "    return {\n"
         << "      get duration() { return Number(__native.videoTextureCall(nodeId, 'duration')) || 0; },\n"
         << "      get rate() { return Number(__native.videoTextureCall(nodeId, 'rate')) || 0; },\n"
@@ -893,15 +890,15 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "    };\n"
         << "  }\n"
         << "  function createAnimationLayer(layerIndex, nodeId = __nodeId, instanceId = 0) {\n"
-        << "    if (!__native.hasAnimationLayer(nodeId, layerIndex)) return undefined;\n"
+        << "    if (!__native.hasAnimationLayer(nodeId, layerIndex)) return null;\n"
         << "    return new Proxy({}, {\n"
         << "      get(_target, prop) {\n"
         << "        if (typeof prop !== 'string') return undefined;\n"
         << "        if (prop === 'getAnimation') return (name) => {\n"
         << "          const animationId = instanceId > 0\n"
         << "            ? __native.resolvePropertyAnimation(instanceId, name)\n"
-        << "            : 0;\n"
-        << "          return animationId > 0 ? createTimelineAnimation(animationId) : undefined;\n"
+        << "            : __native.resolveLayerAnimation(nodeId, name, layerIndex);\n"
+        << "          return animationId > 0 ? createTimelineAnimation(animationId) : null;\n"
         << "        };\n"
         << "        if (prop === 'play') return () => __native.animationLayerCall(nodeId, "
            "layerIndex, 'play');\n"
@@ -993,14 +990,13 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "          const animationId = instanceId > 0\n"
         << "            ? __native.resolvePropertyAnimation(instanceId, name)\n"
         << "            : __native.resolveLayerAnimation(nodeId, name);\n"
-        << "          return animationId > 0 ? createTimelineAnimation(animationId) : undefined;\n"
+        << "          return animationId > 0 ? createTimelineAnimation(animationId) : null;\n"
         << "        };\n"
         << "        if (prop === 'getAnimationLayerCount') return () => "
            "__native.getAnimationLayerCount(nodeId);\n"
-        << "        if (prop === 'getAnimationLayer') return (nameOrIndex = 0) => {\n"
+        << "        if (prop === 'getAnimationLayer') return (nameOrIndex) => {\n"
         << "          const index = __native.resolveAnimationLayer(nodeId, nameOrIndex);\n"
-        << "          return index >= 0 ? createAnimationLayer(index, nodeId, instanceId) : "
-           "undefined;\n"
+        << "          return index >= 0 ? createAnimationLayer(index, nodeId) : null;\n"
         << "        };\n"
         << "        if (prop === 'getEffect' || prop === 'getEffectCount') {\n"
         << "          if (!__native.hasLayerMember(nodeId, prop)) return undefined;\n"
@@ -1015,15 +1011,7 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "        }\n"
         << "        if (prop === 'getParent') return () => {\n"
         << "          const parentId = __native.getLayerRelation(nodeId, 'parent');\n"
-        << "          // Some WE scripts call getParent().getTransformMatrix() even on imported "
-           "scenes\n"
-        << "          // whose logical parent metadata is absent. Returning the layer itself "
-           "preserves a\n"
-        << "          // stable transform object and avoids a per-frame TypeError while native "
-           "parent\n"
-        << "          // bindings continue to work when they are present.\n"
-        << "          return parentId > 0 ? createLayerProxy(parentId) : "
-           "createLayerProxy(nodeId);\n"
+        << "          return parentId > 0 ? createLayerProxy(parentId) : null;\n"
         << "        };\n"
         << "        if (prop === 'getChildren') return () => {\n"
         << "          const ids = __native.getLayerChildren(nodeId);\n"
@@ -1117,7 +1105,10 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "        if (typeof prop !== 'string') return undefined;\n"
         << "        if (prop === 'getAnimation') {\n"
         << "          const baseMember = baseObject ? baseObject[prop] : undefined;\n"
-        << "          if (typeof baseMember === 'function') return baseMember.bind(baseObject);\n"
+        // A scene property script can still look up its own timeline without a name.
+        // Only explicit calls through thisScene search all owners.
+        << "          if (__objectKind !== 'scene' && typeof baseMember === 'function') "
+           "return baseMember.bind(baseObject);\n"
         << "          return (name) => {\n"
         << "            const animationId = __instanceId > 0\n"
         << "              ? __native.resolvePropertyAnimation(__instanceId, name)\n"
@@ -1199,6 +1190,10 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "  }\n"
         << "  const __sceneUpdateCallbacks = [];\n"
         << "  const __sceneMethods = {\n"
+        << "    getAnimation(name) {\n"
+        << "      const id = __native.resolveSceneAnimation(name);\n"
+        << "      return id > 0 ? createTimelineAnimation(id) : null;\n"
+        << "    },\n"
         << "    on(eventName, callback) {\n"
         << "      // Wallpaper Engine scene.on('update', fn) handlers are dispatched from the "
            "same\n"
@@ -1218,8 +1213,9 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "      return Array.isArray(ids) ? ids.map((id) => createLayerProxy(id)) : [];\n"
         << "    },\n"
         << "    getLayer(nameOrIndex) {\n"
+        << "      if (!arguments.length) return undefined;\n"
         << "      const id = __native.getSceneLayer(nameOrIndex);\n"
-        << "      return id > 0 ? createLayerProxy(id) : undefined;\n"
+        << "      return id > 0 ? createLayerProxy(id) : null;\n"
         << "    },\n"
         << "    destroyLayer(layer) {\n"
         << "      return !!__native.destroySceneLayer(layer);\n"
@@ -1633,10 +1629,19 @@ std::string ResolveWorkshopRelativeAssetFile(const Scene* scene, const ScriptAss
         return handle.file;
     }
 
-    if (scene->vfs->Contains(AssetVfsPath(handle.file))) return handle.file;
-
+    const auto path = AssetVfsPath(handle.file);
+    const auto& vfs = *scene->vfs;
+    if (vfs.ContainsBeforeMount(path, "assets")) return handle.file;
     const auto scoped_file = BuildWorkshopScopedAssetFile(handle);
-    if (! scoped_file.has_value() || ! scene->vfs->Contains(AssetVfsPath(*scoped_file))) {
+    if (! scoped_file) return handle.file;
+
+    // Both spellings can refer to packaged content. Resolve them together
+    // before looking at defaults, so adding a shared library cannot replace
+    // an imported layer with an unrelated asset of the same name.
+    const auto scoped_path = AssetVfsPath(*scoped_file);
+    if (!vfs.ContainsBeforeMount(scoped_path, "assets")) {
+        if (vfs.Contains(path)) return handle.file;
+        if (vfs.Contains(scoped_path)) return *scoped_file;
         LOG_INFO("SceneScriptCreateLayer: no workshop asset fallback found file='%s' "
                  "workshop-id='%s'",
                  handle.file.c_str(),
@@ -1673,21 +1678,25 @@ std::string ResolveScriptAssetFile(const Scene* scene, const ScriptAssetHandle& 
                                               : handle.file;
 }
 
-nlohmann::json NormalizeCreateLayerJson(const nlohmann::json& json) {
+nlohmann::json NormalizeCreateLayerJson(const Scene* scene, const nlohmann::json& json,
+                                        std::string_view workshop_id) {
     if (json.is_array()) {
         nlohmann::json array = nlohmann::json::array();
         for (const auto& item : json) {
-            array.push_back(NormalizeCreateLayerJson(item));
+            array.push_back(NormalizeCreateLayerJson(scene, item, workshop_id));
         }
         return array;
     }
 
     if (! json.is_object()) return json;
-    if (IsAssetHandleJson(json)) return json.at("file").get<std::string>();
+    if (auto handle = ReadScriptAssetHandle(json)) {
+        if (!json.contains("workshopId")) handle->workshop_id = workshop_id;
+        return ResolveScriptAssetFile(scene, *handle);
+    }
 
     nlohmann::json object = nlohmann::json::object();
     for (const auto& [key, value] : json.items()) {
-        object[key] = NormalizeCreateLayerJson(value);
+        object[key] = NormalizeCreateLayerJson(scene, value, workshop_id);
     }
     return object;
 }
@@ -2196,6 +2205,11 @@ const PropertyAnimationInstance* FindPropertyAnimation(const WPSceneScriptHost::
     return nullptr;
 }
 
+bool MatchesAnimationName(const WPSceneScriptRegistration& registration, std::string_view name) {
+    return registration.property_name == name ||
+           (registration.animation != nullptr && registration.animation->name == name);
+}
+
 PropertyAnimationInstance* FindPropertyAnimation(WPSceneScriptHost::Opaque* opaque, int32_t layer_id,
                                                  std::string_view animation_name) {
     if (opaque == nullptr || layer_id == 0) return nullptr;
@@ -2213,10 +2227,7 @@ PropertyAnimationInstance* FindPropertyAnimation(WPSceneScriptHost::Opaque* opaq
         // Wallpaper Engine accepts both the owning property name and the authored timeline name
         // here. The latter is required by click scripts such as getAnimation("LogoShake") where the
         // animated property is "alpha" but the editor-visible animation name is "LogoShake".
-        const bool matches_property_name = animation.registration.property_name == animation_name;
-        const bool matches_timeline_name = animation.registration.animation != nullptr &&
-                                           animation.registration.animation->name == animation_name;
-        if (matches_property_name || matches_timeline_name) {
+        if (MatchesAnimationName(animation.registration, animation_name)) {
             return &animation;
         }
     }
@@ -2271,14 +2282,14 @@ PropertyAnimationInstance* FindPropertyAnimation(WPSceneScriptHost::Opaque*     
     const auto* instance = FindInstance(opaque, instance_id);
     if (instance == nullptr) return nullptr;
 
-    const auto resolved_name = property_name.has_value() && ! property_name->empty()
-                                   ? *property_name
-                                   : instance->registration.property_name;
+    const bool named = property_name.has_value() && !property_name->empty();
     for (auto& animation : opaque->property_animations) {
-        if (animation.registration.property_name == resolved_name &&
-            SameRegistrationTarget(animation.registration, instance->registration)) {
-            return &animation;
-        }
+        // An implicit lookup is tied to this property. A different property's
+        // authored timeline can have the same name.
+        const auto& registration = animation.registration;
+        const bool match = named ? MatchesAnimationName(registration, *property_name)
+                                 : registration.property_name == instance->registration.property_name;
+        if (match && SameRegistrationTarget(registration, instance->registration)) return &animation;
     }
     return nullptr;
 }
@@ -2462,6 +2473,8 @@ std::optional<WPDynamicValue> ReadTextLayerPropertyValue(const WPSceneScriptHost
                                                          std::string_view property_name) {
     const auto* state = FindTextLayerById(opaque, layer_id);
     if (state == nullptr) return std::nullopt;
+    if (property_name == "size" && !EnsureTextLayerLayout(*opaque->scene, layer_id))
+        return std::nullopt;
     const auto result = ReadTextLayerProperty(*state, property_name);
     // Runtime property reads happen before every registered script update. They are intentionally
     // silent unless a later mutation occurs, because per-frame "read current value" diagnostics
@@ -4046,18 +4059,7 @@ bool UpdateQuadMeshSize(SceneMesh* mesh, const std::array<float, 2>& size) {
     auto& vertex = mesh->GetVertexArray(0);
     if (vertex.VertexCount() != 4) return false;
 
-    const float      left     = -(size[0] * 0.5f);
-    const float      right    = size[0] * 0.5f;
-    const float      bottom   = -(size[1] * 0.5f);
-    const float      top      = size[1] * 0.5f;
-    // Resize in the same corner order used when constructing the card. UVs and strip indices
-    // remain attached to their original vertices, so swapping top and bottom here would both
-    // mirror the sampled image vertically and reverse its front face under material culling.
-    const std::array position = {
-        left, top, 0.0f, left, bottom, 0.0f, right, top, 0.0f, right, bottom, 0.0f,
-    };
-
-    if (! vertex.SetVertex(WE_IN_POSITION, position)) return false;
+    if (! vertex.SetVertex(WE_IN_POSITION, ImageCardPositions(size[0], size[1]))) return false;
     mesh->SetDirty();
     return true;
 }
@@ -4390,13 +4392,16 @@ JSValue MakeCursorEventObject(JSContext* context, const CursorPositionState& cur
     return event;
 }
 
-bool CallScriptEvent(JSContext* context, JSValueConst callback, JSValueConst arg,
-                     const char* stage) {
+bool CallScriptEvent(JSContext* context, const ScriptInstance& instance,
+                     JSValueConst callback, JSValueConst arg, const char* stage) {
     if (JS_IsUndefined(callback)) return false;
 
     JSValue result = JS_Call(context, callback, JS_UNDEFINED, 1, &arg);
     if (JS_IsException(result)) {
-        LogQuickJSException(context, stage);
+        const auto message = TakeQuickJSException(context);
+        LOG_ERROR("QuickJS %s failed (%s): %s", stage,
+                  DescribeScriptInstance(GetOpaque(context), instance.instance_id).c_str(),
+                  message.c_str());
         JS_FreeValue(context, result);
         return false;
     }
@@ -4667,6 +4672,10 @@ std::optional<WPDynamicValue> ReadLayerPropertyValue(const WPSceneScriptHost::Op
         if (property_name == "color") return WPDynamicValue(modulation->color);
         if (property_name == "alpha") return WPDynamicValue(modulation->alpha);
         if (property_name == "brightness") return WPDynamicValue(modulation->brightness);
+    }
+    if (const auto* image = object->ImageRuntimeState()) {
+        if (property_name == "alpha") return WPDynamicValue(image->alpha);
+        if (property_name == "brightness") return WPDynamicValue(image->brightness);
     }
     auto* node = object->LayerNode();
     const auto* text_layer = FindTextLayerById(opaque, layer_id);
@@ -5029,7 +5038,9 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
                 float alpha = 0.0f;
                 if (! value.tryGet(&alpha)) return false;
 
-                bool applied     = false;
+                auto* image = object->ImageRuntimeState();
+                if (image) image->alpha = alpha;
+                bool applied = image != nullptr;
                 auto apply_alpha = [&](SceneMaterial& material, bool update_user_alpha) {
                     bool updated = false;
                     if (MaterialHasUniform(material, "g_Alpha")) {
@@ -5053,7 +5064,7 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
 
                 ForEachBaseLayerMaterial(
                     opaque, layer_id, [&](SceneMaterial& material, SceneNode*) {
-                        apply_alpha(material, true);
+                        apply_alpha(material, image == nullptr);
                     });
 
                 // Some effect chains keep the layer alpha on their final pass only.
@@ -5076,6 +5087,10 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
             if (property_name == "brightness") {
                 float brightness = 0.0f;
                 if (! value.tryGet(&brightness)) return false;
+                if (auto* image = object->ImageRuntimeState()) {
+                    image->brightness = brightness;
+                    return true;
+                }
 
                 bool applied = false;
                 ForEachBaseLayerMaterial(
@@ -6800,14 +6815,14 @@ JSValue NativeGetSceneLayerIndex(JSContext* context, JSValueConst, int argc, JSV
 JSValue NativeGetInitialSceneLayerConfig(JSContext* context, JSValueConst, int argc,
                                          JSValueConst* argv) {
     auto* opaque = GetOpaque(context);
-    if (opaque == nullptr || opaque->scene == nullptr || argc < 1) return JS_UNDEFINED;
+    if (opaque == nullptr || opaque->scene == nullptr || argc < 1) return JS_NULL;
 
     const auto resolved_layer = ResolveLayerReference(context, opaque, argv[0]);
-    if (! resolved_layer.has_value()) return JS_UNDEFINED;
+    if (! resolved_layer.has_value()) return JS_NULL;
     const int32_t layer_id = *resolved_layer;
 
     const auto* initial_config = opaque->scene->GetLayerInitialConfigJson(layer_id);
-    if (initial_config == nullptr) return JS_UNDEFINED;
+    if (initial_config == nullptr) return JS_NULL;
     return ParseJsonToJS(context, *initial_config);
 }
 
@@ -6832,13 +6847,13 @@ JSValue NativeCreateSceneLayer(JSContext* context, JSValueConst, int argc, JSVal
     if (opaque == nullptr || opaque->scene == nullptr || argc < 1) return JS_NewInt32(context, 0);
 
     nlohmann::json normalized_json;
+    std::string workshop_id;
+    if (argc > 1 && ! ReadJSString(context, argv[1], &workshop_id)) {
+        return JS_NewInt32(context, 0);
+    }
     if (JS_IsString(argv[0])) {
         std::string text;
-        std::string workshop_id;
         if (! ReadJSString(context, argv[0], &text)) return JS_NewInt32(context, 0);
-        if (argc > 1 && ! ReadJSString(context, argv[1], &workshop_id)) {
-            return JS_NewInt32(context, 0);
-        }
         auto config = ParseCreateLayerStringConfig(opaque->scene, text, workshop_id);
         if (! config.has_value()) return JS_NewInt32(context, 0);
         normalized_json = std::move(*config);
@@ -6850,7 +6865,8 @@ JSValue NativeCreateSceneLayer(JSContext* context, JSValueConst, int argc, JSVal
             if (! config.has_value()) return JS_NewInt32(context, 0);
             normalized_json = std::move(*config);
         } else if (create_layer_json->is_object()) {
-            normalized_json = NormalizeCreateLayerJson(*create_layer_json);
+            normalized_json =
+                NormalizeCreateLayerJson(opaque->scene, *create_layer_json, workshop_id);
         } else {
             return JS_NewInt32(context, 0);
         }
@@ -6931,6 +6947,23 @@ JSValue NativeSortSceneLayer(JSContext* context, JSValueConst, int argc, JSValue
     return JS_TRUE;
 }
 
+JSValue NativeResolveSceneAnimation(JSContext* context, JSValueConst, int argc,
+                                    JSValueConst* argv) {
+    const auto* opaque = GetOpaque(context);
+    std::string name;
+    if (opaque == nullptr || argc < 1 || !JS_IsString(argv[0]) ||
+        !ReadJSString(context, argv[0], &name) || name.empty())
+        return JS_NewInt32(context, 0);
+
+    // Consult the live registrations on every lookup. Runtime-created layers
+    // can be destroyed between two callbacks in the same frame.
+    for (const auto& animation : opaque->property_animations) {
+        if (MatchesAnimationName(animation.registration, name))
+            return JS_NewInt32(context, static_cast<int32_t>(animation.animation_id));
+    }
+    return JS_NewInt32(context, 0);
+}
+
 JSValue NativeResolveLayerAnimation(JSContext* context, JSValueConst, int argc,
                                     JSValueConst* argv) {
     auto* opaque = GetOpaque(context);
@@ -6940,7 +6973,25 @@ JSValue NativeResolveLayerAnimation(JSContext* context, JSValueConst, int argc,
     if (JS_ToInt32(context, &node_id, argv[0]) != 0) return JS_NewInt32(context, 0);
 
     std::string property_name;
-    if (! ReadJSString(context, argv[1], &property_name)) return JS_NewInt32(context, 0);
+    if (! JS_IsString(argv[1]) || ! ReadJSString(context, argv[1], &property_name) ||
+        property_name.empty())
+        return JS_NewInt32(context, 0);
+
+    if (argc >= 3) {
+        // A proxy obtained from another layer has no script instance of its own. Match both
+        // parts of its owner identity before looking up a property name or timeline alias.
+        uint32_t index = 0;
+        if (JS_ToUint32(context, &index, argv[2]) != 0) return JS_EXCEPTION;
+        for (const auto& animation : opaque->property_animations) {
+            const auto& target = animation.registration;
+            if (target.object_id == node_id &&
+                target.target_kind == WPSceneScriptTargetKind::AnimationLayer &&
+                target.target_index == index && MatchesAnimationName(target, property_name)) {
+                return JS_NewInt32(context, static_cast<int32_t>(animation.animation_id));
+            }
+        }
+        return JS_NewInt32(context, 0);
+    }
 
     auto* animation = FindPropertyAnimation(opaque, node_id, std::string_view(property_name));
     return JS_NewInt32(context,
@@ -7257,14 +7308,13 @@ JSValue NativeLayerCall(JSContext* context, JSValueConst, int argc, JSValueConst
     }
 
     const auto* puppet = AdvanceNodePuppetForScriptQuery(opaque, node);
-    if (puppet == nullptr) return JS_UNDEFINED;
-
     if (command == "getAttachmentIndex") {
-        if (argc < 3) return JS_NewInt32(context, -1);
+        if (!puppet || argc < 3) return JS_NewInt32(context, -1);
         const auto attachment = ResolveAttachmentReference(context, argv[2], *puppet);
         return JS_NewInt32(context,
                            attachment.has_value() ? static_cast<int32_t>(attachment->index) : -1);
     }
+    if (!puppet) return JS_UNDEFINED;
     if (command == "getAttachmentMatrix") {
         if (argc < 3) return JS_UNDEFINED;
         const auto attachment = ResolveAttachmentReference(context, argv[2], *puppet);
@@ -7871,21 +7921,28 @@ JSValue NativeResolveAnimationLayer(JSContext* context, JSValueConst, int argc,
     auto* node = ResolvePuppetLayerNode(opaque, FindNodeById(opaque, node_id));
     if (node == nullptr) return JS_NewInt32(context, -1);
 
-    int32_t index = 0;
-    if (JS_ToInt32(context, &index, argv[1]) == 0) {
-        return JS_NewInt32(context, index);
-    }
-
-    std::string name;
-    if (! ReadJSString(context, argv[1], &name)) return JS_NewInt32(context, -1);
-
     const auto* data = GetNodeData(opaque, node);
     if (data == nullptr || ! data->puppet_layer.hasPuppet()) return JS_NewInt32(context, -1);
 
-    for (usize i = 0; i < data->puppet_layer.AnimationLayerCount(); i++) {
-        if (const auto* anim = data->puppet_layer.AnimationDefinition(i);
-            anim != nullptr && anim->name == name) {
-            return JS_NewInt32(context, static_cast<int32_t>(i));
+    const auto count = data->puppet_layer.AnimationLayerCount();
+    if (JS_IsNumber(argv[1])) {
+        double index;
+        if (JS_ToFloat64(context, &index, argv[1]) != 0) return JS_EXCEPTION;
+        if (! std::isfinite(index) || index < 0 || index >= static_cast<double>(count) ||
+            index != std::trunc(index) || index > std::numeric_limits<int32_t>::max())
+            return JS_NewInt32(context, -1);
+        return JS_NewInt32(context, static_cast<int32_t>(index));
+    }
+
+    std::string name;
+    if (! JS_IsString(argv[1]) || ! ReadJSString(context, argv[1], &name) || name.empty())
+        return JS_NewInt32(context, -1);
+
+    // The same clip can back several named instances. Later names shadow earlier ones.
+    for (usize i = count; i > 0; --i) {
+        if (const auto* layer = data->puppet_layer.AnimationLayerState(i - 1);
+            layer != nullptr && layer->name == name) {
+            return JS_NewInt32(context, static_cast<int32_t>(i - 1));
         }
     }
 
@@ -7943,15 +8000,17 @@ JSValue NativeGetAnimationLayerProperty(JSContext* context, JSValueConst, int ar
     auto* node = ResolvePuppetLayerNode(opaque, FindNodeById(opaque, node_id));
     if (node == nullptr || index < 0) return JS_UNDEFINED;
 
-    if (property_name == "fps" || property_name == "frameCount" || property_name == "duration" ||
-        property_name == "name") {
+    if (property_name == "name") {
+        const auto* layer = FindAnimationLayerState(opaque, node, static_cast<usize>(index));
+        if (layer == nullptr) return JS_UNDEFINED;
+        return JS_NewStringLen(context, layer->name.data(), layer->name.size());
+    }
+    if (property_name == "fps" || property_name == "frameCount" || property_name == "duration") {
         const auto* animation = FindAnimationDefinition(opaque, node, static_cast<usize>(index));
         if (animation == nullptr) return JS_UNDEFINED;
         if (property_name == "fps") return JS_NewFloat64(context, animation->fps);
         if (property_name == "frameCount") return JS_NewInt32(context, animation->length);
         if (property_name == "duration") return JS_NewFloat64(context, animation->max_time);
-        if (property_name == "name")
-            return JS_NewStringLen(context, animation->name.c_str(), animation->name.size());
     }
 
     const auto value =
@@ -9115,6 +9174,11 @@ WPSceneScriptHost::WPSceneScriptHost(Scene* scene, int32_t output_width, int32_t
     JS_SetPropertyStr(
         context,
         m_impl->native_bridge,
+        "resolveSceneAnimation",
+        JS_NewCFunction(context, NativeResolveSceneAnimation, "resolveSceneAnimation", 1));
+    JS_SetPropertyStr(
+        context,
+        m_impl->native_bridge,
         "resolveLayerAnimation",
         JS_NewCFunction(context, NativeResolveLayerAnimation, "resolveLayerAnimation", 2));
     JS_SetPropertyStr(
@@ -9877,19 +9941,19 @@ void WPSceneScriptHost::ApplyMediaState(const WPSceneScriptMediaState& media_sta
             }
             JSValue arg = JS_DupValue(context, thumbnail_event);
             CallScriptEvent(
-                context, instance.media_thumbnail_changed_fn, arg, "mediaThumbnailChanged");
+                context, instance, instance.media_thumbnail_changed_fn, arg, "mediaThumbnailChanged");
             JS_FreeValue(context, arg);
         }
         if (properties_changed && ! JS_IsUndefined(instance.media_properties_changed_fn)) {
             JSValue arg = JS_DupValue(context, properties_event);
             CallScriptEvent(
-                context, instance.media_properties_changed_fn, arg, "mediaPropertiesChanged");
+                context, instance, instance.media_properties_changed_fn, arg, "mediaPropertiesChanged");
             JS_FreeValue(context, arg);
         }
         if (playback_changed && ! JS_IsUndefined(instance.media_playback_changed_fn)) {
             JSValue arg = JS_DupValue(context, playback_event);
             CallScriptEvent(
-                context, instance.media_playback_changed_fn, arg, "mediaPlaybackChanged");
+                context, instance, instance.media_playback_changed_fn, arg, "mediaPlaybackChanged");
             JS_FreeValue(context, arg);
         }
     }
@@ -9901,6 +9965,10 @@ void WPSceneScriptHost::ApplyMediaState(const WPSceneScriptMediaState& media_sta
 }
 
 void WPSceneScriptHost::HandleCursorMove() {
+    RefreshCursorHover(true);
+}
+
+void WPSceneScriptHost::RefreshCursorHover(bool send_move) {
     if (! Ready() || m_impl->scene == nullptr) return;
 
     UpdateInputState(m_impl);
@@ -9923,7 +9991,7 @@ void WPSceneScriptHost::HandleCursorMove() {
             }
 
             JSValue event = MakeCursorEventObject(context, cursor, left_down);
-            CallScriptEvent(context, instance.cursor_move_fn, event, "cursorMove");
+            CallScriptEvent(context, instance, instance.cursor_move_fn, event, "cursorMove");
             JS_FreeValue(context, event);
         }
         return;
@@ -9935,8 +10003,8 @@ void WPSceneScriptHost::HandleCursorMove() {
     {
         // The hit-test phase is read-only. Project each layer once and share ancestor
         // transforms across siblings, then discard both caches before invoking JavaScript.
-        // Eligibility still belongs to each script: a visibility handler can be active
-        // on a hidden layer while its other handlers are inactive.
+        // A hidden image can still define a hit region, including when its
+        // parent is hidden or the handler belongs to an opacity script.
         WPTransformCache transforms;
         auto resolver = updater->CreateTransformResolver(&transforms);
         std::unordered_map<int32_t, bool> hits;
@@ -9945,8 +10013,6 @@ void WPSceneScriptHost::HandleCursorMove() {
             const auto& target = instance.registration;
             if (!instance.initialized || target.target_kind != WPSceneScriptTargetKind::Layer ||
                 !HasCursorHandler(instance)) continue;
-            if (target.property_name != "visible" &&
-                !m_impl->scene->IsLayerVisible(target.object_id)) continue;
             const auto [hit, first] = hits.try_emplace(target.object_id, false);
             if (first) hit->second = CursorHitsLayer(m_impl, resolver, target.object_id, cursor);
             if (hit->second) next_hovered.insert(instance.instance_id);
@@ -9963,14 +10029,15 @@ void WPSceneScriptHost::HandleCursorMove() {
 
         JSValue event = MakeCursorEventObject(context, cursor, left_down);
         if (is_hovered && ! JS_IsUndefined(instance.cursor_enter_fn)) {
-            CallScriptEvent(context, instance.cursor_enter_fn, event, "cursorEnter");
+            CallScriptEvent(context, instance, instance.cursor_enter_fn, event, "cursorEnter");
         } else if (! is_hovered && ! JS_IsUndefined(instance.cursor_leave_fn)) {
-            CallScriptEvent(context, instance.cursor_leave_fn, event, "cursorLeave");
+            CallScriptEvent(context, instance, instance.cursor_leave_fn, event, "cursorLeave");
         }
         JS_FreeValue(context, event);
     }
 
     m_impl->hovered_instances = std::move(next_hovered);
+    if (!send_move) return;
 
     for (const auto& instance_ptr : m_impl->instances) {
         auto& instance = *instance_ptr;
@@ -9980,7 +10047,7 @@ void WPSceneScriptHost::HandleCursorMove() {
         }
 
         JSValue event = MakeCursorEventObject(context, cursor, left_down);
-        CallScriptEvent(context, instance.cursor_move_fn, event, "cursorMove");
+        CallScriptEvent(context, instance, instance.cursor_move_fn, event, "cursorMove");
         JS_FreeValue(context, event);
     }
 }
@@ -9989,17 +10056,15 @@ void WPSceneScriptHost::HandleCursorButton(bool down) {
     if (! Ready() || m_impl->scene == nullptr) return;
 
     m_impl->scene->cursorLeftDown = down;
-    UpdateInputState(m_impl);
+    // A new press replaces any stale capture from a missed release. Refresh
+    // enter/leave before delivering buttons without synthesizing cursorMove.
+    if (down) m_impl->pressed_instances.clear();
+    RefreshCursorHover(false);
 
     JSContext* context = m_impl->runtime.context;
     const auto cursor  = ComputeCursorPositionState(m_impl);
 
     if (down) {
-        // Stale pressed entries (e.g. a missed button-up event) must not leave the pointer
-        // captured, or the hover refresh below would be skipped and the new press would latch
-        // onto an outdated hover set.
-        m_impl->pressed_instances.clear();
-        HandleCursorMove();
         // Every hovered layer shares the press: dragging a panel also feeds the fullscreen
         // camera-rotation surface below it, and celestial labels rely on their own drag
         // thresholds to suppress clicks during a rotation drag. The press is not exclusive to
@@ -10014,26 +10079,28 @@ void WPSceneScriptHost::HandleCursorButton(bool down) {
             }
 
             JSValue event = MakeCursorEventObject(context, cursor, true);
-            CallScriptEvent(context, instance.cursor_down_fn, event, "cursorDown");
+            CallScriptEvent(context, instance, instance.cursor_down_fn, event, "cursorDown");
             JS_FreeValue(context, event);
         }
         return;
     }
 
-    HandleCursorMove();
-    const auto pressed = m_impl->pressed_instances;
-    m_impl->pressed_instances.clear();
+    // Drag origin and release target both receive cursorUp exactly once.
+    // A click requires both ends of the gesture to hit the same script.
+    const auto pressed = std::exchange(m_impl->pressed_instances, {});
     for (const auto& instance_ptr : m_impl->instances) {
         auto& instance = *instance_ptr;
-        if (! instance.initialized || ! pressed.contains(instance.instance_id)) continue;
+        if (!instance.initialized) continue;
+        const bool origin = pressed.contains(instance.instance_id);
+        const bool target = m_impl->hovered_instances.contains(instance.instance_id);
+        if (!origin && !target) continue;
 
         JSValue event = MakeCursorEventObject(context, cursor, false);
         if (! JS_IsUndefined(instance.cursor_up_fn)) {
-            CallScriptEvent(context, instance.cursor_up_fn, event, "cursorUp");
+            CallScriptEvent(context, instance, instance.cursor_up_fn, event, "cursorUp");
         }
-        if (m_impl->hovered_instances.contains(instance.instance_id) &&
-            ! JS_IsUndefined(instance.cursor_click_fn)) {
-            CallScriptEvent(context, instance.cursor_click_fn, event, "cursorClick");
+        if (origin && target && !JS_IsUndefined(instance.cursor_click_fn)) {
+            CallScriptEvent(context, instance, instance.cursor_click_fn, event, "cursorClick");
         }
         JS_FreeValue(context, event);
     }

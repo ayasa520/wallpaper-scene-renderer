@@ -5,6 +5,7 @@ STATIC
 
 Scene.cpp
 SceneCamera.cpp
+SceneLight.cpp
 SceneDestinationTarget.cpp
 SceneDraw.cpp
 SceneImageEffectLayer.cpp
@@ -46,7 +47,28 @@ if(BUILD_TESTING)
   add_test(NAME puppet_playback COMMAND puppet_playback_test)
 
   add_executable(shader_compat_test tests/shader_compat_test.cpp)
-  target_link_libraries(shader_compat_test PRIVATE ${LIB_NAME} wescene-renderer wpFs)
+  target_link_libraries(shader_compat_test PRIVATE ${LIB_NAME} wescene-renderer wpFs wpVulkan wpParticle)
   target_include_directories(shader_compat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
   add_test(NAME shader_compat COMMAND shader_compat_test)
+
+  add_executable(library_texture_test tests/library_texture_test.cpp)
+  target_link_libraries(library_texture_test PRIVATE ${LIB_NAME} wescene-renderer wpFs)
+  target_include_directories(library_texture_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  add_test(NAME library_texture COMMAND library_texture_test)
+
+  add_executable(package_assets_test tests/package_assets_test.cpp)
+  target_link_libraries(package_assets_test PRIVATE wescene-renderer wpFs)
+  target_include_directories(package_assets_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  add_test(NAME package_assets COMMAND package_assets_test)
+
+  add_executable(particle_inputs_test tests/particle_inputs_test.cpp)
+  target_link_libraries(particle_inputs_test PRIVATE ${LIB_NAME} wescene-renderer wpParticle)
+  target_include_directories(particle_inputs_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  add_test(NAME particle_inputs COMMAND particle_inputs_test)
+
+  add_executable(library_effect_test tests/library_effect_test.cpp)
+  # Effect routing calls scene helpers that also use the renderer's image and script services.
+  target_link_libraries(library_effect_test PRIVATE wescene-renderer ${LIB_NAME} wescene-renderer wpFs)
+  target_include_directories(library_effect_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  add_test(NAME library_effect COMMAND library_effect_test)
 endif()

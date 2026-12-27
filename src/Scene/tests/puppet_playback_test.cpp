@@ -23,10 +23,11 @@ int main() {
     puppet->prepared();
 
     WPPuppetLayer layer(puppet);
-    std::array layers { WPPuppetLayer::AnimationLayer { .id = clip.id, .additive = true } };
+    std::array layers { WPPuppetLayer::AnimationLayer {
+        .id = clip.id, .name = "Intro", .additive = true } };
     layer.prepared(layers);
     auto* state = layer.AnimationLayerState(0);
-    assert(state && state->playing);
+    assert(state && state->playing && state->name == "Intro");
     const auto pose = layer.genFrame(0.5).front();
     assert(pose.translation().x() == 4.0f);
     assert(pose.linear()(0, 0) == 0.875f);

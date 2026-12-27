@@ -24,6 +24,7 @@ typedef std::unique_ptr<uint8_t, std::function<void(uint8_t*)>> ImageDataPtr;
 struct ImageData {
     i32          width { 0 };
     i32          height { 0 };
+    i32          depth { 1 };
     isize        size { 0 };
     ImageDataPtr data {};
     ImageData() = default;
@@ -34,6 +35,7 @@ struct ImageHeader {
     // using Slot's size for tex
     i32 width { 0 };
     i32 height { 0 };
+    i32 depth { 1 };
     i32 mapWidth { 0 };
     i32 mapHeight { 0 };
 

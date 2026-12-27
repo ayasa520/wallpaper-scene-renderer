@@ -162,7 +162,9 @@ bool ReadModelShape(JSContext* context, JSValueConst value, SceneModelShapeUpdat
                 if (JS_HasException(context)) return false;
                 return ModelTypeError(context, "material must be a registered asset handle");
             }
-            if (! opaque->scene->vfs->Contains("/assets/" + *shape.material)) {
+            const auto path = "/assets/" + *shape.material;
+            const auto& vfs = *opaque->scene->vfs;
+            if (!vfs.Contains(path)) {
                 return ModelTypeError(context, "ModelData material asset does not exist");
             }
         }

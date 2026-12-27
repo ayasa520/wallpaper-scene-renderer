@@ -2,12 +2,14 @@
 #include "WPJson.hpp"
 #include <nlohmann/json.hpp>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include <cstdint>
 
 namespace wallpaper
 {
+namespace fs { class VFS; }
 namespace wpscene
 {
 
@@ -69,5 +71,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(WPUserTextureBinding, name, type, keepaspect)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(WPMaterialPass, bind, target, compose);
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(WPMaterial, blending, shader, textures, usertextures, combos,
                                    constantshadervalues, usershadervalues, usertexturereference);
+bool ReadAssetObject(fs::VFS&, std::string_view path, nlohmann::json&);
+bool LoadMaterialAsset(fs::VFS&, std::string_view path, WPMaterial&,
+                       const nlohmann::json& instance = nullptr);
+
 } // namespace wpscene
 } // namespace wallpaper

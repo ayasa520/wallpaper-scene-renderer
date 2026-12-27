@@ -510,128 +510,63 @@ void RegisterEffectPropertyBindings(ParseContext& context, const nlohmann::json&
     }
 }
 
-void RegisterAnimationLayerSceneScriptBinding(ParseContext&         context,
-                                              const nlohmann::json& object_json,
-                                              const nlohmann::json& layer_json,
-                                              uint32_t layer_index, std::string_view property_name,
-                                              WPDynamicValue::Type hint) {
-    if (! object_json.is_object() || ! object_json.contains("id") ||
-        ! object_json.contains("name") || ! layer_json.is_object() ||
-        ! layer_json.contains(property_name)) {
-        return;
-    }
+void RegisterAnimationLayerBindings(ParseContext& context, const nlohmann::json& object_json) {
+    const auto layers = object_json.find("animationlayers");
+    if (layers == object_json.end() || ! layers->is_array() || ! object_json.contains("id")) return;
 
-    const auto& property_json = layer_json.at(property_name);
-    if (! property_json.is_object() || ! property_json.contains("script")) return;
-
-    int32_t object_id { 0 };
-    if (! GetJsonValue(__SHORT_FILE__,
-                       __FUNCTION__,
-                       __LINE__,
-                       object_json.at("id"),
-                       object_id,
-                       false,
-                       "",
-                       false)) {
-        return;
-    }
-
+    int32_t object_id {};
+    GET_JSON_NAME_VALUE_NOWARN(object_json, "id", object_id);
     const auto* object = context.scene->FindSceneObject(object_id);
     if (object == nullptr || object->RuntimeTransform() == nullptr) return;
 
-    WPUserSetting setting;
-    if (! ParseUserSetting(property_json, setting, hint) || ! setting.hasScript()) return;
-
     std::string object_name;
-    if (! GetJsonValue(__SHORT_FILE__,
-                       __FUNCTION__,
-                       __LINE__,
-                       object_json.at("name"),
-                       object_name,
-                       false,
-                       "",
-                       false)) {
-        object_name = std::to_string(object_id);
+    GET_JSON_NAME_VALUE_NOWARN(object_json, "name", object_name);
+    if (object_name.empty()) object_name = std::to_string(object_id);
+
+    uint32_t index = 0;
+    for (const auto& layer : *layers) {
+        auto bind = [&](std::string_view name, WPDynamicValue::Type hint) {
+            const auto property = layer.find(name);
+            if (property == layer.end() || ! property->is_object()) return;
+
+            WPUserSetting setting;
+            if (! ParseUserSetting(*property, setting, hint)) return;
+            WPSceneScriptRegistration registration {
+                .object_id     = object_id,
+                .object_name   = object_name,
+                .property_name = std::string(name),
+                .target_kind   = WPSceneScriptTargetKind::AnimationLayer,
+                .target_index  = index,
+                .value_type    = hint,
+                .base_value    = ParsePropertyBaseValue(*property, hint).value_or(setting.value),
+                .setting       = std::move(setting),
+            };
+
+            // A script can initialize the layer while its timeline or a direct user binding
+            // continues to control the property. Keep the same owner index for all three paths.
+            WPPropertyAnimationDefinition animation;
+            if (ParsePropertyAnimationDefinition(*property, hint, animation)) {
+                registration.animation =
+                    std::make_shared<WPPropertyAnimationDefinition>(std::move(animation));
+                context.scene->propertyAnimationRegistrations.push_back(registration);
+            } else if (! property->contains("animation") && registration.setting.hasUserBinding()) {
+                context.scene->bindingRegistrations.push_back(registration);
+                LOG_INFO("SceneAnimationLayerRegister: layer=%d animation-index=%u property='%.*s' "
+                         "kind=user target=animationLayer script-present=%s",
+                         object_id,
+                         index,
+                         static_cast<int>(name.size()),
+                         name.data(),
+                         property->contains("script") ? "true" : "false");
+            }
+            if (registration.setting.hasScript())
+                context.scene->scriptRegistrations.push_back(std::move(registration));
+        };
+        bind("visible", WPDynamicValue::Type::Boolean);
+        bind("rate", WPDynamicValue::Type::Float);
+        bind("blend", WPDynamicValue::Type::Float);
+        ++index;
     }
-
-    context.scene->scriptRegistrations.push_back(WPSceneScriptRegistration {
-        .object_id     = object_id,
-        .object_name   = std::move(object_name),
-        .property_name = std::string(property_name),
-        .target_kind   = WPSceneScriptTargetKind::AnimationLayer,
-        .target_index  = layer_index,
-        .value_type    = hint,
-        .base_value    = setting.value,
-        .setting       = std::move(setting),
-    });
-}
-
-void RegisterAnimationLayerPropertyBinding(ParseContext& context, const nlohmann::json& object_json,
-                                           const nlohmann::json& layer_json, uint32_t layer_index,
-                                           std::string_view     property_name,
-                                           WPDynamicValue::Type hint) {
-    if (! object_json.is_object() || ! object_json.contains("id") ||
-        ! object_json.contains("name") || ! layer_json.is_object() ||
-        ! layer_json.contains(property_name)) {
-        return;
-    }
-
-    const auto& property_json = layer_json.at(property_name);
-    if (! property_json.is_object()) return;
-    // A script on an animation-layer property can initialize timing or shared state while the same
-    // property still declares a user binding for live visibility/blend control. Only authored
-    // property animations own the value path exclusively; scripts and direct user bindings must
-    // coexist so runtime project-property edits are applied after script initialization.
-    if (property_json.contains("animation")) return;
-
-    int32_t object_id { 0 };
-    if (! GetJsonValue(__SHORT_FILE__,
-                       __FUNCTION__,
-                       __LINE__,
-                       object_json.at("id"),
-                       object_id,
-                       false,
-                       "",
-                       false)) {
-        return;
-    }
-
-    const auto* object = context.scene->FindSceneObject(object_id);
-    if (object == nullptr || object->RuntimeTransform() == nullptr) return;
-
-    WPUserSetting setting;
-    if (! ParseUserSetting(property_json, setting, hint) || ! setting.hasUserBinding()) return;
-
-    std::string object_name;
-    if (! GetJsonValue(__SHORT_FILE__,
-                       __FUNCTION__,
-                       __LINE__,
-                       object_json.at("name"),
-                       object_name,
-                       false,
-                       "",
-                       false)) {
-        object_name = std::to_string(object_id);
-    }
-
-    context.scene->bindingRegistrations.push_back(WPSceneScriptRegistration {
-        .object_id     = object_id,
-        .object_name   = std::move(object_name),
-        .property_name = std::string(property_name),
-        .target_kind   = WPSceneScriptTargetKind::AnimationLayer,
-        .target_index  = layer_index,
-        .value_type    = hint,
-        .base_value    = setting.value,
-        .setting       = std::move(setting),
-    });
-
-    LOG_INFO("SceneAnimationLayerRegister: layer=%d animation-index=%u property='%.*s' kind=user "
-             "target=animationLayer script-present=%s",
-             object_id,
-             layer_index,
-             static_cast<int>(property_name.size()),
-             property_name.data(),
-             property_json.contains("script") ? "true" : "false");
 }
 
 void RegisterSceneGeneralPropertyBinding(ParseContext& context, const nlohmann::json& general_json,
@@ -953,51 +888,7 @@ void RegisterSceneScripts(ParseContext& context, const nlohmann::json& json) {
 
         RegisterEffectPropertyBindings(context, object_json);
 
-        if (! object_json.contains("animationlayers") ||
-            ! object_json.at("animationlayers").is_array()) {
-            continue;
-        }
-
-        uint32_t layer_index = 0;
-        for (const auto& animation_layer_json : object_json.at("animationlayers")) {
-            RegisterAnimationLayerPropertyBinding(context,
-                                                  object_json,
-                                                  animation_layer_json,
-                                                  layer_index,
-                                                  "visible",
-                                                  WPDynamicValue::Type::Boolean);
-            RegisterAnimationLayerPropertyBinding(context,
-                                                  object_json,
-                                                  animation_layer_json,
-                                                  layer_index,
-                                                  "rate",
-                                                  WPDynamicValue::Type::Float);
-            RegisterAnimationLayerPropertyBinding(context,
-                                                  object_json,
-                                                  animation_layer_json,
-                                                  layer_index,
-                                                  "blend",
-                                                  WPDynamicValue::Type::Float);
-            RegisterAnimationLayerSceneScriptBinding(context,
-                                                     object_json,
-                                                     animation_layer_json,
-                                                     layer_index,
-                                                     "visible",
-                                                     WPDynamicValue::Type::Boolean);
-            RegisterAnimationLayerSceneScriptBinding(context,
-                                                     object_json,
-                                                     animation_layer_json,
-                                                     layer_index,
-                                                     "rate",
-                                                     WPDynamicValue::Type::Float);
-            RegisterAnimationLayerSceneScriptBinding(context,
-                                                     object_json,
-                                                     animation_layer_json,
-                                                     layer_index,
-                                                     "blend",
-                                                     WPDynamicValue::Type::Float);
-            layer_index++;
-        }
+        RegisterAnimationLayerBindings(context, object_json);
     }
 }
 
@@ -1149,49 +1040,5 @@ void RegisterSceneScriptsForObject(ParseContext& context, const nlohmann::json& 
 
     RegisterEffectPropertyBindings(context, object_json);
 
-    if (! object_json.contains("animationlayers") ||
-        ! object_json.at("animationlayers").is_array()) {
-        return;
-    }
-
-    uint32_t layer_index = 0;
-    for (const auto& animation_layer_json : object_json.at("animationlayers")) {
-        RegisterAnimationLayerPropertyBinding(context,
-                                              object_json,
-                                              animation_layer_json,
-                                              layer_index,
-                                              "visible",
-                                              WPDynamicValue::Type::Boolean);
-        RegisterAnimationLayerPropertyBinding(context,
-                                              object_json,
-                                              animation_layer_json,
-                                              layer_index,
-                                              "rate",
-                                              WPDynamicValue::Type::Float);
-        RegisterAnimationLayerPropertyBinding(context,
-                                              object_json,
-                                              animation_layer_json,
-                                              layer_index,
-                                              "blend",
-                                              WPDynamicValue::Type::Float);
-        RegisterAnimationLayerSceneScriptBinding(context,
-                                                 object_json,
-                                                 animation_layer_json,
-                                                 layer_index,
-                                                 "visible",
-                                                 WPDynamicValue::Type::Boolean);
-        RegisterAnimationLayerSceneScriptBinding(context,
-                                                 object_json,
-                                                 animation_layer_json,
-                                                 layer_index,
-                                                 "rate",
-                                                 WPDynamicValue::Type::Float);
-        RegisterAnimationLayerSceneScriptBinding(context,
-                                                 object_json,
-                                                 animation_layer_json,
-                                                 layer_index,
-                                                 "blend",
-                                                 WPDynamicValue::Type::Float);
-        layer_index++;
-    }
+    RegisterAnimationLayerBindings(context, object_json);
 }

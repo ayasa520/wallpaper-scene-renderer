@@ -3,6 +3,7 @@
 #include "Interface/IShaderValueUpdater.h"
 #include "Resource.hpp"
 #include "ShaderUniformTrace.hpp"
+#include "SpriteOcclusion.hpp"
 #include "Scene/Scene.h"
 #include "Scene/SceneShader.h"
 #include "SpriteAnimation.hpp"
@@ -88,6 +89,8 @@ struct ShaderDrawState {
     std::vector<StagingBufferRef> vertex_bufs;
     StagingBufferRef              index_buf;
     StagingBufferRef              ubo_buf;
+    StagingBufferRef              storage_buf;
+    uint32_t                      storage_binding { 0 };
 
     VkClearValue        clear_value;
     VkClearValue        depth_clear_value;
@@ -210,6 +213,7 @@ public:
 
 private:
     ShaderDrawData       m_desc;
+    std::unique_ptr<SpriteOcclusion> m_sprite_query;
     // Keep the draw identity by value. A topology diff can retire the source node or the
     // object's publication resources before querying the old pass. The copied generation
     // remains valid throughout residency matching and does not dereference retired storage.

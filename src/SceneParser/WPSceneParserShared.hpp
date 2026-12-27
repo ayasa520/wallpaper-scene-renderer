@@ -51,6 +51,7 @@ struct ParseContext {
     wallpaper::i32                    ortho_h;
     wallpaper::fs::VFS*               vfs;
     const wallpaper::UserPropertyMap* user_properties;
+    int                              next_directional_slot { 0 };
 
     wallpaper::ShaderValueMap                                          global_base_uniforms;
     std::shared_ptr<wallpaper::SceneNode>                              effect_camera_node;
@@ -60,13 +61,10 @@ struct ParseContext {
     std::unordered_map<int32_t, std::shared_ptr<wallpaper::SceneNode>> object_nodes;
     std::unordered_map<int32_t, const wallpaper::WPPuppet*>            object_puppets;
     // A forward source reference has no texture extent while its reader is materialized.
-    // Retain the exact source geometry payload and material until all initial targets exist;
-    // effect/direct draw wrappers may share that payload without sharing a mesh wrapper.
+    // The image owner retains its geometry and resolves both draw routes when the target exists.
     struct PendingImageSourceMapping {
-        std::shared_ptr<wallpaper::SceneMesh>     geometry;
         std::shared_ptr<wallpaper::SceneMaterial> material;
         int32_t                                 layer_id;
-        bool                                    crop_card_uvs;
         std::optional<ImageDestinationPolicy>    destination_policy;
     };
     std::vector<PendingImageSourceMapping> pending_image_source_mappings;
@@ -82,6 +80,9 @@ enum class GeometryStagePolicy {
 
 struct MaterialLoadResult {
     bool geometry_stage_loaded { false };
+    // Card geometry can still depend on a texture even when the compiled
+    // program does not sample it. Keep this independent of descriptor liveness.
+    bool primary_sprite { false };
 };
 
 // Defined in WPSceneParser.cpp; also consumed by the post-process configuration unit.
@@ -98,7 +99,6 @@ LoadMaterial(wallpaper::fs::VFS& vfs, const wallpaper::wpscene::WPMaterial& wpma
 bool                      ConfigureSceneBloomPass(ParseContext& context);
 bool                      ConfigureSceneVolumetricsImpl(wallpaper::Scene& scene,
                                                         wallpaper::fs::VFS& vfs);
-bool                      SceneHasShadowLights(const wallpaper::Scene& scene);
 wallpaper::LightingV1Desc LightingDescFromScene(const wallpaper::Scene& scene);
 
 // The authored 3D model object. Parsed by the core parser's object dispatch, materialized by

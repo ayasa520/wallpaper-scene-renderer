@@ -41,6 +41,7 @@ struct VmaImageParameters : NoCopy {
     vvk::VmaImage  handle;
     vvk::ImageView view;
     vvk::Sampler   sampler;
+    vvk::Sampler   raw_depth_sampler;
     VkExtent3D     extent;
     uint           mipmap_level { 1 };
     uint           samples { 1 };

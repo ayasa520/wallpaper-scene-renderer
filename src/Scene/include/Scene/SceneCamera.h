@@ -38,10 +38,12 @@ public:
     double Fov() const { return m_fov; }
 
     void SetWidth(double value) {
+        m_canvasScale.setZero();
         m_width  = value;
         m_aspect = m_width / m_height;
     }
     void SetHeight(double value) {
+        m_canvasScale.setZero();
         m_height = value;
         m_aspect = m_width / m_height;
     }
@@ -62,6 +64,7 @@ public:
     // surfaces need an authored, asymmetric envelope because animation can extend beyond one edge
     // of the layer. Store that rectangle explicitly so the private raster and publication mesh use
     // exactly the same projection contract.
+    void SetCanvasFrame(double width, double height, double zoom);
     void SetOrthographicViewRect(double left, double right, double bottom, double top);
     void ClearOrthographicViewRect() { m_hasExplicitOrthoRect = false; }
     bool HasOrthographicViewRect() const { return m_hasExplicitOrthoRect; }
@@ -83,6 +86,7 @@ public:
         m_width       = cam.m_width;
         m_height      = cam.m_height;
         m_aspect      = cam.m_aspect;
+        m_canvasScale = cam.m_canvasScale;
         m_nearClip    = cam.m_nearClip;
         m_farClip     = cam.m_farClip;
         m_fov         = cam.m_fov;
@@ -106,6 +110,7 @@ private:
     double m_width { 1.0f };
     double m_height { 1.0f };
     double m_aspect { 16.0f / 9.0f };
+    Eigen::Vector2f m_canvasScale { Eigen::Vector2f::Zero() };
     double m_nearClip { 0.01f };
     double m_farClip { 1000.0f };
     double m_fov { 45.0f };

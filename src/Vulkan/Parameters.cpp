@@ -81,6 +81,7 @@ VmaImageParameters::VmaImageParameters(VmaImageParameters&& o) noexcept
     : handle(std::move(o.handle)),
       view(std::move(o.view)),
       sampler(std::move(o.sampler)),
+      raw_depth_sampler(std::move(o.raw_depth_sampler)),
       extent(o.extent),
       mipmap_level(o.mipmap_level),
       samples(o.samples) {}
@@ -88,6 +89,7 @@ VmaImageParameters& VmaImageParameters::operator=(VmaImageParameters&& o) noexce
     handle       = std::move(o.handle);
     view         = std::move(o.view);
     sampler      = std::move(o.sampler);
+    raw_depth_sampler = std::move(o.raw_depth_sampler);
     extent       = o.extent;
     mipmap_level = o.mipmap_level;
     samples      = o.samples;

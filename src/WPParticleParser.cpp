@@ -408,6 +408,12 @@ struct VecChange {
 struct FrequencyValue {
     std::array<float, 3> mask { 1.0f, 1.0f, 0.0f };
 
+    float blend_in_start  { 0.0f };
+    float blend_in_end    { 0.0f };
+    float blend_out_start { 1.0f };
+    float blend_out_end   { 1.0f };
+    bool  has_envelope    { false };
+
     float frequencymin { 0.0f };
     float frequencymax { 10.0f };
     float scalemin { 0.0f };
@@ -417,15 +423,12 @@ struct FrequencyValue {
     // Layer instanceoverride.speed is baked into oscillateposition frequency.
     float speed { 1.0f };
 
-    struct StorageRandom {
-        bool  reset { true };
-        float unit { 0.0f };
-        float frequency { 0.0f };
-        float scale { 1.0f };
-        float phase { 0.0f };
+    struct Oscillation {
+        float unit;
+        float frequency;
+        float scale;
+        float phase;
     };
-
-    std::vector<StorageRandom> storage;
 
     static auto ReadFromJson(const nlohmann::json& j, std::string_view name) {
         FrequencyValue v;
@@ -447,31 +450,49 @@ struct FrequencyValue {
         GET_JSON_NAME_VALUE_NOWARN(j, "phasemin", v.phasemin);
         GET_JSON_NAME_VALUE_NOWARN(j, "phasemax", v.phasemax);
         GET_JSON_NAME_VALUE_NOWARN(j, "mask", v.mask);
+        GET_JSON_NAME_VALUE_NOWARN(j, "blendinstart", v.blend_in_start);
+        GET_JSON_NAME_VALUE_NOWARN(j, "blendinend", v.blend_in_end);
+        GET_JSON_NAME_VALUE_NOWARN(j, "blendoutstart", v.blend_out_start);
+        GET_JSON_NAME_VALUE_NOWARN(j, "blendoutend", v.blend_out_end);
+        // All-zero timing fields are also emitted for an unmodulated oscillator.
+        v.has_envelope = (v.blend_in_end > 0.0f || v.blend_out_start < 1.0f) &&
+            (std::abs(v.blend_in_end) > 0.01f || std::abs(v.blend_out_start) > 0.01f ||
+             std::abs(v.blend_out_end) > 0.01f);
         return v;
     };
-    inline void CheckAndResize(size_t s) {
-        if (storage.size() < s) storage.resize(2 * s, StorageRandom {});
-    }
-    inline void GenFrequency(Particle& p, uint32_t index) {
-        auto& st = storage.at(index);
-        if (! PM::LifetimeOk(p)) st.reset = true;
-        if (st.reset) {
-            // Frequency, phase, and scale share the spawn unit already stored for remapvalue.
-            const float unit = std::bit_cast<float>(p.remap_seed);
-            st.unit      = unit;
-            st.frequency = (frequencymin + unit * (frequencymax - frequencymin)) * speed;
-            st.scale     = scalemin + unit * (scalemax - scalemin);
-            st.phase     = phasemin + unit * (phasemax - phasemin);
-            st.reset     = false;
+    float Strength(const Particle& particle) const {
+        if (!has_envelope) return 1.0f;
+        // The oscillator runs in seconds. Its two blending intervals use
+        // normalized age and may overlap. Testing the inner boundaries
+        // first also gives equal or reversed endpoints their step behavior.
+        const auto life = PM::LifetimePos(particle);
+        float gain = 1.0f;
+        if (life < blend_in_end) {
+            if (life <= blend_in_start) return 0.0f;
+            gain = (life - blend_in_start) / (blend_in_end - blend_in_start);
         }
+        if (life > blend_out_start) {
+            if (life >= blend_out_end) return 0.0f;
+            gain *= (blend_out_end - life) / (blend_out_end - blend_out_start);
+        }
+        return gain;
     }
-    inline double GetScale(uint32_t index, double time) {
-        const auto& st = storage.at(index);
-        const double angle = st.frequency * (time + st.phase);
-        return algorism::lerp((std::cos(angle) + 1.0f) * 0.5f, scalemin, scalemax);
+    Oscillation ForParticle(const Particle& particle) const {
+        // Emitter slots can be reused before the next operator update. The random
+        // unit follows the particle and correlates all three authored ranges.
+        const float unit = std::bit_cast<float>(particle.remap_seed);
+        return { unit,
+                 (frequencymin + unit * (frequencymax - frequencymin)) * speed,
+                 scalemin + unit * (scalemax - scalemin),
+                 phasemin + unit * (phasemax - phasemin) };
     }
-    inline double GetMove(uint32_t index, uint32_t axis, double time, double timePass) {
-        const auto& st = storage.at(index);
+    double GetScale(const Particle& particle) const {
+        const auto st = ForParticle(particle);
+        const double angle = st.frequency * (PM::LifetimePassed(particle) + st.phase);
+        const double scale = algorism::lerp((std::sin(angle) + 1.0) * 0.5, scalemin, st.scale);
+        return has_envelope ? 1.0 + Strength(particle) * (scale - 1.0) : scale;
+    }
+    static double GetMove(const Oscillation& st, uint32_t axis, double time, double timePass) {
         // Y uses the same sine, but the time base is shifted by a full turn of the spawn unit.
         const double extra = (axis == 1) ? (2.0 * M_PI * static_cast<double>(st.unit)) : 0.0;
         const double base  = time + st.phase + extra;
@@ -580,9 +601,6 @@ struct ControlPointForce {
     // field.
     float deletethreshold { 15.0f };
 
-    // positional offset from the center of the control point.
-    std::array<float, 3> origin { 0.0f, 0.0f, 0.0f };
-
     static auto ReadFromJson(const nlohmann::json& j) {
         ControlPointForce v;
         GET_JSON_NAME_VALUE_NOWARN(j, "controlpoint", v.controlpoint);
@@ -597,7 +615,6 @@ struct ControlPointForce {
         GET_JSON_NAME_VALUE_NOWARN(j, "deletethreshold", v.deletethreshold);
         GET_JSON_NAME_VALUE_NOWARN(j, "flags", v.flags);
 
-        GET_JSON_NAME_VALUE_NOWARN(j, "offset", v.origin);
         return v;
     };
 };
@@ -704,39 +721,29 @@ WPParticleParser::genParticleOperatorOp(const nlohmann::json&                   
             };
         } else if (name == "oscillatealpha") {
             FrequencyValue fv = FrequencyValue::ReadFromJson(wpj, name);
-            return [fv](const ParticleInfo& info) mutable {
-                fv.CheckAndResize(info.particles.size());
-                for (uint i = 0; i < info.particles.size(); i++) {
-                    auto& p = info.particles[i];
-                    fv.GenFrequency(p, i);
-                    PM::MutiplyAlpha(p, fv.GetScale(i, PM::LifetimePassed(p)));
-                }
+            return [fv](const ParticleInfo& info) {
+                for (auto& p : info.particles) PM::MutiplyAlpha(p, fv.GetScale(p));
             };
         } else if (name == "oscillatesize") {
             FrequencyValue fv = FrequencyValue::ReadFromJson(wpj, name);
-            return [fv](const ParticleInfo& info) mutable {
-                fv.CheckAndResize(info.particles.size());
-                for (uint i = 0; i < info.particles.size(); i++) {
-                    auto& p = info.particles[i];
-                    fv.GenFrequency(p, i);
-                    PM::MutiplySize(p, fv.GetScale(i, PM::LifetimePassed(p)));
-                }
+            return [fv](const ParticleInfo& info) {
+                for (auto& p : info.particles) PM::MutiplySize(p, fv.GetScale(p));
             };
 
         } else if (name == "oscillateposition") {
             FrequencyValue fv = FrequencyValue::ReadFromJson(wpj, name);
             fv.speed          = over.speed;
-            return [=](const ParticleInfo& info) mutable {
-                fv.CheckAndResize(info.particles.size());
-                for (uint i = 0; i < info.particles.size(); i++) {
-                    auto& p = info.particles[i];
-                    fv.GenFrequency(p, i);
+            return [fv](const ParticleInfo& info) {
+                for (auto& p : info.particles) {
+                    const auto st = fv.ForParticle(p);
                     const auto time = PM::LifetimePassed(p);
                     Vector3d   del { Vector3d::Zero() };
                     for (uint d = 0; d < 3; d++) {
-                        del[d] = fv.GetMove(i, d, time, info.time_pass) * fv.mask[d];
+                        if (fv.mask[d] != 0.0f) {
+                            del[d] = FrequencyValue::GetMove(st, d, time, info.time_pass) * fv.mask[d];
+                        }
                     }
-                    PM::Move(p, del);
+                    PM::Move(p, del * fv.Strength(p));
                 }
             };
         } else if (name == "turbulence") {
@@ -908,8 +915,7 @@ WPParticleParser::genParticleOperatorOp(const nlohmann::json&                   
                 if (c.controlpoint < 0 || static_cast<usize>(c.controlpoint) >= info.controlpoints.size())
                     return;
 
-                Vector3d offset = info.controlpoints[c.controlpoint].offset +
-                                  Vector3f { c.origin.data() }.cast<double>();
+                const Vector3d& offset = info.controlpoints[c.controlpoint].offset;
                 /*
                  * Attract within the authored threshold with linear falloff
                  * (1 - distance/threshold) * scale. Flags bit 1 replaces that impulse with the

@@ -1,3 +1,4 @@
+#include "Fs/VFS.h"
 #include "WPMaterial.h"
 #include "WPEffectInput.hpp"
 #include "Utils/Diagnostics.h"
@@ -11,6 +12,41 @@ using namespace wallpaper::wpscene;
 
 namespace
 {
+// Some effect libraries allow a trailing comma after the final object
+// member or array element. Only retry rejected JSON. Keep punctuation in
+// strings (including embedded scripts) and comments intact.
+bool RemoveTrailingCommas(std::string& text) {
+    bool edited = false;
+    size_t comma = std::string::npos;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '/' && i + 1 < text.size()) {
+            if (text[i + 1] == '/') {
+                i = text.find_first_of("\r\n", i + 2);
+                if (i == std::string::npos) break;
+                continue;
+            }
+            if (text[i + 1] == '*') {
+                i = text.find("*/", i + 2);
+                if (i == std::string::npos) break;
+                ++i;
+                continue;
+            }
+        }
+        if (c == '"') {
+            while (++i < text.size() && text[i] != '"') {
+                if (text[i] == '\\') ++i;
+            }
+        } else if ((c == ']' || c == '}') && comma != std::string::npos) {
+            text[comma] = ' ';
+            edited = true;
+        }
+        comma = c == ',' ? i : std::string::npos;
+    }
+    return edited;
+}
+
 nlohmann::json MergeMaterialPassInput(const nlohmann::json& base,
                                      const nlohmann::json& override) {
     // Resolve authored material inputs while their JSON types are still available. Null
@@ -128,7 +164,8 @@ bool WPMaterialPass::FromJson(const nlohmann::json& json, const nlohmann::json& 
 }
 
 bool WPMaterial::FromJson(const nlohmann::json& json, const nlohmann::json& pass_override) {
-    if(!json.contains("passes") || json.at("passes").size() == 0) {
+    if (!json.contains("passes") || !json.at("passes").is_array() ||
+        json.at("passes").empty() || !json.at("passes").at(0).is_object()) {
         LOG_ERROR("material no data");
         return false;
     }
@@ -144,7 +181,8 @@ bool WPMaterial::FromJson(const nlohmann::json& json, const nlohmann::json& pass
     if (const auto entry = jContent.find("usertexturereference"); entry != jContent.end()) {
         usertexturereference = *entry;
     }
-    if(!jContent.contains("shader")) {
+    if (!jContent.contains("shader") || !jContent.at("shader").is_string() ||
+        jContent.at("shader").get_ref<const std::string&>().empty()) {
         LOG_ERROR("material no shader");
         return false;
     }
@@ -197,3 +235,34 @@ bool WPMaterial::FromJson(const nlohmann::json& json, const nlohmann::json& pass
     }
     return true;
 }
+
+namespace wallpaper::wpscene
+{
+bool ReadAssetObject(fs::VFS& vfs, std::string_view path, nlohmann::json& definition) {
+    auto file = vfs.Open(path);
+    if (!file) return false;
+    // Layer and model materials can carry developer comments. Both paths
+    // use the same JSON dialect and report the failing virtual file once.
+    auto text = file->ReadAllStr();
+    definition = nlohmann::json::parse(text, nullptr, false, true);
+    if (definition.is_discarded() && RemoveTrailingCommas(text))
+        definition = nlohmann::json::parse(text, nullptr, false, true);
+    if (definition.is_object()) return true;
+    vfs.ReportInvalidFile(path);
+    LOG_ERROR("Invalid scene asset: %.*s", static_cast<int>(path.size()), path.data());
+    return false;
+}
+
+bool LoadMaterialAsset(fs::VFS& vfs, std::string_view path, WPMaterial& material,
+                       const nlohmann::json& instance) {
+    nlohmann::json definition;
+    if (!ReadAssetObject(vfs, path, definition)) return false;
+    WPMaterial pass;
+    if (!pass.FromJson(definition, instance)) {
+        vfs.ReportInvalidFile(path);
+        return false;
+    }
+    material = std::move(pass);
+    return true;
+}
+} // namespace wallpaper::wpscene

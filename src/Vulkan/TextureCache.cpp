@@ -209,7 +209,7 @@ CreateImage(const Device& device, VkExtent3D extent, u32 miplevel, VkFormat form
         VkImageCreateInfo info {
             .sType                 = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
             .pNext                 = nullptr,
-            .imageType             = VK_IMAGE_TYPE_2D,
+            .imageType             = extent.depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
             .format                = format,
             .extent                = extent,
             .mipLevels             = mip_levels,
@@ -234,7 +234,7 @@ CreateImage(const Device& device, VkExtent3D extent, u32 miplevel, VkFormat form
                 .sType    = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                 .pNext    = nullptr,
                 .image    = *image.handle,
-                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .viewType = extent.depth > 1 ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
                 .format   = format,
                 .subresourceRange =
                     VkImageSubresourceRange {
@@ -311,6 +311,8 @@ bool CanReuseTextureSlots(const ImageSlots& existing, const Image& image) {
         const auto& next_slot = image.slots[i];
         if (cached_slot.extent.width != static_cast<uint32_t>(next_slot.width) ||
             cached_slot.extent.height != static_cast<uint32_t>(next_slot.height) ||
+            next_slot.mipmaps.empty() ||
+            cached_slot.extent.depth != static_cast<uint32_t>(next_slot.mipmaps.front().depth) ||
             cached_slot.mipmap_level != next_slot.mipmaps.size()) {
             return false;
         }
@@ -346,9 +348,10 @@ BuildImageUploadJob(const Device& device, std::string_view key, const Image& ima
                 .mipLevel = static_cast<uint32_t>(upload.regions.size()),
                 .layerCount = 1,
             },
-            .imageExtent = { static_cast<uint32_t>(mip.width), static_cast<uint32_t>(mip.height), 1 },
+            .imageExtent = { static_cast<uint32_t>(mip.width), static_cast<uint32_t>(mip.height),
+                             static_cast<uint32_t>(mip.depth) },
         });
-        bytes += expand ? size_t(mip.width) * size_t(mip.height) * 4
+        bytes += expand ? size_t(mip.width) * size_t(mip.height) * size_t(mip.depth) * 4
                         : static_cast<size_t>(mip.size);
     }
 
@@ -363,9 +366,9 @@ BuildImageUploadJob(const Device& device, std::string_view key, const Image& ima
             continue;
         }
         const auto& extent = upload.regions[level].imageExtent;
-        if (!ExpandTextureRgba8(image.header.format, extent.width, extent.height,
+        if (!ExpandTextureRgba8(image.header.format, extent.width, extent.height * extent.depth,
                                 { mip.data.get(), size },
-                                { pixels, size_t(extent.width) * extent.height * 4 })) {
+                                { pixels, size_t(extent.width) * extent.height * extent.depth * 4 })) {
             LOG_ERROR("Invalid texture payload for '%s' at level %zu", image.key.c_str(), level);
             return std::nullopt;
         }
@@ -423,7 +426,8 @@ bool CreateImageSlotsForTexture(const Device& device, const Image& image, ImageS
         const auto levels = static_cast<uint32_t>(slot.mipmaps.size());
         const auto sampler = GenSamplerInfo(device, sam, levels, false);
         const VkExtent3D extent { static_cast<uint32_t>(slot.width),
-                                  static_cast<uint32_t>(slot.height), 1 };
+                                  static_cast<uint32_t>(slot.height),
+                                  static_cast<uint32_t>(slot.mipmaps.front().depth) };
         auto gpu = CreateImage(device, extent, levels, slots.format, sampler,
                                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         if (!gpu) return false;
@@ -558,6 +562,14 @@ std::optional<VmaImageParameters> TextureCache::CreateTex(TextureKey tex_key) {
                                        samples);
                 opt.has_value()) {
                 image_paras = std::move(opt.value());
+                // The blocker search reads the same depth attachment as the
+                // comparison sampler. Retain both samplers with the allocation
+                // so replacing a pooled target cannot invalidate either view.
+                sam_info.compareEnable = VK_FALSE;
+                sam_info.magFilter = sam_info.minFilter = VK_FILTER_NEAREST;
+                sam_info.anisotropyEnable = VK_FALSE;
+                VVK_CHECK_ACT(break, m_device.handle().CreateSampler(
+                    sam_info, image_paras.raw_depth_sampler));
             } else
                 break;
             return image_paras;

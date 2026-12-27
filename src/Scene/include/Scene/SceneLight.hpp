@@ -203,6 +203,13 @@ public:
         return WorldTransform().block<3, 1>(0, 3).cast<float>();
     }
 
+    Eigen::Vector3f WorldTubeEnd() const {
+        // A tube runs from the local origin to (2, 0, 0). Keep the full
+        // basis column so layer and ancestor scale also affect its length.
+        const auto world = WorldTransform();
+        return (world.block<3, 1>(0, 3) + 2.0 * world.block<3, 1>(0, 0)).cast<float>();
+    }
+
     Eigen::Vector3f WorldForward() const {
         // Wallpaper Engine lights travel along their authored local +X axis. Its light-array
         // builder reads transform column zero for spot direction and negates the same column for
@@ -221,6 +228,12 @@ public:
         const Eigen::Vector3f z = WorldForward();
         Eigen::Vector3f       up(0.0f, 1.0f, 0.0f);
         if (std::abs(z.dot(up)) > 0.99f) up = Eigen::Vector3f(1.0f, 0.0f, 0.0f);
+        // A projected image has a visible roll. Derive its vertical axis
+        // from the complete layer transform, including any rotated parents.
+        if (type() == SceneLightType::Spot && hasCookie()) {
+            const Eigen::Vector3f local_up = WorldTransform().block<3, 1>(0, 1).cast<float>();
+            if (local_up.cross(z).squaredNorm() > 1e-12f) up = local_up;
+        }
         Eigen::Vector3f x = up.cross(z);
         if (x.squaredNorm() <= 1e-12f) x = Eigen::Vector3f(1.0f, 0.0f, 0.0f);
         x.normalize();
@@ -292,6 +305,7 @@ public:
     // atlas it is rasterized into and sampled against. The render variant adds a constant B
     // bias that moves stored casters slightly toward the light; sampling stays unbiased.
     Eigen::Matrix4f ShadowSpotWorldToLightClip(bool render_bias) const {
+        if (hasCookie()) return CookieProjection(render_bias);
         const float fov   = std::max(m_outer_cone * 2.0f, 0.1f) * Deg2Rad();
         const float nearp = std::max(m_radius * 0.001f, 0.01f);
         const float farp  = std::max(m_radius, nearp + 0.01f);
@@ -307,6 +321,8 @@ public:
     }
 
     Eigen::Matrix4f ShadowWorldToLightClip() const { return ShadowSpotWorldToLightClip(true); }
+
+    Eigen::Matrix4f CookieProjection(bool render_bias) const;
 
     Eigen::Vector3f ShadowCascadeCenter(int cascade,
                                         const DirectionalShadowView& view) const {

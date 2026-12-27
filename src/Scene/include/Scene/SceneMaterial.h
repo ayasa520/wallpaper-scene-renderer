@@ -74,8 +74,7 @@ public:
           alphaWriting(o.alphaWriting),
           depthTest(o.depthTest),
           depthWrite(o.depthWrite),
-          modelRenderState(o.modelRenderState),
-          alpha_to_coverage(o.alpha_to_coverage) {};
+          modelRenderState(o.modelRenderState) {};
 
     std::string              name;
     std::vector<std::string> textures;
@@ -97,13 +96,18 @@ public:
     // effect-local target mapping. A present override may resolve to an empty key when the
     // selected program does not admit that sampler. Material copies share this distinction
     // without keeping a pointer to an owner or parser, or freezing a ping-pong target name.
-    Map<usize, std::shared_ptr<const std::optional<std::string>>> userTextureBindings;
+    struct UserTextureSlot {
+        std::shared_ptr<const std::optional<std::string>> selection;
+        bool active { true };
+    };
+    Map<usize, UserTextureSlot> userTextureBindings;
     std::vector<std::string> defines;
 
     const std::string& Texture(usize slot) const {
         if (const auto binding = userTextureBindings.find(slot);
-            binding != userTextureBindings.end() && binding->second->has_value()) {
-            return **binding->second;
+            binding != userTextureBindings.end() && binding->second.active &&
+            binding->second.selection->has_value()) {
+            return **binding->second.selection;
         }
         const auto binding = systemTextureBindings.find(slot);
         if (binding != systemTextureBindings.end() && !binding->second->empty()) {
@@ -158,9 +162,5 @@ public:
     bool                      depthTest { true };
     bool                      depthWrite { true };
     std::optional<SceneModelRenderState> modelRenderState;
-    // True when the material blending mode is alphatocoverage. The ALPHATOCOVERAGE
-    // combo is fixed at material compile from that blending value; rasterizer A2C
-    // is enabled only while the compose target is multisampled.
-    bool                      alpha_to_coverage { false };
 };
 } // namespace wallpaper

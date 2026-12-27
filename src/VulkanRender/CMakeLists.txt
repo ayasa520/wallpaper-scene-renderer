@@ -9,6 +9,7 @@ CustomShaderPass.cpp
 VolumetricsSingleFillPass.cpp
 ShadowAtlasPass.cpp
 ShaderDrawCore.cpp
+SpriteOcclusion.cpp
 MaskedDrawAttachmentCache.cpp
 MaskedDrawComposite.cpp
 MaskedDrawRenderer.cpp

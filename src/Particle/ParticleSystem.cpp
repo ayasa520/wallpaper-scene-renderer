@@ -284,11 +284,11 @@ std::optional<float> ParticleSubSystem::RuntimeSizeOverride() const {
 }
 
 void ParticleSubSystem::UpdateLinkedControlpoints() {
-    bool has_linked_controlpoint = std::any_of(m_controlpoints.begin(), m_controlpoints.end(),
-                                               [](const ParticleControlpoint& controlpoint) {
-                                                   return controlpoint.link_mouse;
-                                               });
-    if (!has_linked_controlpoint) return;
+    const bool needs_transform = std::any_of(m_controlpoints.begin(), m_controlpoints.end(),
+                                             [](const ParticleControlpoint& point) {
+                                                 return point.link_mouse || point.worldspace;
+                                             });
+    if (!needs_transform) return;
 
     Eigen::Vector3d mouse_scene = m_sys.MouseScenePosition();
     Eigen::Matrix4d scene_to_particle_local = Eigen::Matrix4d::Identity();
@@ -303,21 +303,20 @@ void ParticleSubSystem::UpdateLinkedControlpoints() {
             // A linked control point must live in the same local coordinate space as particle
             // positions. If the node transform cannot be inverted, keep the previous offset instead
             // of applying forces from a nonsense location.
-            LOG_ERROR("ParticleControlPoint: non-invertible node transform for linked mouse control point");
+            LOG_ERROR("ParticleControlPoint: non-invertible node transform");
             return;
         }
         scene_to_particle_local = model.inverse();
     }
 
     for (auto& controlpoint : m_controlpoints) {
-        if (!controlpoint.link_mouse) continue;
         if (controlpoint.worldspace) {
-            // World-space control point offsets are authored in scene coordinates. Convert the final
-            // world target back into particle-local space because emitters/operators compare against
-            // Particle::position, which is generated before the SceneNode model transform is applied.
-            controlpoint.offset =
-                TransformPoint(scene_to_particle_local, mouse_scene + controlpoint.base_offset);
-        } else {
+            // A fixed world point stays in place when its particle layer
+            // moves. Linked world offsets use the pointer as their origin.
+            Eigen::Vector3d target = controlpoint.base_offset;
+            if (controlpoint.link_mouse) target += mouse_scene;
+            controlpoint.offset = TransformPoint(scene_to_particle_local, target);
+        } else if (controlpoint.link_mouse) {
             // Pointer-locked local control points still need the pointer converted through the full
             // inverse node transform. A plain mouse-origin subtraction misses layer scale and
             // rotation, which made scaled particle systems (for example fireflies) ignore the force

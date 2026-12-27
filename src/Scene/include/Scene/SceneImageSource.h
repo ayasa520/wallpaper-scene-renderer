@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "ImageCard.hpp"
 #include "Type.hpp"
 
 namespace wallpaper
@@ -28,6 +29,8 @@ public:
         std::array<float, 2> display_size {};
         TextureSample sample {};
         bool sprite { false };
+        bool padded { false };
+        ImageCardMapping CardMapping(bool no_padding) const;
         bool operator==(const Metadata&) const = default;
     };
 
@@ -35,11 +38,13 @@ public:
         bool observe_changes;
         bool autosize;
         bool crop_card_uvs;
+        bool generated_output_card;
+        bool no_padding;
     };
 
     SceneImageSource(SceneObject& owner, std::shared_ptr<SceneNode> node,
                       const SceneMesh& source_mesh, Policy policy,
-                      std::optional<Metadata> metadata);
+                      std::optional<Metadata> metadata, ImageCardMapping mapping);
     ~SceneImageSource();
 
     static std::optional<Metadata> ResolveMetadata(const Scene& scene, std::string_view name);
@@ -48,11 +53,14 @@ public:
     const SceneMaterial& Material() const { return *m_material; }
     const SceneMesh& SourceMesh() const { return *m_source_mesh; }
     const Metadata& TextureMetadata() const { return m_metadata; }
+    void SelectPrivateDraw(bool enabled);
     void CompleteInitialTexture(Scene& scene);
     void Refresh(Scene& scene);
 
 private:
     void ApplyAutosize(Scene& scene, const Metadata& metadata);
+    void UpdateMapping(const Metadata& metadata);
+    void SetSourceCoordinates(const std::array<float, 8>& coordinates);
 
     SceneObject& m_owner;
     std::shared_ptr<SceneNode> m_node;
@@ -62,5 +70,7 @@ private:
     std::unique_ptr<SceneMesh> m_source_mesh;
     Policy m_policy;
     Metadata m_metadata;
+    ImageCardMapping m_mapping;
+    bool m_private_draw { false };
 };
 } // namespace wallpaper

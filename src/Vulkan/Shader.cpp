@@ -215,6 +215,10 @@ bool wallpaper::vulkan::GenReflect(std::span<const std::vector<uint>> codes,
                     }
                     ref_block.member_map[StripHlslStructPrefix(unif.name)] = bunif;
                 }
+            } else if (b.descriptor_type == SPV_REFLECT_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+                vkbinding.binding         = b.binding;
+                vkbinding.descriptorCount = 1;
+                vkbinding.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             } else if (b.descriptor_type == SPV_REFLECT_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
                        b.descriptor_type == SPV_REFLECT_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
                 vkbinding.binding         = b.binding;
@@ -280,7 +284,8 @@ static std::string DxcErrorText(IDxcResult* result) {
 bool wallpaper::vulkan::PreprocessShaderSourceWithDxc(const std::string& src,
                                                       const ShaderCompOpt& opt,
                                                       std::string& out,
-                                                      std::string_view debug_name) {
+                                                      std::string_view debug_name,
+                                                      std::string* failure_log) {
     CComPtr<IDxcCompiler3> compiler;
     if (! DxcSucceeded(DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)),
                        "create-preprocess-compiler")) {
@@ -322,6 +327,7 @@ bool wallpaper::vulkan::PreprocessShaderSourceWithDxc(const std::string& src,
     HRESULT status = S_OK;
     if (! DxcSucceeded(result->GetStatus(&status), "preprocess-status")) return false;
     if (FAILED(status)) {
+        if (failure_log) *failure_log = errors;
         std::string tmp_name = logToTmpfileWithSha1(src, "%s", src.c_str());
         const auto effective_debug_name = EffectiveDebugName(debug_name);
         LOG_ERROR("dxc-preprocess(%.*s): shader source is at %s",
@@ -339,6 +345,47 @@ bool wallpaper::vulkan::PreprocessShaderSourceWithDxc(const std::string& src,
     }
 
     out.assign(text->GetStringPointer(), text->GetStringLength());
+    return true;
+}
+
+// A fused multiply-add can move a projected UV across a bilinear sampling
+// boundary. Keep separate rounding for fragment sums, differences and
+// projections, even across calls to texture-coordinate helpers. DXC's
+// strict IEEE mode also requires float controls beyond our Vulkan 1.1 target.
+// NoContraction alone is enough here and needs no extra device features.
+static bool PreserveFragmentRounding(std::vector<unsigned int>& words) {
+    constexpr size_t header_words = 5;
+    if (words.size() < header_words || words[0] != SpvMagicNumber) return false;
+    const auto bound = words[3];
+    std::vector<bool> precise(bound);
+    std::vector<unsigned int> annotations;
+    size_t insert_at = 0;
+    for (size_t i = header_words; i < words.size();) {
+        const auto count = words[i] >> SpvWordCountShift;
+        const auto op    = words[i] & SpvOpCodeMask;
+        if (!count || count > words.size() - i) return false;
+        // Decorations precede the first type. DXC has already annotated any
+        // instructions contributing to an explicitly precise value.
+        if (!insert_at && op >= SpvOpTypeVoid && op <= SpvOpTypeForwardPointer) insert_at = i;
+        if (op == SpvOpDecorate && count >= 3 && words[i + 2] == SpvDecorationNoContraction) {
+            if (words[i + 1] >= bound) return false;
+            precise[words[i + 1]] = true;
+        }
+        if (op == SpvOpFAdd || op == SpvOpFSub || op == SpvOpDot) {
+            if (count != 5 || words[i + 2] >= bound) return false;
+            const auto result = words[i + 2];
+            if (!precise[result]) {
+                annotations.push_back((3u << SpvWordCountShift) | SpvOpDecorate);
+                annotations.push_back(result);
+                annotations.push_back(SpvDecorationNoContraction);
+            }
+        }
+        i += count;
+    }
+    if (annotations.empty()) return true;
+    if (!insert_at) return false;
+    words.insert(words.begin() + static_cast<std::ptrdiff_t>(insert_at),
+                 annotations.begin(), annotations.end());
     return true;
 }
 
@@ -453,13 +500,20 @@ static bool CompileShaderUnitWithDxc(const ShaderCompUnit& unit,
     const auto words = byte_size / sizeof(unsigned int);
     spv->spirv.resize(words);
     std::memcpy(spv->spirv.data(), object->GetBufferPointer(), byte_size);
+    if (opt.preserve_fragment_rounding && unit.stage == ShaderType::FRAGMENT &&
+        !PreserveFragmentRounding(spv->spirv)) {
+        LOG_ERROR("cannot preserve fragment rounding in shader '%s'", unit.debug_name.c_str());
+        return false;
+    }
     return true;
 }
 #else
 bool wallpaper::vulkan::PreprocessShaderSourceWithDxc(const std::string& src,
                                                       const ShaderCompOpt& opt,
                                                       std::string& out,
-                                                      std::string_view debug_name) {
+                                                      std::string_view debug_name,
+                                                      std::string* failure_log) {
+    (void)failure_log;
     (void)src;
     (void)opt;
     (void)out;

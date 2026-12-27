@@ -2,6 +2,8 @@
 
 #include "Type.hpp"
 #include "WPCommon.hpp"
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <lz4.h>
 
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <span>
 using namespace wallpaper;
 
@@ -27,6 +30,7 @@ enum class WPTexFlagEnum : uint32_t
     // true for no repeat
     clampUVs = 1,
     sprite   = 2,
+    volume   = 6,
 
     compo1 = 20,
     compo2 = 21,
@@ -40,7 +44,7 @@ namespace
 constexpr std::string_view TEX_HEADER_DIR { "tex-headers01" };
 // Bump when cached sprite-frame UVs or other header fields would be interpreted
 // differently. A version mismatch is a miss; do not rewrite stale records in place.
-constexpr int kTextureHeaderCacheVersion = 6;
+constexpr int kTextureHeaderCacheVersion = 11;
 
 ImageDataPtr AllocatePayload(size_t bytes) {
     return ImageDataPtr(new uint8_t[bytes], std::default_delete<uint8_t[]> {});
@@ -62,9 +66,23 @@ bool IsVideoImageContainer(const ImageHeader& header) {
     return header.isVideoTexture;
 }
 
-bool LooksLikeMp4Payload(const uint8_t* data, size_t size) {
-    if (data == nullptr || size < 12) return false;
-    return std::memcmp(data + 4, "ftyp", 4) == 0;
+bool DetectVideoPayload(ImageHeader& header, const uint8_t* data, size_t size) {
+    if (!data || size < 12 || header.type != ImageType::UNKNOWN) return false;
+    const std::string_view bytes(reinterpret_cast<const char*>(data), size);
+    if (bytes.substr(4, 4) == "ftyp") {
+        header.extraHeader["texb_is_video_mp4"].val = 1;
+    } else if (bytes.starts_with("\x1a\x45\xdf\xa3") &&
+               (bytes.find("\x42\x82\x84webm") != std::string_view::npos ||
+                bytes.find("\x42\x82\x88matroska") != std::string_view::npos)) {
+        // Check the EBML document type as well as the magic. Raw texels
+        // and embedded movies share the same untyped TEX storage.
+        header.extraHeader["texb_is_video_matroska"].val = 1;
+    } else {
+        return false;
+    }
+    header.isVideoTexture = true;
+    header.sample.anisotropic = false;
+    return true;
 }
 
 bool HasEmbeddedImagePayload(const ImageHeader& header) {
@@ -94,24 +112,26 @@ TextureFormat ToTexFormate(int type) {
         return TextureFormat::RGBA8;
     }
 }
-void LoadHeader(fs::IBinaryStream& file, ImageHeader& header) {
+void SetTextureFlags(ImageHeader& header, WPTexFlags flags) {
+    header.isSprite     = flags[WPTexFlagEnum::sprite];
+    header.sample.wrapS = header.sample.wrapT =
+        flags[WPTexFlagEnum::clampUVs] ? TextureWrap::CLAMP_TO_EDGE : TextureWrap::REPEAT;
+    header.sample.minFilter = header.sample.magFilter =
+        flags[WPTexFlagEnum::noInterpolation] ? TextureFilter::NEAREST : TextureFilter::LINEAR;
+    header.sample.anisotropic       = !flags[WPTexFlagEnum::noInterpolation];
+    header.extraHeader["compo1"].val = flags[WPTexFlagEnum::compo1];
+    header.extraHeader["compo2"].val = flags[WPTexFlagEnum::compo2];
+    header.extraHeader["compo3"].val = flags[WPTexFlagEnum::compo3];
+    header.extraHeader["compo4"].val = flags[WPTexFlagEnum::compo4];
+}
+
+bool LoadHeader(fs::IBinaryStream& file, ImageHeader& header, isize end) {
     header.extraHeader["texv"].val = ReadTexVesion(file);
     header.extraHeader["texi"].val = ReadTexVesion(file);
 
     header.format = ToTexFormate(file.ReadInt32());
-    WPTexFlags flags(file.ReadUint32());
-    {
-        header.isSprite     = flags[WPTexFlagEnum::sprite];
-        header.sample.wrapS = header.sample.wrapT =
-            flags[WPTexFlagEnum::clampUVs] ? TextureWrap::CLAMP_TO_EDGE : TextureWrap::REPEAT;
-        header.sample.minFilter = header.sample.magFilter =
-            flags[WPTexFlagEnum::noInterpolation] ? TextureFilter::NEAREST : TextureFilter::LINEAR;
-        header.sample.anisotropic = !flags[WPTexFlagEnum::noInterpolation];
-        header.extraHeader["compo1"].val = flags[WPTexFlagEnum::compo1];
-        header.extraHeader["compo2"].val = flags[WPTexFlagEnum::compo2];
-        header.extraHeader["compo3"].val = flags[WPTexFlagEnum::compo3];
-        header.extraHeader["compo4"].val = flags[WPTexFlagEnum::compo4];
-    }
+    const WPTexFlags flags(file.ReadUint32());
+    SetTextureFlags(header, flags);
 
     /*
         picture:
@@ -133,11 +153,21 @@ void LoadHeader(fs::IBinaryStream& file, ImageHeader& header) {
     header.mapWidth  = file.ReadInt32();
     header.mapHeight = file.ReadInt32();
 
+    if (flags[WPTexFlagEnum::volume]) {
+        // Lookup volumes are stored as consecutive Z slices. Only the
+        // container image is flattened. Keep the sampler's 3D extent.
+        header.depth = file.ReadInt32();
+        if (header.depth < 2 || header.depth > 2048 || header.isSprite ||
+            header.format != TextureFormat::RGBA8)
+            return false;
+    }
+
     file.ReadInt32(); // unknown
 
     header.extraHeader["texb"].val = ReadTexVesion(file);
 
     header.count = file.ReadInt32();
+    if (header.depth > 1 && header.count != 1) return false;
 
     if (header.extraHeader["texb"].val >= 3) {
         header.type = static_cast<ImageType>(file.ReadInt32());
@@ -145,11 +175,31 @@ void LoadHeader(fs::IBinaryStream& file, ImageHeader& header) {
     if (header.extraHeader["texb"].val >= 4) {
         header.extraHeader["texb_reserved"].val = file.ReadInt32();
     }
+    // Each image needs a level count and at least one width, height and byte
+    // count. Check against the entry extent, which may be a slice of a package.
+    return header.extraHeader["texv"].val > 0 && header.extraHeader["texi"].val > 0 &&
+           header.extraHeader["texb"].val > 0 && header.count > 0 &&
+           header.count <= (end - file.Tell()) / 16;
+}
+
+bool ReadSliceCount(fs::IBinaryStream& file, const ImageHeader& header, int level,
+                    int width, int height, int& depth) {
+    depth = 1;
+    if (header.depth == 1) return true;
+    depth = file.ReadInt32();
+    return level >= 0 && level < 31 && width > 0 && height > 0 &&
+           width == std::max(1, header.width >> level) &&
+           height == std::max(1, header.height >> level) &&
+           depth == std::max(1, header.depth >> level) &&
+           int64_t(width) * height <= INT32_MAX / 4 / depth;
 }
 
 void SetHeaderPow2(ImageHeader& header, i32 mip_0_w, i32 mip_0_h) {
     header.mipmap_pow2   = algorism::IsPowOfTwo((u32)mip_0_w) || algorism::IsPowOfTwo((u32)mip_0_h);
-    header.mipmap_larger = mip_0_w * mip_0_h > header.mapWidth * header.mapHeight;
+    // Decoded image payloads fill the entire sampler. Only raw mip data
+    // and atlas frames distinguish storage dimensions from visible content.
+    header.mipmap_larger = (header.isSprite || !HasEmbeddedImagePayload(header)) &&
+        int64_t(mip_0_w) * mip_0_h > int64_t(header.mapWidth) * header.mapHeight;
 }
 
 template<typename T>
@@ -174,13 +224,16 @@ bool ReadString(fs::IBinaryStream& file, std::string& value) {
     return true;
 }
 
-std::string GetTextureHeaderCachePath(std::string_view cache_namespace, std::string_view name) {
+std::string GetTextureHeaderCachePath(std::string_view cache_namespace, std::string_view name,
+                                      std::string_view source) {
     std::string key;
-    key.reserve(cache_namespace.size() + name.size() + 16);
-    key.append("tex-header-v6-compo4\n");
+    key.reserve(cache_namespace.size() + name.size() + source.size() + 32);
+    key.append("tex-header-v11-volume\n");
     key.append(cache_namespace);
     key.push_back('\n');
     key.append(name);
+    key.push_back('\0');
+    key.append(source);
 
     const auto sha = utils::genSha1(std::span<const char>(key.data(), key.size()));
     return std::string("/cache/") + std::string(cache_namespace) + "/" + std::string(TEX_HEADER_DIR) +
@@ -257,6 +310,7 @@ bool LoadCachedImageHeader(ImageHeader& header, uint64_t& file_size, fs::IBinary
 
     if (! ReadPod(file, header.width)) return false;
     if (! ReadPod(file, header.height)) return false;
+    if (!ReadPod(file, header.depth) || header.depth < 1 || header.depth > 2048) return false;
     if (! ReadPod(file, header.mapWidth)) return false;
     if (! ReadPod(file, header.mapHeight)) return false;
     if (! ReadPod(file, header.mipmap_larger)) return false;
@@ -299,6 +353,7 @@ void SaveCachedImageHeader(const ImageHeader& header, uint64_t file_size, fs::IB
 
     WritePod(file, header.width);
     WritePod(file, header.height);
+    WritePod(file, header.depth);
     WritePod(file, header.mapWidth);
     WritePod(file, header.mapHeight);
     WritePod(file, header.mipmap_larger);
@@ -331,8 +386,8 @@ ImageHeader ParseHeaderUncached(const std::shared_ptr<fs::IBinaryStream>& stream
                                 VideoPayload* video = nullptr) {
     auto& file = *stream;
     ImageHeader header;
-    LoadHeader(file, header);
-    if (header.count < 0) return header;
+    const auto end = file.Size();
+    if (!LoadHeader(file, header, end)) return {};
 
     usize image_count = (usize)header.count;
 
@@ -340,10 +395,12 @@ ImageHeader ParseHeaderUncached(const std::shared_ptr<fs::IBinaryStream>& stream
         std::vector<std::vector<float>> imageDatas(image_count);
         for (usize i_image = 0; i_image < image_count; i_image++) {
             int mipmap_count = file.ReadInt32();
+            if (mipmap_count <= 0 || mipmap_count > (end - file.Tell()) / 12) return {};
             if (i_image == 0) header.mipmapCount = mipmap_count;
             for (int32_t i_mipmap = 0; i_mipmap < mipmap_count; i_mipmap++) {
                 int32_t width  = file.ReadInt32();
                 int32_t height = file.ReadInt32();
+                if (width <= 0 || height <= 0) return {};
                 if (i_mipmap == 0) {
                     imageDatas.at(i_image) = { (float)width, (float)height };
                     if (i_image == 0) {
@@ -361,15 +418,14 @@ ImageHeader ParseHeaderUncached(const std::shared_ptr<fs::IBinaryStream>& stream
                     (void)decompressed_size;
                 }
                 long src_size = file.ReadInt32();
-                file.SeekCur(src_size);
+                if (src_size <= 0 || src_size > end - file.Tell() || !file.SeekCur(src_size))
+                    return {};
             }
         }
 
         int32_t texs       = ReadTexVesion(file);
         int32_t framecount = file.ReadInt32();
-        if (texs > 3) {
-            LOG_ERROR("Unkown texs version");
-        }
+        if (texs <= 0 || texs > 3) return {};
         if (texs == 3) {
             i32 width  = file.ReadInt32();
             i32 height = file.ReadInt32();
@@ -377,12 +433,11 @@ ImageHeader ParseHeaderUncached(const std::shared_ptr<fs::IBinaryStream>& stream
             (void)height;
         }
 
+        if (framecount <= 0 || framecount > (end - file.Tell()) / 32) return {};
         for (int32_t i = 0; i < framecount; i++) {
             SpriteFrame sf;
             sf.imageId = file.ReadInt32();
-            if (sf.imageId < 0) {
-                LOG_ERROR("get neg imageid");
-            }
+            if (sf.imageId < 0 || static_cast<usize>(sf.imageId) >= image_count) return {};
             float spriteWidth  = imageDatas.at((usize)sf.imageId)[0];
             float spriteHeight = imageDatas.at((usize)sf.imageId)[1];
 
@@ -416,10 +471,15 @@ ImageHeader ParseHeaderUncached(const std::shared_ptr<fs::IBinaryStream>& stream
         }
     } else {
         i32 mipmap_count = file.ReadInt32();
+        if (mipmap_count <= 0 || mipmap_count > (end - file.Tell()) / 12) return {};
         header.mipmapCount = mipmap_count;
         for (i32 i_mipmap = 0; i_mipmap < mipmap_count; i_mipmap++) {
             i32 width  = file.ReadInt32();
             i32 height = file.ReadInt32();
+            int depth;
+            if (width <= 0 || height <= 0 ||
+                !ReadSliceCount(file, header, i_mipmap, width, height, depth))
+                return {};
             if (i_mipmap == 0) SetHeaderPow2(header, width, height);
 
             bool    LZ4_compressed    = false;
@@ -431,32 +491,38 @@ ImageHeader ParseHeaderUncached(const std::shared_ptr<fs::IBinaryStream>& stream
             (void)decompressed_size;
 
             const i32 src_size = file.ReadInt32();
-            if (src_size <= 0) continue;
+            if (src_size <= 0 || src_size > end - file.Tell()) return {};
 
-            constexpr usize probe_size = 16;
+            if (i_mipmap != 0 || LZ4_compressed || header.type != ImageType::UNKNOWN) {
+                if (!file.SeekCur(src_size)) return {};
+                continue;
+            }
+            constexpr usize probe_size = 128;
             const auto      to_read = static_cast<usize>(std::min<i32>(src_size, probe_size));
             uint8_t         probe[probe_size] {};
             const auto      read = file.Read(probe, to_read);
-            if (i_mipmap == 0 && !LZ4_compressed && header.type == ImageType::UNKNOWN &&
-                LooksLikeMp4Payload(probe, read)) {
-                header.isVideoTexture = true;
-                header.sample.anisotropic = false;
-                header.extraHeader["texb_is_video_mp4"].val = 1;
-                if (video) {
-                    const auto start = file.Tell() - static_cast<idx>(read);
-                    if (width <= 0 || height <= 0 || src_size > file.Size() - start) return header;
-                    video->size = static_cast<uint64_t>(src_size);
-                    video->width = width;
-                    video->height = height;
-                    video->read = [stream, start](uint64_t offset, std::span<uint8_t> bytes) {
-                        const auto pos = start + static_cast<idx>(offset);
-                        return (stream->Tell() == pos || stream->SeekSet(pos)) &&
-                               stream->Read(bytes.data(), bytes.size()) == bytes.size();
-                    };
-                    return header;
-                }
+            if (read != to_read) return {};
+            if (DetectVideoPayload(header, probe, read) && video) {
+                const auto start = file.Tell() - static_cast<idx>(read);
+                video->size = static_cast<uint64_t>(src_size);
+                video->width = width;
+                video->height = height;
+                video->matroska = header.extraHeader.contains("texb_is_video_matroska");
+                // The probe and decoder can hold separate readers for one
+                // package entry. Keep the cursor and each read together.
+                video->read = [stream, start, size = video->size, lock = std::make_shared<std::mutex>()](
+                                  uint64_t offset, std::span<uint8_t> bytes) {
+                    if (offset > size || bytes.size() > size - offset) return false;
+                    if (bytes.empty()) return true;
+                    const std::scoped_lock guard(*lock);
+                    const auto pos = start + static_cast<idx>(offset);
+                    return (stream->Tell() == pos || stream->SeekSet(pos)) &&
+                           stream->Read(bytes.data(), bytes.size()) == bytes.size();
+                };
+                return header;
             }
-            if (src_size > static_cast<i32>(read)) file.SeekCur(src_size - static_cast<i32>(read));
+            if (src_size > static_cast<i32>(read) &&
+                !file.SeekCur(src_size - static_cast<i32>(read))) return {};
         }
     }
     return header;
@@ -468,32 +534,38 @@ VideoPayload WPTexImageParser::OpenVideo(const std::string& name) {
     // Read the offset from the same open file that will supply the stream.
     // Cached texture headers describe the image, not the package layout.
     VideoPayload video;
-    if (auto file = m_vfs->Open("/assets/materials/" + name + ".tex"))
-        ParseHeaderUncached(file, &video);
+    const std::string path = "/assets/materials/" + name + ".tex";
+    if (auto file = m_vfs->Open(path); file && !ParseHeaderUncached(file, &video).count)
+        m_vfs->ReportInvalidFile(path);
     return video;
 }
 
-std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
+std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRead mode) {
     std::string            path    = "/assets/materials/" + name + ".tex";
     std::shared_ptr<Image> img_ptr = std::make_shared<Image>();
     auto&                  img     = *img_ptr;
     img.key                        = name;
-    auto pfile = m_vfs->Open(path);
+    auto pfile = mode == ImageRead::Probe ? m_vfs->TryOpen(path) : m_vfs->Open(path);
     if (! pfile) return nullptr;
     auto& file = *pfile;
-    LoadHeader(file, img.header);
+    const auto invalid = [&]() -> std::shared_ptr<Image> {
+        if (mode == ImageRead::Required) m_vfs->ReportInvalidFile(path);
+        return {};
+    };
+    const auto end = file.Size();
+    if (!LoadHeader(file, img.header, end)) return invalid();
 
     // image
-    i32 _image_count = img.header.count;
-    if (_image_count < 0) return nullptr;
-    usize image_count = (usize)_image_count;
+    const usize image_count = static_cast<usize>(img.header.count);
 
     img.slots.resize(image_count);
     for (usize i_image = 0; i_image < image_count; i_image++) {
         auto& img_slot = img.slots[i_image];
         auto& mipmaps  = img_slot.mipmaps;
 
-        usize mipmap_count = (usize)std::max<i32>(file.ReadInt32(), 0);
+        const i32 levels = file.ReadInt32();
+        if (levels <= 0 || levels > (end - file.Tell()) / 12) return invalid();
+        const auto mipmap_count = static_cast<usize>(levels);
         if (i_image == 0) img.header.mipmapCount = (i32)mipmap_count;
         mipmaps.resize(mipmap_count);
         // load image
@@ -501,6 +573,9 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
             auto& mipmap  = mipmaps.at(i_mipmap);
             mipmap.width  = file.ReadInt32();
             mipmap.height = file.ReadInt32();
+            if (!ReadSliceCount(file, img.header, static_cast<int>(i_mipmap), mipmap.width,
+                                mipmap.height, mipmap.depth))
+                return invalid();
             if (i_mipmap == 0) {
                 img_slot.width  = mipmap.width;
                 img_slot.height = mipmap.height;
@@ -516,14 +591,15 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
             }
 
             i32 src_size = file.ReadInt32();
-            if (src_size <= 0 || mipmap.width <= 0 || mipmap.height <= 0 || decompressed_size < 0)
-                return nullptr;
+            if (src_size <= 0 || src_size > end - file.Tell() ||
+                mipmap.width <= 0 || mipmap.height <= 0 || decompressed_size < 0 ||
+                (LZ4_compressed && !decompressed_size)) return invalid();
 
             // Raw mip levels and embedded video keep the buffer we read or
             // decompress. Only image containers need a separate pixel buffer.
             const auto stored_size = static_cast<size_t>(src_size);
             auto payload = AllocatePayload(stored_size);
-            if (file.Read(payload.get(), stored_size) != stored_size) return nullptr;
+            if (file.Read(payload.get(), stored_size) != stored_size) return invalid();
             if (LZ4_compressed) {
                 auto decoded = AllocatePayload(static_cast<size_t>(decompressed_size));
                 const int written = LZ4_decompress_safe(
@@ -531,28 +607,35 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
                     reinterpret_cast<char*>(decoded.get()), src_size, decompressed_size);
                 if (written != decompressed_size) {
                     LOG_ERROR("lz4 decompress failed");
-                    return nullptr;
+                    return invalid();
                 }
                 payload = std::move(decoded);
                 src_size = decompressed_size;
             }
-            if (i_image == 0 && i_mipmap == 0 && img.header.type == ImageType::UNKNOWN &&
-                LooksLikeMp4Payload(payload.get(), static_cast<size_t>(src_size))) {
-                img.header.isVideoTexture = true;
-                img.header.sample.anisotropic = false;
-                img.header.extraHeader["texb_is_video_mp4"].val = 1;
+            if (i_image == 0 && i_mipmap == 0) {
+                DetectVideoPayload(img.header, payload.get(), std::min<size_t>(src_size, 128));
             }
             if (!HasEmbeddedImagePayload(img.header)) {
+                if (img.header.depth > 1 &&
+                    src_size != mipmap.width * mipmap.height * mipmap.depth * 4)
+                    return invalid();
                 mipmap.data = std::move(payload);
                 mipmap.size = src_size;
                 continue;
             }
 
-            if (!DecodeImageContainerBytes(payload.get(), src_size, mipmap.width, mipmap.height,
-                                           mipmap.data)) {
-                return nullptr;
+            int decoded_width, decoded_height;
+            if (!DecodeImageContainerBytes(payload.get(), src_size, decoded_width, decoded_height,
+                                           mipmap.data))
+                return invalid();
+            if (img.header.depth > 1) {
+                if (decoded_width != mipmap.width || decoded_height != mipmap.height * mipmap.depth)
+                    return invalid();
+            } else {
+                mipmap.width  = decoded_width;
+                mipmap.height = decoded_height;
             }
-            mipmap.size = static_cast<isize>(mipmap.width) * mipmap.height * 4;
+            mipmap.size = static_cast<isize>(decoded_width) * decoded_height * 4;
             img.header.format = TextureFormat::RGBA8;
             if (i_mipmap == 0) {
                 img_slot.width = mipmap.width;
@@ -564,15 +647,22 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name) {
     return img_ptr;
 }
 
-ImageHeader WPTexImageParser::ParseHeader(const std::string& name) {
+ImageHeader WPTexImageParser::ParseHeader(const std::string& name, ImageRead mode) {
     std::string path  = "/assets/materials/" + name + ".tex";
-    auto        pfile = m_vfs->Open(path);
+    auto pfile = mode == ImageRead::Probe ? m_vfs->TryOpen(path) : m_vfs->Open(path);
     if (! pfile) return {};
     auto& file = *pfile;
 
+    const auto read = [&] {
+        auto header = ParseHeaderUncached(pfile);
+        if (!header.count && mode == ImageRead::Required) m_vfs->ReportInvalidFile(path);
+        return header;
+    };
     const auto file_size = static_cast<uint64_t>(file.Usize());
     if (m_vfs->IsMounted("cache") && ! m_cache_namespace.empty()) {
-        const auto cache_path = GetTextureHeaderCachePath(m_cache_namespace, name);
+        const auto source = file.CacheIdentity();
+        if (source.empty()) return read();
+        const auto cache_path = GetTextureHeaderCachePath(m_cache_namespace, name, source);
         if (m_vfs->Contains(cache_path)) {
             ImageHeader cached_header;
             uint64_t    cached_size { 0 };
@@ -583,12 +673,13 @@ ImageHeader WPTexImageParser::ParseHeader(const std::string& name) {
             }
         }
 
-        auto header = ParseHeaderUncached(pfile);
+        auto header = read();
+        if (!header.count) return header;
         if (auto cache_file = m_vfs->OpenW(cache_path); cache_file) {
             SaveCachedImageHeader(header, file_size, *cache_file);
         }
         return header;
     }
 
-    return ParseHeaderUncached(pfile);
+    return read();
 }

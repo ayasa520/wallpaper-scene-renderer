@@ -2,6 +2,7 @@
 
 #include <unordered_map>
 #include "Fs/Fs.h"
+#include "Fs/CBinaryStream.h"
 
 namespace wallpaper
 {
@@ -30,7 +31,7 @@ private:
 
     void AddEntry(const std::string& path, idx offset, idx length);
 
-    std::string m_pkgPath;
+    std::shared_ptr<CBinaryStream<IBinaryStream>> m_package;
     // Keyed by the case-folded entry path (see PkgLookupKey); PkgFile::path keeps the authored name.
     std::unordered_map<std::string, PkgFile> m_files;
 };

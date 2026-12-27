@@ -1,0 +1,5 @@
+scene_program(shadowcaster shadows/mesh.vert shadows/mesh.frag)
+scene_program(shadowcasterbillboard4 shadows/billboard.vert shadows/billboard.frag)
+scene_program(shadowcasterfoliage4 shadows/foliage.vert shadows/foliage.frag)
+scene_program(shadowcasterfur4 shadows/depth.vert shadows/depth.frag)
+scene_program(shadowcasterpuppet shadows/puppet.vert shadows/puppet.frag)

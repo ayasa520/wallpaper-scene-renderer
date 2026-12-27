@@ -99,6 +99,8 @@ public:
     void NotifyAnimationLayersAdvanced(SceneNode* node);
 
 private:
+    void RefreshCursorHover(bool send_move);
+
     Scene*  m_scene { nullptr };
     Opaque* m_impl { nullptr };
 };

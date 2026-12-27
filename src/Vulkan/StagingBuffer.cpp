@@ -256,8 +256,9 @@ bool StagingBuffer::recordUpload(vvk::CommandBuffer& cmd) {
     // index and vertex fetch, and to each shader stage reading a uniform.
     VkPipelineStageFlags readers = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
     VkAccessFlags access = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
-    if (m_usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) {
-        access |= VK_ACCESS_UNIFORM_READ_BIT;
+    if (m_usage & (VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        if (m_usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) access |= VK_ACCESS_UNIFORM_READ_BIT;
+        if (m_usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) access |= VK_ACCESS_SHADER_READ_BIT;
         readers |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         if (m_device.features().geometryShader) readers |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
     }
