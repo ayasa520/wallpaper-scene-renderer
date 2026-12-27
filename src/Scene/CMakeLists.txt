@@ -57,7 +57,7 @@ if(BUILD_TESTING)
   add_test(NAME library_texture COMMAND library_texture_test)
 
   add_executable(package_assets_test tests/package_assets_test.cpp)
-  target_link_libraries(package_assets_test PRIVATE wescene-renderer wpFs)
+  target_link_libraries(package_assets_test PRIVATE wescene-renderer wpFs wpAudio)
   target_include_directories(package_assets_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
   add_test(NAME package_assets COMMAND package_assets_test)
 

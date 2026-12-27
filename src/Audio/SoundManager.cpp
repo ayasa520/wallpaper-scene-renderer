@@ -5,6 +5,7 @@
 #include "Utils/Logging.h"
 
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <unordered_map>
 
@@ -116,22 +117,44 @@ private:
 
 struct BStreamWrapper {
     std::shared_ptr<wallpaper::fs::IBinaryStream> stream;
-    size_t                                        Read(void* pBufferOut, size_t bytesToRead) {
+    idx audio_end { -1 };
+
+    bool ExcludeId3v1Trailer() {
+        constexpr idx tag_size = 128;
+        if (!stream || stream->Size() <= tag_size || !stream->SeekEnd(-tag_size)) return false;
+        std::array<char, 3> marker {};
+        const bool tagged = stream->Read(marker.data(), marker.size()) == marker.size() &&
+                            marker == std::array<char, 3> { 'T', 'A', 'G' };
+        if (!stream->Rewind() || !tagged) return false;
+        audio_end = stream->Size() - tag_size;
+        return true;
+    }
+
+    size_t Read(void* pBufferOut, size_t bytesToRead) {
         if (! stream) return 0;
-        size_t reads = stream->Read(pBufferOut, bytesToRead);
-        // LOG_INFO("r:%u, %u",bytesToRead, reads);
-        return reads;
+        if (audio_end >= 0) {
+            const auto pos = stream->Tell();
+            if (pos < 0 || pos >= audio_end) return 0;
+            bytesToRead = std::min(bytesToRead, static_cast<size_t>(audio_end - pos));
+        }
+        return stream->Read(pBufferOut, bytesToRead);
     }
     bool Seek(idx offset, ma_seek_origin origin) {
         if (! stream) return false;
-        bool result { false };
-        switch (origin) {
-        case ma_seek_origin_start: result = stream->SeekSet(offset); break;
-        case ma_seek_origin_current: result = stream->SeekCur(offset); break;
-        case ma_seek_origin_end: result = stream->SeekEnd(offset); break;
+        // Keep all seek origins consistent with the shortened stream, including on replay.
+        if (audio_end >= 0) {
+            const idx base = origin == ma_seek_origin_end ? audio_end :
+                             origin == ma_seek_origin_current ? stream->Tell() : 0;
+            if (base < 0 || base > audio_end || offset < -base || offset > audio_end - base)
+                return false;
+            return stream->SeekSet(base + offset);
         }
-        // LOG_INFO("s:%u, %d",offset, result);
-        return result;
+        switch (origin) {
+        case ma_seek_origin_start: return stream->SeekSet(offset);
+        case ma_seek_origin_current: return stream->SeekCur(offset);
+        case ma_seek_origin_end: return stream->SeekEnd(offset);
+        }
+        return false;
     }
 };
 

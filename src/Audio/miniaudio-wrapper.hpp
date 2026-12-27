@@ -42,26 +42,27 @@ struct DeviceDesc {
     static const ma_format format { ma_format_f32 };
 };
 
+// The decoder keeps this object's address for its read and seek callbacks.
 template<typename TStream>
-class Decoder : NoCopy {
+class Decoder : NoCopy, NoMove {
 public:
     Decoder(TStream&& s): m_stream(std::move(s)) {}
-    ~Decoder() { ma_decoder_uninit(&m_decoder); }
-    Decoder(Decoder&& o) noexcept
-        : m_decoder(std::exchange(o.m_decoder, ma_decoder()), m_stream(std::move(m_stream))) {}
-    Decoder& operator=(Decoder&& o) noexcept {
-        m_decoder = std::exchange(o.m_decoder, ma_decoder());
-        m_stream  = std::move(m_stream);
-        return *this;
+    ~Decoder() {
+        if (m_inited) ma_decoder_uninit(&m_decoder);
     }
-
     bool Init(const DeviceDesc& d) {
         ma_decoder_config config =
             ma_decoder_config_init(DeviceDesc::format, d.phyChannels, d.sampleRate);
         ma_result result = ma_decoder_init(Read, Seek, this, &config, &m_decoder);
-        m_inited         = result == MA_SUCCESS;
+        // A short MP3 can reach an ID3v1 tag while the decoder is still checking
+        // consecutive frame headers. Retry only failed probes, and only as MP3.
+        if (result != MA_SUCCESS && m_stream.ExcludeId3v1Trailer()) {
+            config.encodingFormat = ma_encoding_format_mp3;
+            result = ma_decoder_init(Read, Seek, this, &config, &m_decoder);
+        }
+        m_inited = result == MA_SUCCESS;
         if (! m_inited) {
-            LOG_ERROR("init decoder failed");
+            LOG_ERROR("init decoder failed: %s", ma_result_description(result));
         }
         return m_inited;
     }

@@ -1,11 +1,15 @@
 #include "WPPkgFs.hpp"
+#include "Audio/SoundManager.h"
 #include "Fs/CBinaryStream.h"
+#include "Fs/MemBinaryStream.h"
 
 #include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <utility>
+#include <vector>
 
 using namespace wallpaper;
 namespace path = std::filesystem;
@@ -51,6 +55,30 @@ void check_stream(std::shared_ptr<fs::IBinaryStream> stream, char expected) {
     }
 }
 
+void check_short_mp3(bool tagged) {
+    // Four silent MPEG-1 Layer III frames at 128 kbps and 48 kHz. The decoder
+    // sees the end of this clip before it can complete its normal sync probe.
+    std::vector<uint8_t> bytes;
+    for (int i = 0; i < 4; ++i) {
+        bytes.insert(bytes.end(), { 0xff, 0xfb, 0x94, 0x00 });
+        bytes.resize(bytes.size() + 380);
+    }
+    if (tagged) {
+        bytes.insert(bytes.end(), { 'T', 'A', 'G' });
+        bytes.resize(bytes.size() + 125);
+    }
+    auto stream = std::make_shared<fs::MemBinaryStream>(std::move(bytes));
+    auto sound  = audio::CreateSoundStream(stream, { 2, 48000 });
+    check(sound != nullptr, "cannot decode short MP3");
+    std::array<float, 1024> samples {};
+    for (int play = 0; play < 2; ++play) {
+        for (int i = 0; i < 9; ++i)
+            check(sound->NextPcmData(samples.data(), 512) == 512, "short MP3 lost samples");
+        check(sound->NextPcmData(samples.data(), 512) == 0, "short MP3 overran its end");
+        sound->Reset();
+    }
+}
+
 void check_cache_publication(const path::path& target) {
     auto key = target.string();
     auto initial = fs::CreateAtomicBinaryStreamW(key);
@@ -74,6 +102,8 @@ void check_cache_publication(const path::path& target) {
 } // namespace
 
 int main() {
+    check_short_mp3(false);
+    check_short_mp3(true);
     // Keep all generated data in the native test's build directory.
     const auto root = path::absolute("package-assets");
     path::create_directories(root);
