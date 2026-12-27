@@ -3,6 +3,7 @@
 #include <array>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 
@@ -116,6 +117,7 @@ bool RasterizeTextPrimitiveLayout(fs::VFS&                 vfs,
                                   double                   render_scale,
                                   TextRasterLayoutResult*  out_image,
                                   std::string*             out_error = nullptr);
+bool IsSupportedFontAssetPath(std::string_view path);
 bool CanDeferExternalFont(fs::VFS& vfs, const std::string& font);
 bool EnsureTextLayerLayout(Scene& scene, int32_t layer_id);
 void ResolveVisibleTextLayouts(Scene& scene);

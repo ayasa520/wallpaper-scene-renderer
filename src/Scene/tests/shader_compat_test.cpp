@@ -1,4 +1,5 @@
 #include "WPShaderParser.hpp"
+#include "WPTextLayer.hpp"
 #include "Fs/CBinaryStream.h"
 #include "Fs/MemBinaryStream.h"
 #include "Fs/VFS.h"
@@ -921,6 +922,23 @@ void test_builtin_volumes() {
     }
 }
 
+void test_font_asset_lookup() {
+    fs::VFS vfs;
+    auto library = std::make_unique<TestHeaders>();
+    library->headers["/fonts/library.otc"] = "shared";
+    check(vfs.Mount("/assets", std::move(library), "assets"), "cannot mount library fonts");
+    auto project = std::make_unique<TestHeaders>();
+    project->headers["/fonts/local.ttc"] = "project";
+    check(vfs.Mount("/assets", std::move(project)), "cannot mount project fonts");
+    for (auto path : { "fonts/local.ttc", "fonts/library.otc" })
+        check(IsSupportedFontAssetPath(path) && !CanDeferExternalFont(vfs, path),
+              "font collection not found through the scene VFS");
+    for (auto path : { "fonts/missing.TtC", "fonts/missing.OTC", "fonts/a.ttf", "fonts/b.otf" })
+        check(CanDeferExternalFont(vfs, path), "missing font treated as a system family");
+    check(!IsSupportedFontAssetPath("systemfont_arial") && !IsSupportedFontAssetPath("fonts/a.ttc.bak"),
+          "non-font request treated as a font file");
+}
+
 void test_builtin_include_precedence() {
     fs::VFS vfs;
     auto shared = std::make_unique<TestHeaders>();
@@ -1427,6 +1445,7 @@ int main(int argc, char** argv) {
     test_builtin_models();
     test_builtin_particles();
     test_builtin_volumes();
+    test_font_asset_lookup();
     test_builtin_include_precedence();
     test_scoped_includes();
     test_effect_programs(argc == 2 ? argv[1] : nullptr);

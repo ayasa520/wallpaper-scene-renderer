@@ -47,7 +47,7 @@ if(BUILD_TESTING)
   add_test(NAME puppet_playback COMMAND puppet_playback_test)
 
   add_executable(shader_compat_test tests/shader_compat_test.cpp)
-  target_link_libraries(shader_compat_test PRIVATE ${LIB_NAME} wescene-renderer wpFs wpVulkan wpParticle)
+  target_link_libraries(shader_compat_test PRIVATE wescene-renderer ${LIB_NAME} wescene-renderer wpFs wpVulkan wpParticle)
   target_include_directories(shader_compat_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
   add_test(NAME shader_compat COMMAND shader_compat_test)
 

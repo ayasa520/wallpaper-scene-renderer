@@ -21,6 +21,7 @@
 
 #include <cairo/cairo.h>
 #include <fontconfig/fontconfig.h>
+#include <glib.h>
 #include <pango/pangocairo.h>
 #include <pango/pangofc-font.h>
 #include <pango/pangofc-fontmap.h>
@@ -181,12 +182,6 @@ std::string LowercaseAscii(std::string value) {
     return value;
 }
 
-bool IsSupportedFontAssetPath(std::string_view path) {
-    const auto extension =
-        LowercaseAscii(std::filesystem::path(std::string(path)).extension().string());
-    return extension == ".ttf" || extension == ".otf";
-}
-
 struct AssetFontCacheEntry {
     std::string request_path;
     std::string asset_path;
@@ -266,27 +261,22 @@ bool WriteAssetFontTempFile(const AssetFontCacheEntry& entry, std::string_view b
     }
 
     if (should_write) {
-        std::ofstream out(entry.temp_font_path, std::ios::binary | std::ios::trunc);
-        if (! out) {
-            LOG_ERROR("failed to open text font temp file: request=%s asset=%s temp=%s",
+        // Separate workers can request the same font on a cold start. Publish
+        // the complete file by rename so a concurrent reader or an active
+        // Fontconfig mapping never observes a truncated collection.
+        g_autoptr(GError) error = nullptr;
+        if (!g_file_set_contents_full(entry.temp_font_path.c_str(), bytes.data(),
+                                      static_cast<gssize>(bytes.size()),
+                                      G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error)) {
+            LOG_ERROR("failed to publish text font: request=%s asset=%s bytes=%zu error=%s",
                       entry.request_path.c_str(),
                       entry.asset_path.c_str(),
-                      entry.temp_font_path.c_str());
-            return false;
-        }
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        out.close();
-        if (! out) {
-            LOG_ERROR("failed to write text font temp file: request=%s asset=%s temp=%s bytes=%zu",
-                      entry.request_path.c_str(),
-                      entry.asset_path.c_str(),
-                      entry.temp_font_path.c_str(),
-                      entry.byte_count);
+                      bytes.size(),
+                      error->message);
             return false;
         }
     }
 
-    ec.clear();
     const auto temp_size = std::filesystem::file_size(entry.temp_font_path, ec);
     if (ec || temp_size != entry.byte_count) {
         LOG_ERROR("text font temp file validation failed: request=%s asset=%s temp=%s expected=%zu",
@@ -3106,6 +3096,13 @@ bool ApplyTextLayerObjectTransform(TextLayerRuntimeState& state,
 }
 
 } // namespace
+
+bool wallpaper::IsSupportedFontAssetPath(std::string_view path) {
+    // Collections use the same VFS and per-file Fontconfig map as individual faces.
+    // Treating a collection path as a family name would silently select a system font.
+    const auto extension = LowercaseAscii(std::filesystem::path(path).extension().string());
+    return extension == ".ttf" || extension == ".otf" || extension == ".ttc" || extension == ".otc";
+}
 
 bool wallpaper::CanDeferExternalFont(fs::VFS& vfs, const std::string& font) {
     if (!IsSupportedFontAssetPath(font)) return false;

@@ -1723,7 +1723,7 @@ std::optional<nlohmann::json> MaterializeAssetHandleConfig(const Scene*         
     }
 
     nlohmann::json config = nlohmann::json::object();
-    if (file.ends_with(".ttf") || file.ends_with(".otf")) {
+    if (IsSupportedFontAssetPath(file)) {
         LOG_ERROR("dynamic text layers backed by font assets are not supported yet: %s",
                   file.c_str());
         return std::nullopt;
