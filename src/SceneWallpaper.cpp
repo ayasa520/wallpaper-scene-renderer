@@ -240,9 +240,9 @@ public:
     virtual ~MainHandler();
 
     bool init();
+    void stopWorkers();
     auto renderHandler() const { return m_render_handler; }
     bool inited() const { return m_inited; }
-    bool shuttingDown() const { return m_shutting_down.load(); }
 
 public:
     void onMessageReceived(const std::shared_ptr<looper::Message>& msg) override {
@@ -321,7 +321,6 @@ private:
     std::shared_ptr<looper::Looper> m_main_loop;
     std::shared_ptr<looper::Looper> m_render_loop;
     std::shared_ptr<RenderHandler>  m_render_handler;
-    std::atomic<bool>               m_shutting_down { false };
 };
 // for macro
 using impl_MainHandler = MainHandler;
@@ -983,7 +982,12 @@ private:
 } // namespace wallpaper
 
 SceneWallpaper::SceneWallpaper(): m_main_handler(std::make_shared<MainHandler>()) {}
-SceneWallpaper::~SceneWallpaper() = default;
+SceneWallpaper::~SceneWallpaper() {
+    // Message delivery temporarily owns its handler. Join while the scene still
+    // holds the main handler so the last dispatch cannot take over GPU teardown
+    // after the host has returned from shutdown.
+    m_main_handler->stopWorkers();
+}
 
 bool SceneWallpaper::inited() const { return m_main_handler->inited(); }
 
@@ -1662,27 +1666,20 @@ MainHandler::MainHandler()
       m_render_loop(std::make_shared<looper::Looper>()),
       m_render_handler(std::make_shared<RenderHandler>(*this)) {}
 
+void MainHandler::stopWorkers() {
+    m_main_loop->stop();
+    m_render_loop->stop();
+    // A play command already running on the render looper can restart the timer.
+    // Stop it after that dispatch finishes, before releasing either handler.
+    m_render_handler->frame_timer.Stop();
+
+    if (id() != looper::Handler::INVALID_HANDLER_ID)
+        m_main_loop->unregisterHandler(id());
+    if (m_render_handler->id() != looper::Handler::INVALID_HANDLER_ID)
+        m_render_loop->unregisterHandler(m_render_handler->id());
+}
+
 MainHandler::~MainHandler() {
-    m_shutting_down.store(true);
-
-    if (m_render_handler) {
-        m_render_handler->frame_timer.Stop();
-    }
-
-    if (m_render_loop) {
-        if (m_render_handler && m_render_handler->id() != looper::Handler::INVALID_HANDLER_ID) {
-            m_render_loop->unregisterHandler(m_render_handler->id());
-        }
-        m_render_loop->stop();
-    }
-
-    if (m_main_loop) {
-        if (id() != looper::Handler::INVALID_HANDLER_ID) {
-            m_main_loop->unregisterHandler(id());
-        }
-        m_main_loop->stop();
-    }
-
     m_media_state.reset();
     m_audio_samples.reset();
     m_user_properties.clear();

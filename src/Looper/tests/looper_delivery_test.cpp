@@ -29,6 +29,12 @@ struct Receiver : Handler {
 
 int main() {
     auto loop = std::make_shared<Looper>();
+    // Shutdown may arrive before the newly created worker gets any CPU time.
+    // Every stop must leave the same looper ready for another start.
+    for (int i = 0; i < 32; ++i) {
+        if (loop->start() != status_t::OK) return 1;
+        loop->stop();
+    }
     auto a = std::make_shared<Receiver>();
     auto b = std::make_shared<Receiver>();
     loop->registerHandler(a);

@@ -39,34 +39,24 @@ bool Looper::loop() {
 status_t Looper::start() {
     Lock lock(m_mutex);
     if (m_running) return status_t::INVALID_OPERATION;
-    // using weak_ptr to allow looper deleted at looper->loop() end
-    std::weak_ptr<Looper> wlooper = shared_from_this();
-    m_thread                      = std::thread(
-        [](std::weak_ptr<Looper> wlooper) {
-            Looper* looper = nullptr;
-            {
-                looper = wlooper.lock().get();
-                LOG_INFO("%s looper started", looper->name().data());
-                looper->m_running = true;
-            }
-            std::string name { looper->name() };
-            // expired is safe here
-            // 1. looper deleted at another thread, will join this, expired() allways true
-            // 2. looper deleted at this thread, only in loop(), expired() reliable
-            while (! wlooper.expired() && looper->m_running && looper->loop()) {
-            }
-            LOG_INFO("%s looper stopped", name.c_str());
-        },
-        wlooper);
+    // Destruction on another thread joins this worker. A handler can also release
+    // the last owner during dispatch, so check its lifetime before the next loop.
+    m_thread = std::thread([this, owner = weak_from_this(), name = m_name]() {
+        LOG_INFO("%s looper started", name.c_str());
+        while (!owner.expired() && loop()) {}
+        LOG_INFO("%s looper stopped", name.c_str());
+    });
+    // Both loop() and stop() acquire this mutex. Publish the thread and its
+    // running state together even if shutdown precedes the first dispatch.
+    m_running = true;
     return status_t::OK;
 }
 
 void Looper::stop() {
-    if (! m_running) return;
-
     std::thread thd;
     {
         Lock lock(m_mutex);
+        if (!m_running) return;
         m_thread.swap(thd);
         m_running = false;
         m_condition.notify_one();

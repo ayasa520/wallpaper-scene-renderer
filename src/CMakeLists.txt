@@ -112,3 +112,10 @@ target_compile_options(${PROJECT_NAME}
                                ${FONTCONFIG_CFLAGS_OTHER}
                                ${FREETYPE2_CFLAGS_OTHER})
 set_property(TARGET ${PROJECT_NAME} PROPERTY POSITION_INDEPENDENT_CODE ON)
+
+if(BUILD_TESTING)
+  add_executable(scene_shutdown_test tests/scene_shutdown_test.cpp)
+  target_link_libraries(scene_shutdown_test PRIVATE ${PROJECT_NAME} wpVulkanRender)
+  add_test(NAME scene_shutdown COMMAND scene_shutdown_test)
+  set_tests_properties(scene_shutdown PROPERTIES TIMEOUT 15)
+endif()
