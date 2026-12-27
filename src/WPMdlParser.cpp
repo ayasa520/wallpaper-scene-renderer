@@ -225,7 +225,7 @@ struct StaticMdlHeader {
     }
 };
 
-constexpr std::array<StaticMdlFormat, 5> kStaticMdlFormats {{
+constexpr std::array<StaticMdlFormat, 6> kStaticMdlFormats {{
     { 4,
       StaticHeaderFieldRole::MaterialPathCount,
       StaticHeaderFieldRole::GeometryChunkCount,
@@ -247,6 +247,11 @@ constexpr std::array<StaticMdlFormat, 5> kStaticMdlFormats {{
       StaticMaterialPathLayout::InterleavedPerChunk,
       StaticChunkLayout::PerChunkVertexFlag },
     { 23,
+      StaticHeaderFieldRole::MaterialPathCount,
+      StaticHeaderFieldRole::GeometryChunkCount,
+      StaticMaterialPathLayout::InterleavedPerChunk,
+      StaticChunkLayout::Version23Chunk },
+    { 26,
       StaticHeaderFieldRole::MaterialPathCount,
       StaticHeaderFieldRole::GeometryChunkCount,
       StaticMaterialPathLayout::InterleavedPerChunk,
