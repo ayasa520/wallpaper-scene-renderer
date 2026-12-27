@@ -3035,14 +3035,16 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
     auto&     mesh   = *spMesh;
     const bool source_mapping_pending = IsImageLayerCompositeTex(primary_source_texture) &&
         !context.scene->renderTargets.contains(primary_source_texture);
+    const auto card_inset = wpimgobj.solidlayer ? ImageCardInset::None
+                          : wpimgobj.nopadding  ? ImageCardInset::OutputOnly
+                                                : ImageCardInset::DirectAndOutput;
     ImageCardMapping mapping;
 
     {
         if (primary_source_texture == SpecTex_Default && !wpimgobj.config.passthrough &&
             !wpimgobj.fullscreen && !wpimgobj.config.billboard) {
             const auto size = OutputFramebufferEffectTargetSize(context);
-            mapping = ResolveImageCardMapping(size[0], size[1], size[0], size[1],
-                                              wpimgobj.nopadding);
+            mapping = ResolveImageCardMapping(size[0], size[1], size[0], size[1], card_inset);
         } else if (!wpimgobj.config.billboard && !source_mapping_pending &&
             exists(material.customShader.constValues, WE_GLTEX_RESOLUTION_NAMES[0])) {
             const auto& r = material.customShader.constValues.at(WE_GLTEX_RESOLUTION_NAMES[0]);
@@ -3073,12 +3075,12 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
                              padded_map_rate[1]);
                 }
             } else {
-                mapping = ResolveImageCardMapping(r[0], r[1], r[2], r[3], wpimgobj.nopadding);
+                mapping = ResolveImageCardMapping(r[0], r[1], r[2], r[3], card_inset);
             }
         } else if (!wpimgobj.config.billboard && primary_source_texture.empty() &&
                    !wpimgobj.config.passthrough && !wpimgobj.fullscreen) {
             mapping = ResolveImageCardMapping(wpimgobj.size[0], wpimgobj.size[1],
-                                              wpimgobj.size[0], wpimgobj.size[1], wpimgobj.nopadding);
+                                              wpimgobj.size[0], wpimgobj.size[1], card_inset);
         }
         const auto& card_uvs = mapping.direct;
 
@@ -3165,7 +3167,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
             .crop_card_uvs = !wpimgobj.config.billboard &&
                 (hasEffect || (!hasAnimatedPuppetMesh && !hasStaticImageMesh)),
             .generated_output_card = hasEffect && !hasAnimatedPuppetMesh && !hasStaticImageMesh,
-            .no_padding = wpimgobj.nopadding,
+            .inset = card_inset,
         }, std::move(source_metadata), mapping));
     RegisterUserShaderValueBindings(
         context, wpimgobj.material, shaderInfo, spImgNode.get(), wpimgobj.id, wpimgobj.name);

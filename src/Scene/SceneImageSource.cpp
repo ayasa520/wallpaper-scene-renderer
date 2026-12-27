@@ -25,11 +25,11 @@ SceneImageSource::SceneImageSource(SceneObject& owner, std::shared_ptr<SceneNode
 
 SceneImageSource::~SceneImageSource() = default;
 
-ImageCardMapping SceneImageSource::Metadata::CardMapping(bool no_padding) const {
+ImageCardMapping SceneImageSource::Metadata::CardMapping(ImageCardInset inset) const {
     if (sprite) return {};
     return ResolveImageCardMapping(padded ? static_cast<float>(allocation_size[0]) : content_size[0],
                                    padded ? static_cast<float>(allocation_size[1]) : content_size[1],
-                                   content_size[0], content_size[1], no_padding);
+                                   content_size[0], content_size[1], inset);
 }
 
 void SceneImageSource::SetSourceCoordinates(const std::array<float, 8>& coordinates) {
@@ -49,7 +49,7 @@ void SceneImageSource::SelectPrivateDraw(bool enabled) {
 
 void SceneImageSource::UpdateMapping(const Metadata& metadata) {
     if (!m_policy.crop_card_uvs) return;
-    const auto next = metadata.CardMapping(m_policy.no_padding);
+    const auto next = metadata.CardMapping(m_policy.inset);
     const auto& current_uvs = m_private_draw ? m_mapping.source : m_mapping.direct;
     const auto& next_uvs = m_private_draw ? next.source : next.direct;
     if (current_uvs != next_uvs) SetSourceCoordinates(next_uvs);

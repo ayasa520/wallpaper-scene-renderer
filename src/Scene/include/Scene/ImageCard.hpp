@@ -39,17 +39,21 @@ struct ImageCardMapping {
     std::array<float, 8> output = ImageCardTexCoords();
 };
 
+enum class ImageCardInset { None, OutputOnly, DirectAndOutput };
+
 // A private source removes allocation padding at texel centers. Applying the
 // display inset there would filter the source twice and soften magnified
 // images even for an identity effect. The final pass covers the whole private
-// target, but measures its edge inset in the original texture's pixels.
+// target. Solid layers can use that space as procedural coordinates, so they
+// retain the content crop but never shrink the domain at either display step.
 inline ImageCardMapping ResolveImageCardMapping(float width, float height,
                                                 float contentWidth, float contentHeight,
-                                                bool noPadding) {
+                                                ImageCardInset inset) {
     return {
-        .direct = ImageCardTexCoords(width, height, contentWidth, contentHeight, !noPadding),
+        .direct = ImageCardTexCoords(width, height, contentWidth, contentHeight,
+                                     inset == ImageCardInset::DirectAndOutput),
         .source = ImageCardTexCoords(width, height, contentWidth, contentHeight),
-        .output = ImageCardTexCoords(width, height, width, height, true),
+        .output = ImageCardTexCoords(width, height, width, height, inset != ImageCardInset::None),
     };
 }
 

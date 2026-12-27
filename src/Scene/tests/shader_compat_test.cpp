@@ -133,15 +133,23 @@ void test_builtin_images() {
     check(ImageCardTexCoords(256, 128, 192, 64) ==
               std::array<float, 8>{ 0, 0, 0.75, 0, 0, 0.5, 0.75, 0.5 },
           "the source card must sample its entire visible area");
-    const auto padded = ResolveImageCardMapping(256, 128, 192, 64, false);
+    const auto padded = ResolveImageCardMapping(256, 128, 192, 64, ImageCardInset::DirectAndOutput);
     check(padded.direct == imported &&
               padded.source == ImageCardTexCoords(256, 128, 192, 64) &&
               padded.output == ImageCardTexCoords(256, 128, 256, 128, true),
           "apply the inset only when publishing and measure it in allocation pixels");
-    const auto unpadded = ResolveImageCardMapping(256, 128, 192, 64, true);
+    const auto unpadded = ResolveImageCardMapping(256, 128, 192, 64, ImageCardInset::OutputOnly);
     check(unpadded.direct == padded.source && unpadded.source == padded.source &&
               unpadded.output == padded.output,
           "nopadding suppresses the direct inset without exposing unused texels");
+    const auto solid = ResolveImageCardMapping(10, 10, 10, 10, ImageCardInset::None);
+    check(solid.direct == ImageCardTexCoords() && solid.source == solid.direct &&
+              solid.output == solid.direct,
+          "a solid layer must preserve the full procedural domain through effects");
+    const auto textured_solid = ResolveImageCardMapping(256, 128, 192, 64, ImageCardInset::None);
+    check(textured_solid.direct == padded.source && textured_solid.source == padded.source &&
+              textured_solid.output == ImageCardTexCoords(),
+          "a solid layer must still exclude allocation padding from its source");
     fs::VFS vfs;
     wpscene::WPMaterial material;
     material.textures = { "diffuse" };

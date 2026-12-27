@@ -30,7 +30,7 @@ public:
         TextureSample sample {};
         bool sprite { false };
         bool padded { false };
-        ImageCardMapping CardMapping(bool no_padding) const;
+        ImageCardMapping CardMapping(ImageCardInset inset) const;
         bool operator==(const Metadata&) const = default;
     };
 
@@ -39,7 +39,7 @@ public:
         bool autosize;
         bool crop_card_uvs;
         bool generated_output_card;
-        bool no_padding;
+        ImageCardInset inset;
     };
 
     SceneImageSource(SceneObject& owner, std::shared_ptr<SceneNode> node,
