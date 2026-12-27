@@ -79,6 +79,11 @@ public:
     std::optional<ImageParameters> Query(const std::string& key, const TextureKey& target,
                                          bool persist = false);
 
+    void BindUpscale(const std::string& key, ImageParameters&, int mode, bool is_video,
+                     double draw_width, double draw_height);
+    void ForgetUpscale(VkImageView);
+    void VideoUploaded(VkImageView);
+    void RecordUpscales(vvk::CommandBuffer&);
     void RecordUploads(vvk::CommandBuffer&);
     void RetireCompletedUploads();
     void MarkShareReady(std::string_view key);
@@ -104,6 +109,17 @@ private:
         TextureFormat      format;
         TextureSample      sample;
     };
+
+    struct Enhancement {
+        VkImageView source;
+        std::shared_ptr<video::Upscale> result;
+        int mode;
+        bool video;
+        bool pending;
+    };
+    std::vector<Enhancement> m_enhancements;
+    std::vector<std::shared_ptr<video::Upscale>> m_static_uploads;
+    std::size_t EnhancementBytes() const;
 
     const Device&                   m_device;
     Map<std::string, CachedTexture> m_tex_map;

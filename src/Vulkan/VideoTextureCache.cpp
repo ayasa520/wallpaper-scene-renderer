@@ -1226,7 +1226,7 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                     .layerCount     = 1,
                 },
         };
-        cmd.PipelineBarrier(entry.initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+        cmd.PipelineBarrier(entry.initialized ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
                                               : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                             VK_PIPELINE_STAGE_TRANSFER_BIT,
                             VK_DEPENDENCY_BY_REGION_BIT,
@@ -1312,12 +1312,14 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             VK_DEPENDENCY_BY_REGION_BIT,
                             to_shader);
+        m_device.tex_cache().VideoUploaded(*entry.image.view);
         entry.initialized = true;
         entry.upload_pending = false;
     }
 }
 
 void VideoTextureCache::Clear() {
+    for (const auto& entry : m_entries) m_device.tex_cache().ForgetUpscale(*entry->image.view);
     m_entries.clear();
     m_unavailable.clear();
 }
@@ -1333,6 +1335,7 @@ bool VideoTextureCache::Release(std::string_view key) {
     const std::string key_string(key);
     const auto        before_bytes = GetTrackedBytes();
     const auto        before_count = GetTrackedEntryCount();
+    m_device.tex_cache().ForgetUpscale(*(*iter)->image.view);
     m_entries.erase(iter);
     LOG_INFO("VideoTextureCacheRelease: key='%s' bytes-before=%zu bytes-after=%zu "
              "entries-before=%zu entries-after=%zu",

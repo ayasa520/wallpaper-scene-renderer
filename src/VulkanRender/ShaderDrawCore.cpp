@@ -2,6 +2,8 @@
 #include "DrawDescriptors.hpp"
 #include "Scene/Scene.h"
 #include "Scene/SceneShader.h"
+#include "Scene/SceneImageSource.h"
+#include "Scene/SceneCamera.h"
 #include "Scene/SceneTextPrimitive.h"
 
 #include "SpecTexs.hpp"
@@ -800,6 +802,48 @@ VkDeviceSize GrowDynamicSuballocationSize(VkDeviceSize current_size,
     return next_size;
 }
 
+void BindImageColor(wallpaper::Scene& scene, const Device& device, const ShaderDrawData& desc,
+                    const std::string& key, ImageSlotsRef& images) {
+    using namespace wallpaper;
+    if ((!scene.videoUpscale && !scene.imageUpscale) || images.slots.size() != 1 ||
+        !desc.draw.Valid() || !desc.draw.Visible(scene) || !scene.cameraOrthographic ||
+        desc.model_pass || desc.reflection_pass) return;
+    const auto source = scene.textures.find(key);
+    if (source == scene.textures.end() || key.starts_with("util/")) return;
+    const auto& texture = source->second;
+    const int mode = texture.isVideo ? scene.videoUpscale : scene.imageUpscale;
+    if (!mode || texture.isSprite || texture.mipmap_larger ||
+        texture.sample.magFilter != TextureFilter::LINEAR || images.slots[0].extent.depth != 1)
+        return;
+    if (!texture.isVideo) {
+        if (scene.textureResolution.drop_mip0) return;
+        if (texture.format != TextureFormat::RGBA8 && texture.format != TextureFormat::RGB8 &&
+            texture.format != TextureFormat::BC1 && texture.format != TextureFormat::BC2 &&
+            texture.format != TextureFormat::BC3) return;
+    }
+
+    // Restrict replacement to a known image material's primary color.
+    // A secondary mask, arbitrary effect or model may rely on textureSize,
+    // pixel-indexed lookups or channels with non-color semantics.
+    const auto* mesh = desc.draw.Mesh();
+    const auto* material = mesh ? mesh->Material() : nullptr;
+    if (!material || !material->customShader.shader ||
+        !material->customShader.shader->supportsColorUpscale) return;
+    const auto* owner = scene.FindSceneObject(desc.layer_id);
+    if (!owner || !owner->ImageSource() || owner->ImageSource()->TextureName() != key) return;
+    const auto* layer = owner->ImageRuntimeState();
+    const auto cam = scene.cameras.find("global");
+    if (!layer || cam == scene.cameras.end() || !cam->second ||
+        cam->second->Width() <= 0 || cam->second->Height() <= 0) return;
+    const auto& transform = owner->RuntimeTransform();
+    const auto scale = transform ? transform->Scale() : Eigen::Vector3f::Ones().eval();
+    const double width = static_cast<double>(layer->size[0]) * std::abs(scale.x()) *
+                         scene.physicalOutputExtent[0] / cam->second->Width();
+    const double height = static_cast<double>(layer->size[1]) * std::abs(scale.y()) *
+                          scene.physicalOutputExtent[1] / cam->second->Height();
+    device.tex_cache().BindUpscale(key, images.slots.front(), mode, texture.isVideo, width, height);
+}
+
 bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& device,
                                      ShaderDrawData& desc) {
     desc.vk_textures.resize(desc.vk_tex_binding.size());
@@ -871,6 +915,7 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
             if (scene.dirtyImportedTextureKeys.count(tex_name) == 0) {
                 if (auto cached_slots = device.tex_cache().FindTex(tex_name);
                     cached_slots.has_value()) {
+                    if (i == 0) BindImageColor(scene, device, desc, tex_name, *cached_slots);
                     desc.vk_textures[i] = std::move(*cached_slots);
                     continue;
                 }
@@ -911,6 +956,7 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
                 img_slots = device.tex_cache().CreateTex(*image);
                 if (tracked) scene.DropParsedImageCache(tex_name);
             }
+            if (i == 0) BindImageColor(scene, device, desc, tex_name, img_slots);
         }
         desc.vk_textures[i] = std::move(img_slots);
     }
@@ -1782,6 +1828,7 @@ bool ShaderDrawCore::refreshImportedTextureBindings(Scene& scene, const Device& 
         if (m_desc.vk_textures.size() < m_desc.textures.size()) {
             m_desc.vk_textures.resize(m_desc.textures.size());
         }
+        if (texture_index == 0) BindImageColor(scene, device, m_desc, texture_key, *cached_slots);
         m_desc.vk_textures[texture_index] = std::move(*cached_slots);
     }
 

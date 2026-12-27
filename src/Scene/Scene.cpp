@@ -1071,6 +1071,7 @@ void Scene::SetLayerLocalVisibility(int32_t layer_id, bool visible) {
     if (object.LocalVisible() == visible) return;
     object.SetLocalVisible(visible);
     if (effectCommandPlanUsesVisibility) MarkRenderGraphTopologyDirty();
+    else if (videoUpscale || imageUpscale) MarkRenderGraphResourcesDirty();
 }
 
 bool Scene::GetLayerLocalVisibility(int32_t layer_id) const {

@@ -2,6 +2,7 @@
 #include "Shader.hpp"
 #include "Swapchain.hpp"
 #include "TextureCache.hpp"
+#include "Video/Upscale.hpp"
 #include "TexturePixels.hpp"
 #include "Device.hpp"
 #include "Util.hpp"
@@ -485,6 +486,9 @@ ImageSlotsRef TextureCache::CreateTex(const Image& image) {
             [&image](const auto& upload) { return upload.key == image.key; });
         const VkImageLayout incoming_layout = pending_upload != m_pending_image_uploads.end()
             ? pending_upload->old_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        // A compatible re-upload can retain its view while replacing every
+        // pixel. Do not associate the new revision with the previous result.
+        for (auto& slot : cached.images.slots) ForgetUpscale(*slot.view);
         purgePendingUploads(image.key);
         if (compatible && CanReuseTextureSlots(cached.images, image) &&
             QueueImageDataUploads(m_device,
@@ -602,6 +606,8 @@ TextureCache::TextureCache(const Device& device): m_device(device) {}
 TextureCache::~TextureCache() {};
 
 void TextureCache::Clear() {
+    m_static_uploads.clear();
+    m_enhancements.clear();
     m_transparent_pixel.reset();
     m_tex_map.clear();
     m_query_texs.clear();
@@ -617,6 +623,9 @@ bool TextureCache::ReleaseTexture(std::string_view key) {
     const auto        before_count = GetTrackedImageCount();
 
     purgePendingUploads(key_string);
+    if (auto it = m_tex_map.find(key_string); it != m_tex_map.end()) {
+        for (const auto& slot : it->second.images.slots) ForgetUpscale(*slot.view);
+    }
     const auto erased = m_tex_map.erase(key_string);
     if (erased == 0) return false;
 
@@ -745,6 +754,67 @@ void TextureCache::purgePendingUploads(std::string_view key) {
     std::erase_if(m_pending_image_uploads, same_key);
 }
 
+std::size_t TextureCache::EnhancementBytes() const {
+    std::size_t total = 0;
+    for (const auto& item : m_enhancements) total += item.result->Bytes();
+    return total;
+}
+
+void TextureCache::BindUpscale(const std::string& key, ImageParameters& image, int mode,
+                               bool is_video, double draw_width, double draw_height) {
+    const VkExtent2D size { image.extent.width, image.extent.height };
+    if (!mode || !image.view || !video::Upscale::Needed(size.width, size.height,
+                                                       draw_width, draw_height)) return;
+    // Cache by the physical source. Data bindings for the same key never
+    // enter this path. Keep the result across a graph rebuild even if the
+    // old passes have already been released when their replacements bind.
+    for (auto& item : m_enhancements) {
+        if (item.source != image.view || item.mode != mode) continue;
+        image.upscale = item.result;
+        break;
+    }
+    if (!image.upscale) {
+        constexpr size_t limit = 256ull << 20;
+        const auto used = EnhancementBytes();
+        if (used >= limit) return;
+        for (int quality = mode; quality && !image.upscale; --quality)
+            image.upscale = video::Upscale::Create(*m_device.gpu(), *m_device.handle(),
+                m_device.graphics_queue().family_index, quality, size, VK_FORMAT_R8G8B8A8_UNORM,
+                image.view, limit - used);
+        LOG_INFO("Texture upscale key='%s' video=%d source=%ux%u draw=%.0fx%.0f requested=%d "
+                 "active=%d bytes=%zu", key.c_str(), is_video, size.width, size.height,
+                 draw_width, draw_height, mode, image.upscale ? image.upscale->Mode() : 0,
+                 image.upscale ? static_cast<size_t>(image.upscale->Bytes()) : 0);
+        if (!image.upscale) return;
+        m_enhancements.push_back({ image.view, image.upscale, mode, is_video, true });
+    }
+    image.handle = image.upscale->Output();
+    image.view = image.upscale->View();
+    image.mipmap_level = 1;
+}
+
+void TextureCache::ForgetUpscale(VkImageView view) {
+    std::erase_if(m_enhancements, [view](const auto& item) { return item.source == view; });
+}
+
+void TextureCache::VideoUploaded(VkImageView view) {
+    for (auto& item : m_enhancements) {
+        if (item.video && item.source == view) item.pending = true;
+    }
+}
+
+void TextureCache::RecordUpscales(vvk::CommandBuffer& cmd) {
+    // The previous fence has retired and all current bindings now exist.
+    // Entries held only by this cache have no remaining readers.
+    std::erase_if(m_enhancements, [](auto& item) { return item.result.use_count() == 1; });
+    for (auto& item : m_enhancements) {
+        if (!item.pending) continue;
+        item.result->Record(*cmd);
+        if (!item.video) m_static_uploads.push_back(item.result);
+        item.pending = false;
+    }
+}
+
 void TextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
     if (m_pending_render_target_clears.empty() && m_pending_image_uploads.empty()) return;
 
@@ -770,11 +840,16 @@ void TextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
 }
 
 void TextureCache::RetireCompletedUploads() {
+    // Static colors never need the intermediate feature maps after this
+    // fence. The retained result is sampled directly on subsequent frames.
+    for (auto& result : m_static_uploads) result->ReleaseScratch();
+    m_static_uploads.clear();
     m_inflight_image_uploads.clear();
 }
 
 std::size_t TextureCache::GetTrackedBytes() const {
     std::size_t total = m_transparent_pixel ? ImageAllocationBytes(*m_transparent_pixel) : 0;
+    total += EnhancementBytes();
     for (const auto& [_, texture] : m_tex_map) {
         total += ImageSlotsAllocationBytes(texture.images);
     }
@@ -786,7 +861,7 @@ std::size_t TextureCache::GetTrackedBytes() const {
 }
 
 std::size_t TextureCache::GetTrackedImageCount() const {
-    std::size_t total = m_transparent_pixel ? 1 : 0;
+    std::size_t total = (m_transparent_pixel ? 1u : 0u) + m_enhancements.size();
     for (const auto& [_, texture] : m_tex_map) {
         total += texture.images.slots.size();
     }
