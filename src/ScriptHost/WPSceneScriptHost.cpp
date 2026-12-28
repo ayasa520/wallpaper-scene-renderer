@@ -978,11 +978,31 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "      }\n"
         << "    });\n"
         << "  }\n"
+        // Some imported particle scripts use getParticleSystem().rate. Keep that
+        // spelling and layer.instance on the same live modifiers, even when the
+        // script holds on to the result of the lookup across frames.
+        << "  function createParticleInstance(nodeId) {\n"
+        << "    const instance = {};\n"
+        << "    for (const prop of ['rate', 'alpha', 'size', 'colorn']) {\n"
+        << "      Object.defineProperty(instance, prop, {\n"
+        << "        enumerable: true,\n"
+        << "        get: () => __native.getLayerPropertyById(nodeId, prop),\n"
+        << "        set: value => __native.setLayerPropertyById(nodeId, prop, value)\n"
+        << "      });\n"
+        << "    }\n"
+        << "    return instance;\n"
+        << "  }\n"
         << "  function createLayerProxy(nodeId, instanceId = 0) {\n"
+        << "    let particleInstance;\n"
         << "    return new Proxy({}, {\n"
         << "      get(_target, prop) {\n"
         << "        if (typeof prop !== 'string') return undefined;\n"
         << "        if (prop === '__nodeId') return nodeId;\n"
+        << "        if (prop === 'instance' || prop === 'getParticleSystem') {\n"
+        << "          if (!__native.hasLayerMember(nodeId, prop)) return undefined;\n"
+        << "          if (!particleInstance) particleInstance = createParticleInstance(nodeId);\n"
+        << "          return prop === 'instance' ? particleInstance : () => particleInstance;\n"
+        << "        }\n"
         << "        if (prop === 'getTextureAnimation') return (slot = 0) => "
            "createTextureAnimation(slot, nodeId);\n"
         << "        if (prop === 'getVideoTexture') return () => createVideoTexture(nodeId);\n"
@@ -5879,6 +5899,13 @@ JSValue NativeGetLayerProperty(JSContext* context, JSValueConst, int argc, JSVal
         return script_value.has_value() ? ScriptValueToJS(context, *script_value) : JS_UNDEFINED;
     }
 
+    // Direct instance reads include the parsed multiplier. Keep property-script
+    // initialization on ReadRegistrationValue so init(value) retains its authored base.
+    if (IsParticleRateProperty(property_name)) {
+        for (const auto* subsystem : opaque->scene->GetLayerRuntimeParticleSubsystems(node_id)) {
+            if (subsystem != nullptr) return JS_NewFloat64(context, subsystem->Rate());
+        }
+    }
     const auto value = ReadLayerPropertyValue(opaque, node_id, property_name);
     if (! value.has_value()) return JS_UNDEFINED;
     const auto script_value = ToScriptFacingLayerPropertyValue(property_name, *value).toScriptValue();
@@ -5966,8 +5993,12 @@ JSValue NativeSetLayerProperty(JSContext* context, JSValueConst, int argc, JSVal
                               opaque, node_id, property_name, runtime_value));
     }
 
-    const auto hint = LayerValueType(property_name);
+    auto hint = LayerValueType(property_name);
     if (! hint.supported) return JS_FALSE;
+    if (IsParticleSizeProperty(property_name) &&
+        !opaque->scene->GetLayerRuntimeParticleSubsystems(node_id).empty()) {
+        hint.type = WPDynamicValue::Type::Float;
+    }
 
     const auto value = ReadDynamicValueFromJS(context, argv[2], hint.type);
     if (! value.has_value()) return JS_FALSE;
@@ -6607,6 +6638,10 @@ JSValue NativeSetScriptMaterialProperty(JSContext* context, JSValueConst, int ar
                               : JS_FALSE;
 }
 
+bool IsPlaybackMethod(std::string_view member) {
+    return member == "play" || member == "stop" || member == "pause" || member == "isPlaying";
+}
+
 JSValue NativeHasLayerMember(JSContext* context, JSValueConst, int argc, JSValueConst* argv) {
     auto* opaque = GetOpaque(context);
     if (argc < 2) return JS_FALSE;
@@ -6658,12 +6693,16 @@ JSValue NativeHasLayerMember(JSContext* context, JSValueConst, int argc, JSValue
     }
 
     if (opaque != nullptr) {
+        if ((member_name == "instance" || member_name == "getParticleSystem" ||
+             IsPlaybackMethod(member_name)) && opaque->scene != nullptr &&
+            !opaque->scene->GetLayerRuntimeParticleSubsystems(node_id).empty()) {
+            return JS_TRUE;
+        }
         if (const auto sound_handle = FindSoundHandleByLayerId(opaque, node_id);
             sound_handle.has_value()) {
             return JS_NewBool(context,
                               member_name == "name" || member_name == "volume" ||
-                                  member_name == "play" || member_name == "stop" ||
-                                  member_name == "pause" || member_name == "isPlaying");
+                                  IsPlaybackMethod(member_name));
         }
         if (FindTextLayerById(opaque, node_id) != nullptr) {
             return JS_NewBool(context,
@@ -7198,6 +7237,18 @@ JSValue NativeLayerCall(JSContext* context, JSValueConst, int argc, JSValueConst
             context,
             RebindLayerParent(
                 opaque, node, new_parent, std::move(attachment_binding), adjust_transforms));
+    }
+
+    if (opaque->scene != nullptr && IsPlaybackMethod(command)) {
+        bool playing = false;
+        const bool applied = ApplyParticleSubsystemValue(
+            *opaque->scene, layer_id, [&](ParticleSubSystem& subsystem) {
+                if (command == "play") subsystem.Play();
+                else if (command == "pause") subsystem.Pause();
+                else if (command == "stop") subsystem.Stop();
+                else playing |= subsystem.IsPlaying();
+            });
+        if (applied) return command == "isPlaying" ? JS_NewBool(context, playing) : JS_UNDEFINED;
     }
 
     if (opaque->scene != nullptr && opaque->scene->soundManager != nullptr) {
@@ -9483,6 +9534,24 @@ bool WPSceneScriptHost::RegisterPropertyScript(WPSceneScriptRegistration registr
     if (! Ready() || ! RegistrationTargetExists(*m_scene, registration) ||
         ! registration.setting.hasScript())
         return false;
+
+    // Particle modifiers use continuous multipliers. A speed slider saved with
+    // an integral default must still deliver fractional values to the script.
+    // Keep the conversion on this instance's options, since registrations share
+    // their nested settings with the scene and other script targets.
+    if (registration.target_kind == WPSceneScriptTargetKind::Layer &&
+        !registration.setting.script_properties.empty() &&
+        !m_scene->GetLayerRuntimeParticleSubsystems(registration.object_id).empty()) {
+        for (auto& [name, option] : registration.setting.script_properties) {
+            if (!option->hasUserBinding()) continue;
+            const auto type = option->value.type();
+            if (type != WPDynamicValue::Type::Int32 && type != WPDynamicValue::Type::UInt32) continue;
+            double initial = 0.0;
+            if (!option->value.tryGet(&initial)) continue;
+            option = std::make_shared<WPUserSetting>(*option);
+            option->value = WPDynamicValue(initial);
+        }
+    }
 
     auto instance           = std::make_unique<ScriptInstance>();
     instance->instance_id   = m_impl->next_instance_id++;

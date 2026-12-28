@@ -446,12 +446,75 @@ void ParticleSubSystem::Prewarm(double seconds) {
     m_rate                = saved_rate;
 }
 
+bool ParticleSubSystem::HasActivity(bool emitting) const {
+    // Static emitters are instantiated lazily on the first tick. Event children, in
+    // contrast, have no work until their parent has actually spawned an instance.
+    if (emitting && m_spawn_type == SpawnType::STATIC && m_instances.empty() &&
+        !m_emiters.empty()) {
+        return true;
+    }
+    for (const auto& instance : m_instances) {
+        if (!instance->IsNoLiveParticle()) return true;
+        if (!emitting || instance->IsDeath()) continue;
+        const auto& runtimes = instance->EmitRuntimes();
+        for (size_t i = 0; i < runtimes.size(); ++i) {
+            const auto& timing = m_emit_timings[i];
+            if (runtimes[i].inactive) continue;
+            if (runtimes[i].instantaneous || timing.emit_speed > 0 || timing.periodic) return true;
+        }
+    }
+    return std::any_of(m_children.begin(), m_children.end(),
+                       [emitting](const auto& child) { return child->HasActivity(emitting); });
+}
+
+bool ParticleSubSystem::IsPlaying() const { return HasActivity(m_playback == Playback::Playing); }
+
+void ParticleSubSystem::ResetPlayback() {
+    // Child instance anchors refer to parent slots. Retire the whole tree together,
+    // including trail history that would otherwise survive reuse of a spawn sequence.
+    for (auto& child : m_children) child->ResetPlayback();
+    m_instances.clear();
+    m_time = 0.0;
+    m_next_spawn_sequence = 0;
+    for (auto& output : m_outputs) {
+        // Stopped systems skip simulation and mesh generation. Publish a zero
+        // draw count once so no pass can keep rendering the previous frame.
+        output.ResetMesh();
+        output.mesh->SetDirty();
+        output.trails.clear();
+        output.accumulator = 0.0;
+        output.trail_phase = 1.0f;
+    }
+}
+
+void ParticleSubSystem::Play() {
+    // Scripts can call play every frame. Preserve fractional emission credit and
+    // delays on resume, and rearm a finite system only after its last particle dies.
+    m_playback = Playback::Playing;
+    if (!IsPlaying()) ResetPlayback();
+}
+
+void ParticleSubSystem::Pause() {
+    if (m_playback == Playback::Playing) m_playback = Playback::Paused;
+}
+
+void ParticleSubSystem::Stop() {
+    if (m_playback == Playback::Stopped) return;
+    m_playback = Playback::Stopped;
+    ResetPlayback();
+}
+
 void ParticleSubSystem::Emitt() {
+    if (m_playback != Playback::Stopped) Step(m_playback == Playback::Playing);
+}
+
+void ParticleSubSystem::Step(bool emitting) {
     double frameTime    = m_sys.scene.frameTime;
     double particleTime = frameTime * m_rate;
     m_time += particleTime;
 
-    auto spawn_inst = [](ParticleInstance& inst, ParticleSubSystem& child, isize idx) {
+    auto spawn_inst = [emitting](ParticleInstance& inst, ParticleSubSystem& child, isize idx) {
+        if (!emitting) return;
         ParticleInstance* n_inst = child.QueryNewInstance();
         if (n_inst != nullptr) {
             n_inst->GetBoundedData() = {
@@ -462,11 +525,9 @@ void ParticleSubSystem::Emitt() {
     };
 
     UpdateLinkedControlpoints();
-    if (m_spawn_type == SpawnType::STATIC) {
-        if (m_instances.empty()) {
-            m_instances.emplace_back(std::make_unique<ParticleInstance>());
-            ResetInstanceEmitRuntimes(*m_instances.back());
-        }
+    if (emitting && m_spawn_type == SpawnType::STATIC && m_instances.empty()) {
+        m_instances.emplace_back(std::make_unique<ParticleInstance>());
+        ResetInstanceEmitRuntimes(*m_instances.back());
     }
 
     // All event instances share this step's child transform. Resolve the inverse only when a
@@ -520,7 +581,7 @@ void ParticleSubSystem::Emitt() {
             inst->ParticlesVec().clear();
         }
 
-        if (! inst->IsDeath()) {
+        if (emitting && ! inst->IsDeath()) {
             auto& runtimes = inst->EmitRuntimes();
             if (runtimes.size() != m_emiters.size()) {
                 ResetInstanceEmitRuntimes(*inst);
@@ -620,7 +681,7 @@ void ParticleSubSystem::Emitt() {
     for (auto& child : m_children) {
         const bool saved_suppress = child->m_suppress_mesh_gen;
         child->m_suppress_mesh_gen = m_suppress_mesh_gen;
-        child->Emitt();
+        child->Step(emitting);
         child->m_suppress_mesh_gen = saved_suppress;
     }
 }

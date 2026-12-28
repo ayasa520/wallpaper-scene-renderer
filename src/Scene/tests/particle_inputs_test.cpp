@@ -1,4 +1,6 @@
 #include "WPParticleParser.hpp"
+#include "Particle/ParticleSystem.h"
+#include "Scene/Scene.h"
 
 #include <array>
 #include <bit>
@@ -93,10 +95,96 @@ void test_spawn_oscillation() {
         }
     }
 }
+
+void test_script_playback() {
+    Scene scene;
+    SceneNode node;
+    node.ID() = 1;
+    scene.SetLayerNode(1, &node);
+    scene.EnsureSceneObject(1).SetKind(SceneObjectKind::Particle);
+    scene.layerNameToId["mist"] = 1;
+    SceneNode image;
+    image.ID() = 2;
+    scene.SetLayerNode(2, &image);
+    scene.EnsureSceneObject(2).SetKind(SceneObjectKind::Image);
+    scene.layerNameToId["background"] = 2;
+    ParticleSubSystem system(*scene.paritileSys, 8, 0.5, 1, 1.0,
+                             ParticleSubSystem::SpawnType::STATIC, {});
+    scene.AddLayerRuntimeParticleSubsystem(1, &system);
+    wpscene::Emitter emitter;
+    emitter.name = "boxrandom";
+    emitter.rate = 2;
+    ParticleEmitterTiming timing;
+    auto emit = WPParticleParser::genParticleEmittOp(emitter, {}, timing);
+    system.AddEmitter(std::move(emit), timing);
+    int spawned = 0;
+    system.AddInitializer([&](Particle&, const ParticleInitInfo&) { ++spawned; });
+
+    WPSceneScriptHost host(&scene, 1920, 1080);
+    WPSceneScriptRegistration script;
+    script.object_id = 1;
+    script.property_name = "alpha";
+    script.value_type = WPDynamicValue::Type::Float;
+    const nlohmann::json config = {
+        { "value", 1.0 },
+        { "scriptproperties", { { "speed", { { "value", 1 }, { "user", "speed" } } } } }
+    };
+    check(ParseUserSetting(config, script.setting, script.value_type), "option parse failed");
+    script.setting.script = R"(
+        export var scriptProperties = createScriptProperties()
+            .addSlider({ name: 'speed', value: 1, integer: false }).finish();
+        let modifiers;
+        export function init() {
+            const image = thisScene.getLayer('background');
+            if ('instance' in image || image.getParticleSystem || image.play || image.stop) return;
+            modifiers = thisLayer.getParticleSystem();
+            modifiers.rate = thisLayer.instance.rate * 2;
+            thisScene.getLayer('mist').stop();
+            if (!thisLayer.isPlaying()) modifiers.size = 1.5;
+        }
+        export function update() {
+            thisScene.getLayer('mist').play();
+            modifiers.rate = scriptProperties.speed;
+            if (thisLayer.isPlaying()) thisLayer.instance.alpha = modifiers.rate / 4;
+        }
+    )";
+    check(host.RegisterPropertyScript(std::move(script)), "particle script registration failed");
+    host.Initialize();
+    check(!system.IsPlaying() && system.RuntimeSizeOverride() == 1.5f, "script stop failed");
+    scene.frameTime = 0.25;
+    system.Emitt();
+    check(spawned == 0 && system.Rate() == 1.0, "stopped emitter or instance rate changed");
+    for (int i = 0; i < 3; ++i) {
+        host.FrameBegin(scene.frameTime);
+        system.Emitt();
+    }
+    check(spawned == 1 && system.RuntimeAlphaOverride() == 0.25f,
+          "repeated play lost emission credit or the retained instance");
+    system.Pause();
+    check(system.IsPlaying(), "pause discarded a live particle");
+    for (int i = 0; i < 4; ++i) system.Emitt();
+    check(!system.IsPlaying() && spawned == 1, "paused particles did not drain");
+    system.Play();
+    system.Emitt();
+    check(spawned == 2, "resume lost fractional emission credit");
+    system.Emitt();
+    system.Stop();
+    system.Stop();
+    check(!system.IsPlaying(), "stop left a live particle");
+    system.Play();
+    system.Emitt();
+    check(spawned == 2, "restart retained emission credit");
+    system.Emitt();
+    check(spawned == 3, "restart did not emit");
+    host.ApplyUserProperties({ { "speed", { MakeUserPropertyNumber(0.5f) } } }, false);
+    host.FrameBegin(scene.frameTime);
+    check(system.Rate() == 0.5, "fractional speed was truncated to the option's default type");
+}
 } // namespace
 
 int main() {
     test_oscillation();
     test_spawn_oscillation();
     test_attraction();
+    test_script_playback();
 }

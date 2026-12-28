@@ -82,6 +82,7 @@ struct ParticleRenderOutput {
     float                      trail_phase { 1.0f };
     std::vector<std::vector<ParticleTrail>> trails;
 
+    void ResetMesh() const noexcept;
     void SampleTrails(std::span<const std::unique_ptr<ParticleInstance>>, double frame_time);
 };
 
@@ -100,6 +101,10 @@ public:
                       double probability, SpawnType type, ParticleRawGenSpecOp specOp);
     ~ParticleSubSystem();
 
+    void Play();
+    void Pause();
+    void Stop();
+    bool IsPlaying() const;
     void Emitt();
     // Advance the subsystem (and its children) by the particle-system starttime so the first
     // displayed frame already contains the accumulated live set. The step size follows authored
@@ -127,12 +132,18 @@ public:
     void      SetRuntimeAlphaOverride(float alpha);
     std::optional<float> RuntimeAlphaOverride() const;
     void      SetRuntimeRateOverride(float rate);
+    double    Rate() const { return m_rate; }
     std::optional<float> RuntimeRateOverride() const;
     void      SetRuntimeSizeReference(float size);
     void      SetRuntimeSizeOverride(float size);
     std::optional<float> RuntimeSizeOverride() const;
 
 private:
+    enum class Playback { Playing, Paused, Stopped };
+
+    void Step(bool emitting);
+    void ResetPlayback();
+    bool HasActivity(bool emitting) const;
     void UpdateLinkedControlpoints();
     void ApplyRuntimeColorOverrideToParticle(Particle& particle) const;
     void ApplyRuntimeColorOverrideToInstances();
@@ -164,6 +175,7 @@ private:
     // here would seed them with the already-reduced cold value and shrink every update twice.
     std::optional<float>       m_runtime_rate_override;
     double                     m_time;
+    Playback                   m_playback { Playback::Playing };
     uint64_t                   m_next_spawn_sequence { 0 };
     bool                       m_suppress_mesh_gen { false };
 

@@ -487,13 +487,6 @@ bool GenRopeTrailData(std::span<const std::unique_ptr<ParticleInstance>> instanc
     return true;
 }
 
-void ResetParticleOutput(SceneMesh& mesh) noexcept {
-    if (mesh.VertexCount() > 0) mesh.GetVertexArray(0).ResetSize();
-    if (mesh.IndexCount() > 0) {
-        mesh.GetIndexArray(0).SetRenderDataCount(0);
-    }
-}
-
 bool ValidateParticleMeshContract(const SceneMesh& mesh, const ParticleRenderPlan& plan,
                                   const ParticleRenderDiagnostics& diagnostics) {
     const bool shader_selection_valid =
@@ -528,6 +521,11 @@ bool ValidateParticleMeshContract(const SceneMesh& mesh, const ParticleRenderPla
 
 } // namespace
 
+void ParticleRenderOutput::ResetMesh() const noexcept {
+    if (mesh->VertexCount() > 0) mesh->GetVertexArray(0).ResetSize();
+    if (mesh->IndexCount() > 0) mesh->GetIndexArray(0).SetRenderDataCount(0);
+}
+
 void WPParticleRawGener::GenGLData(std::span<const std::unique_ptr<ParticleInstance>> instances,
                                    const ParticleRawGenSpecOp& specOp,
                                    const ParticleRenderOutput& output,
@@ -548,7 +546,7 @@ void WPParticleRawGener::GenGLData(std::span<const std::unique_ptr<ParticleInsta
     // Clear the complete live draw prefix before resolving this frame. Any layout, capacity, or
     // topology error therefore leaves the dynamic mesh with an explicit zero draw count rather
     // than exposing vertices or indices produced by an earlier frame.
-    ResetParticleOutput(mesh);
+    output.ResetMesh();
     if (! ValidateParticleMeshContract(mesh, plan, diagnostics)) return;
 
     auto& sv = mesh.GetVertexArray(0);
@@ -579,7 +577,7 @@ void WPParticleRawGener::GenGLData(std::span<const std::unique_ptr<ParticleInsta
     }
 
     if (! generated) {
-        ResetParticleOutput(mesh);
+        output.ResetMesh();
         return;
     }
 
