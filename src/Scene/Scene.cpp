@@ -479,7 +479,10 @@ void ApplyCameraProjectionState(Scene& scene,
 }
 } // namespace
 
-Scene::Scene(): sceneGraph(std::make_shared<SceneNode>()) ,paritileSys(std::make_unique<ParticleSystem>(*this)) {}
+Scene::Scene()
+    : sceneGraph(std::make_shared<SceneNode>()),
+      paritileSys(std::make_unique<ParticleSystem>(*this)),
+      activeCamera(nullptr) {}
 
 Scene::~Scene() {
     // Destroy callbacks may release generated models and still query their layer owners. Run
