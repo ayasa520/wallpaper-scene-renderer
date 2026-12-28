@@ -1,0 +1,105 @@
+#include "Scene/Scene.h"
+#include "Scene/SceneNode.h"
+#include "WPSceneScriptHost.hpp"
+
+#include <array>
+#include <cstdlib>
+#include <iostream>
+
+using namespace wallpaper;
+
+namespace
+{
+void check(bool ok, const char* message) {
+    if (ok) return;
+    std::cerr << message << '\n';
+    std::abort();
+}
+} // namespace
+
+int main() {
+    Scene scene;
+    SceneNode node;
+    node.ID() = 1;
+    scene.SetLayerNode(1, &node);
+    scene.EnsureSceneObject(1).SetKind(SceneObjectKind::Image);
+
+    WPSceneScriptRegistration script;
+    script.object_id = 1;
+    script.property_name = "origin";
+    script.value_type = WPDynamicValue::Type::Float3;
+    const auto config = nlohmann::json::parse(R"({
+        "value": "0 0 0",
+        "scriptproperties": {
+            "speed": {"value": 1, "user": "rate"},
+            "raw": {"value": 0, "user": "rate"},
+            "offset": {"value": 0, "user": "shift"},
+            "opacity": {"value": false, "user": "opacity"},
+            "index": {"value": 1, "user": "index"},
+            "label": {"value": "1  2 3", "user": "label"},
+            "choice": {"value": "01", "user": "choice"},
+            "enabled": {"value": false, "user": "enabled"},
+            "tint": {"value": "0.5  0.25 1", "user": "color"},
+            "branch": {"value": 3, "user": {"name": "choice", "condition": "02"}}
+        }
+    })");
+    check(ParseUserSetting(config, script.setting, script.value_type), "option parsing failed");
+    script.setting.script = R"(
+        export const scriptProperties = createScriptProperties()
+            .addSlider({name: 'speed', value: 1, integer: false})
+            .addSlider({name: 'offset', value: 0})
+            .addSlider({name: 'opacity', value: 1})
+            .addSlider({name: 'index', value: 1, integer: true})
+            .addText({name: 'label', value: ''})
+            .addCombo({name: 'choice', options: [{value: '01'}, {value: '02'}]})
+            .addCheckbox({name: 'enabled', value: false})
+            .addColor({name: 'tint', value: new Vec3(1)})
+            .finish();
+        const p = scriptProperties;
+        let started, valid;
+        export function init() {
+            started = p.speed === 1 && p.label === '1  2 3' && p.choice === '01'
+                && p.tint instanceof Vec3 && p.tint.y === 0.25;
+        }
+        export function applyUserProperties(changed) {
+            const u = engine.userProperties;
+            valid = started && p.speed === u.rate && p.raw === u.rate && p.index === 2
+                && p.enabled === u.enabled && typeof u.enabled === 'boolean'
+                && p.choice === u.choice && p.branch === (p.choice === '02' ? 3 : 0)
+                && u.label === ' 3 2 1 ' && p.label === u.label
+                && p.tint instanceof Vec3 && p.tint.z === 0.125 && u.color.y === 0.5
+                && (!('color' in changed) || changed.color.z === 0.125)
+                && (!('enabled' in changed) || changed.enabled === p.enabled)
+                && (!('rate' in changed) || changed.rate === p.speed);
+        }
+        export function update() {
+            if (!valid) return new Vec3(-10);
+            return new Vec3(p.speed, p.offset, p.opacity);
+        }
+    )";
+
+    auto& properties = scene.userProperties;
+    properties["rate"].value = MakeUserPropertyNumber(0.5f);
+    properties["shift"] = { MakeUserPropertyNumber(-0.25f), "enabled.value" };
+    properties["opacity"].value = MakeUserPropertyNumber(0.375f);
+    properties["index"].value = MakeUserPropertyNumber(2.75f);
+    properties["label"].value = std::string(" 3 2 1 ");
+    properties["choice"].value = std::string("02");
+    properties["enabled"] = { MakeUserPropertyBool(true), {}, true };
+    properties["color"].value = ShaderValue(std::array { 1.0f, 0.5f, 0.125f });
+
+    WPSceneScriptHost host(&scene, 1920, 1080);
+    check(host.RegisterPropertyScript(script), "property script registration failed");
+    host.Initialize();
+    host.FrameBegin(1.0 / 60.0);
+    check(node.Translate() == Eigen::Vector3f(0.5f, -0.25f, 0.375f),
+          "initial property types or callback order changed");
+
+    properties["rate"].value = MakeUserPropertyNumber(1.75f);
+    properties["choice"].value = std::string("01");
+    properties["enabled"].value = MakeUserPropertyBool(false);
+    host.ApplyUserProperties(properties, false);
+    host.FrameBegin(1.0 / 60.0);
+    check(node.Translate() == Eigen::Vector3f(1.75f, 0.0f, 0.375f),
+          "live properties, disabled controls or conditional branches changed");
+}

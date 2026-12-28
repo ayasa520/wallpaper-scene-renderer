@@ -41,6 +41,11 @@ if(BUILD_TESTING)
   target_include_directories(scene_identity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
   add_test(NAME scene_identity COMMAND scene_identity_test)
 
+  add_executable(script_options_test tests/script_options_test.cpp)
+  target_link_libraries(script_options_test PRIVATE ${LIB_NAME} wescene-renderer)
+  target_include_directories(script_options_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
+  add_test(NAME script_options COMMAND script_options_test)
+
   add_executable(puppet_playback_test tests/puppet_playback_test.cpp)
   target_link_libraries(puppet_playback_test PRIVATE wescene-renderer)
   target_include_directories(puppet_playback_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)

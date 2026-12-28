@@ -802,17 +802,42 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "    remove(key, location = 'screen') { return this.delete(key, location); }\n"
         << "  };\n"
         << "  globalThis.localStorage = localStorage;\n"
+        // An integral saved value can belong to a continuous slider. Keep each
+        // control's declaration private to this script, including controls for
+        // which the scene already supplied a value before the builder ran.
+        << "  const __optionKinds = Object.create(null);\n"
+        << "  function __setOption(name, value) {\n"
+        << "    switch (__optionKinds[name]) {\n"
+        << "      case 'integer': value = Math.trunc(value); break;\n"
+        << "      case 'addSlider': value = Number(value); break;\n"
+        << "      case 'addCheckbox':\n"
+        << "        value = typeof value === 'string' "
+           "? !/^(?:0|false)?$/i.test(value.trim()) : !!value;\n"
+        << "        break;\n"
+        << "      case 'addText': value = String(value); break;\n"
+        << "      case 'addColor':\n"
+        << "        if (typeof value === 'string') value = value.trim().replace(/\\s+/g, ' ');\n"
+        << "        if (!(value instanceof Vec3)) value = new Vec3(value);\n"
+        << "        break;\n"
+        << "    }\n"
+        << "    __props[name] = value;\n"
+        << "  }\n"
         << "  function createScriptProperties() {\n"
-        << "    const applyOption = function(opts) {\n"
-        << "      if (opts && opts.name !== undefined && "
-           "!Object.prototype.hasOwnProperty.call(__props, opts.name)) {\n"
+        << "    const applyOption = function(method, opts) {\n"
+        << "      if (!opts || opts.name === undefined) return builder;\n"
+        << "      const name = opts.name;\n"
+        << "      __optionKinds[name] = method === 'addSlider' && opts.integer === true "
+           "? 'integer' : method;\n"
+        << "      if (Object.prototype.hasOwnProperty.call(__props, name)) {\n"
+        << "        if (method === 'addColor') __setOption(name, __props[name]);\n"
+        << "      } else {\n"
         << "        let value = opts.value;\n"
         << "        if (value === undefined && Array.isArray(opts.options) && opts.options.length "
            "> 0) {\n"
         << "          const first = opts.options[0] ?? {};\n"
         << "          value = first.value !== undefined ? first.value : first.label;\n"
         << "        }\n"
-        << "        __props[opts.name] = value;\n"
+        << "        __props[name] = value;\n"
         << "      }\n"
         << "      return builder;\n"
         << "    };\n"
@@ -820,7 +845,8 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "    const builder = new Proxy(target, {\n"
         << "      get(obj, prop, receiver) {\n"
         << "        if (prop in obj) return Reflect.get(obj, prop, receiver);\n"
-        << "        if (typeof prop === 'string' && prop.startsWith('add')) return applyOption;\n"
+        << "        if (typeof prop === 'string' && prop.startsWith('add')) "
+           "return opts => applyOption(prop, opts);\n"
         << "        return undefined;\n"
         << "      }\n"
         << "    });\n"
@@ -1317,6 +1343,9 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "    return result;\n"
         << "  };\n"
         << "  return {\n"
+        << "    setScriptProperties(values) {\n"
+        << "      for (const key of Object.keys(values)) __setOption(key, values[key]);\n"
+        << "    },\n"
         << "    init: typeof init === 'function' ? init : undefined,\n"
         << "    update: (__exportedUpdate || __sceneUpdateCallbacks.length > 0) ? __dispatchUpdate "
            ": undefined,\n"
@@ -1872,12 +1901,18 @@ std::optional<WPScriptValue> ScriptValueFromJS(JSContext* context, JSValueConst 
     return WPScriptValue::NumberArray(std::move(values));
 }
 
-std::optional<WPScriptValue> UserPropertyToScriptValue(const UserPropertyValue& property) {
-    if (auto dynamic = WPDynamicValue::FromUserPropertyValue(property, WPDynamicValue::Type::Null);
-        dynamic.has_value()) {
-        return dynamic->toScriptValue();
-    }
-    return std::nullopt;
+WPScriptValue UserPropertyToScriptValue(const UserProperty& property) {
+    // The project loader stores both booleans and numeric components in ShaderValue.
+    // Preserve the complete value for script options, engine.userProperties and the
+    // change callback. In particular, a color needs all three components and text
+    // containing space-separated numbers is still text.
+    if (const auto* text = std::get_if<std::string>(&property.value))
+        return WPScriptValue::String(*text);
+    if (property.is_boolean) return WPScriptValue::Boolean(IsUserPropertyTruthy(property.value));
+    const auto& numbers = std::get<ShaderValue>(property.value);
+    if (numbers.size() <= 1) return WPScriptValue::Number(numbers.size() ? numbers[0] : 0.0);
+    return WPScriptValue::NumberArray(
+        std::vector<double>(numbers.data(), numbers.data() + numbers.size()));
 }
 
 // Calendar clock behind engine.timeOfDay. `scene_runtime_seconds` is the scene clock; under a
@@ -8661,6 +8696,36 @@ void UpdateGeneralSettingsObject(JSContext* context, JSValueConst target,
     }
 }
 
+void UpdateScriptOptions(JSContext* context, const ScriptInstance& instance,
+                         const UserPropertyMap& properties, const WPScriptEvaluationContext& base) {
+    const auto& options = instance.registration.setting.script_properties;
+    if (options.empty() || JS_IsUndefined(instance.exports)) return;
+
+    JSValue values = JS_NewObjectProto(context, JS_NULL);
+    for (const auto& [name, option] : options) {
+        // Direct bindings supply the user value without first casting it to the
+        // saved literal's type. Conditional bindings still select their authored
+        // branch, and disabled or missing controls restore the authored fallback.
+        if (option->hasUserBinding() && option->property->condition.empty()) {
+            const auto& key = option->property->name;
+            const auto* entry = FindUserPropertyEntry(&properties, key);
+            if (entry && IsUserPropertyEnabled(key, &properties)) {
+                SetJSProperty(context, values, name.c_str(), UserPropertyToScriptValue(*entry));
+                continue;
+            }
+        }
+        const auto fallback = option->evaluate(&properties, nullptr, base).toScriptValue();
+        if (fallback) SetJSProperty(context, values, name.c_str(), *fallback);
+    }
+
+    JSValue setter = JS_GetPropertyStr(context, instance.exports, "setScriptProperties");
+    JSValue result = JS_Call(context, setter, JS_UNDEFINED, 1, &values);
+    if (JS_IsException(result)) LogQuickJSException(context, "setScriptProperties");
+    JS_FreeValue(context, result);
+    JS_FreeValue(context, setter);
+    JS_FreeValue(context, values);
+}
+
 void UpdateUserPropertyObject(JSContext* context, JSValueConst target,
                               const UserPropertyMap&           properties,
                               std::unordered_set<std::string>& known_names) {
@@ -8677,9 +8742,7 @@ void UpdateUserPropertyObject(JSContext* context, JSValueConst target,
     }
 
     for (const auto& [name, property] : properties) {
-        const auto script_value = UserPropertyToScriptValue(property.value);
-        if (! script_value.has_value()) continue;
-        SetJSProperty(context, target, name.c_str(), *script_value);
+        SetJSProperty(context, target, name.c_str(), UserPropertyToScriptValue(property));
         known_names.insert(name);
     }
 }
@@ -8696,9 +8759,7 @@ JSValue MakeChangedUserProperties(JSContext* context, const UserPropertyMap& cur
         }
         if (! changed) continue;
 
-        const auto script_value = UserPropertyToScriptValue(property.value);
-        if (! script_value.has_value()) continue;
-        SetJSProperty(context, object, name.c_str(), *script_value);
+        SetJSProperty(context, object, name.c_str(), UserPropertyToScriptValue(property));
     }
     return object;
 }
@@ -9535,24 +9596,6 @@ bool WPSceneScriptHost::RegisterPropertyScript(WPSceneScriptRegistration registr
         ! registration.setting.hasScript())
         return false;
 
-    // Particle modifiers use continuous multipliers. A speed slider saved with
-    // an integral default must still deliver fractional values to the script.
-    // Keep the conversion on this instance's options, since registrations share
-    // their nested settings with the scene and other script targets.
-    if (registration.target_kind == WPSceneScriptTargetKind::Layer &&
-        !registration.setting.script_properties.empty() &&
-        !m_scene->GetLayerRuntimeParticleSubsystems(registration.object_id).empty()) {
-        for (auto& [name, option] : registration.setting.script_properties) {
-            if (!option->hasUserBinding()) continue;
-            const auto type = option->value.type();
-            if (type != WPDynamicValue::Type::Int32 && type != WPDynamicValue::Type::UInt32) continue;
-            double initial = 0.0;
-            if (!option->value.tryGet(&initial)) continue;
-            option = std::make_shared<WPUserSetting>(*option);
-            option->value = WPDynamicValue(initial);
-        }
-    }
-
     auto instance           = std::make_unique<ScriptInstance>();
     instance->instance_id   = m_impl->next_instance_id++;
     instance->registration  = std::move(registration);
@@ -9845,14 +9888,7 @@ void WPSceneScriptHost::ApplyUserProperties(const UserPropertyMap& user_properti
             ApplyRegistrationValue(m_impl, instance.registration, resolved);
         }
 
-        for (const auto& [name, setting] : instance.registration.setting.script_properties) {
-            (void)name;
-            const auto resolved =
-                setting->evaluate(&m_impl->user_properties, nullptr, base_context);
-            const auto script_value = resolved.toScriptValue();
-            if (! script_value.has_value()) continue;
-            SetJSProperty(context, instance.script_properties, name.c_str(), *script_value);
-        }
+        UpdateScriptOptions(context, instance, m_impl->user_properties, base_context);
     }
 
     for (const auto& instance_ptr : m_impl->instances) {

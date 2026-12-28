@@ -246,7 +246,12 @@ bool ParseUserSetting(const nlohmann::json& json, WPUserSetting& setting, WPDyna
         if (json.contains("scriptproperties") && json.at("scriptproperties").is_object()) {
             for (const auto& [name, property_json] : json.at("scriptproperties").items()) {
                 auto nested = std::make_shared<WPUserSetting>();
-                if (ParseUserSetting(property_json, *nested)) {
+                // Script text and combo values can look like vectors. Keep their
+                // exact spelling until the script declares a color control.
+                const auto* literal = ResolveInitialValueNode(property_json);
+                const auto option_type = literal && literal->is_string()
+                    ? WPDynamicValue::Type::String : WPDynamicValue::Type::Null;
+                if (ParseUserSetting(property_json, *nested, option_type)) {
                     setting.script_properties.emplace(name, std::move(nested));
                 }
             }
