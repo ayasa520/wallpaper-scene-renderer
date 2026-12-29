@@ -3,6 +3,7 @@ set(LIB_NAME wpVulkanRender)
 add_library(${LIB_NAME}
 STATIC
 ClearPass.cpp
+CompositionTarget.cpp
 MipHistoryPass.cpp
 CopyPass.cpp
 CustomShaderPass.cpp
@@ -38,3 +39,10 @@ PRIVATE
 target_include_directories(${LIB_NAME} PUBLIC include PRIVATE include/VulkanRender)
 target_compile_options(${LIB_NAME} PRIVATE ${warn_opts} -Wno-missing-field-initializers)
 set_property(TARGET ${LIB_NAME} PROPERTY POSITION_INDEPENDENT_CODE ON)
+
+if(BUILD_TESTING)
+    add_executable(composition_target_test tests/composition_target_test.cpp)
+    target_link_libraries(composition_target_test PRIVATE wpVulkanRender wpVulkan wpScene wescene-renderer)
+    target_include_directories(composition_target_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME composition_target COMMAND composition_target_test)
+endif()

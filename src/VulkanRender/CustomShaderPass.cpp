@@ -76,6 +76,14 @@ void CustomShaderPass::absorbResidencyGraphState(const VulkanPass& next_pass) {
     if (next != nullptr) m_core.absorbResidencyGraphState(next->m_core);
 }
 
+bool CustomShaderPass::prepareComposition(const Device& device, CompositionTarget& target) const {
+    const auto& draw = m_core.data();
+    if (draw.output != SpecTex_Default) return target.ready();
+    const auto* depth = draw.depth_stencil_image_ref;
+    return !draw.resolve_msaa && target.bind(device, *draw.fb, *draw.pipeline.pass,
+                                            draw.vk_output, depth ? *depth->view : VK_NULL_HANDLE);
+}
+
 bool CustomShaderPass::referencesRenderTarget(std::string_view target) const {
     return m_core.referencesRenderTarget(target);
 }

@@ -1831,6 +1831,7 @@ void ShaderDrawCore::updateBeforeUpload() {
 }
 
 void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
+    const auto& output_image = rr.composition.image(m_desc.vk_output);
     const char* trace_layer = wallpaper::diagnostics::Options().transform_layer;
     const char* trace_target = wallpaper::diagnostics::Options().render_target;
     // A named target can connect otherwise unrelated owners. Select both its producer and
@@ -1847,13 +1848,13 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
         if (RenderCommandTraceActive(rr)) {
             const bool recorded_draw = std::string_view(result) == "draw" && m_desc.draw_count > 0;
             const auto command = TraceRenderCommand(rr, "shader", result, m_desc.output,
-                m_desc.vk_output, m_desc.layer_id, m_desc.reflection_pass, m_desc.draw_count);
+                output_image, m_desc.layer_id, m_desc.reflection_pass, m_desc.draw_count);
             for (size_t index = 0; index < m_desc.textures.size(); ++index) {
                 const auto& slots = m_desc.vk_textures[index];
                 if (slots.slots.empty()) continue;
                 const int binding = m_desc.vk_tex_binding[index];
                 TraceRenderCommandInput(rr, command, "sampler", m_desc.textures[index],
-                    slots.getActive(), recorded_draw && binding >= 0, binding);
+                    rr.composition.image(slots.getActive()), recorded_draw && binding >= 0, binding);
             }
             if (recorded_draw) {
                 for (const auto& write : m_trace_uniform_writes) {
@@ -1894,12 +1895,12 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
                  static_cast<unsigned long long>(m_trace_draw_sequence),
                  m_desc.scene != nullptr ? m_desc.scene->elapsingTime : 0.0, m_desc.layer_id,
                  m_desc.draw.Name().c_str(), result, m_desc.draw_count, m_desc.output.c_str(),
-                 reinterpret_cast<void*>(m_desc.vk_output.handle),
-                 m_desc.vk_output.extent.width, m_desc.vk_output.extent.height);
+                 reinterpret_cast<void*>(output_image.handle),
+                 output_image.extent.width, output_image.extent.height);
         for (size_t index = 0; index < m_desc.textures.size(); ++index) {
             const auto& slots = m_desc.vk_textures[index];
             if (slots.slots.empty()) continue;
-            const auto& input = slots.getActive();
+            const auto& input = rr.composition.image(slots.getActive());
             LOG_INFO("SceneShaderDrawInput: sequence=%llu layer=%d node='%s' index=%zu "
                      "key='%s' binding=%d slot=%u image=%p extent=%ux%u",
                      static_cast<unsigned long long>(m_trace_draw_sequence), m_desc.layer_id,
@@ -1962,12 +1963,12 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
     }
 
     auto&                   cmd    = rr.command;
-    auto&                   outext = m_desc.vk_output.extent;
+    auto&                   outext = output_image.extent;
     DrawDescriptors descriptors;
     for (usize i = 0; i < m_desc.vk_textures.size(); ++i) {
         const int binding = m_desc.vk_tex_binding[i];
         if (binding < 0 || m_desc.vk_textures[i].slots.empty()) continue;
-        const auto& image = m_desc.vk_textures[i].getActive();
+        const auto& image = rr.composition.image(m_desc.vk_textures[i].getActive());
         descriptors.image(static_cast<uint32_t>(binding), image.sampler, image.view);
     }
     if (m_desc.ubo_buf) {
@@ -1981,7 +1982,8 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
 
     if (!m_desc.input_barriers.empty()) {
         cmd.PipelineBarrier(m_desc.input_stages, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                            VK_DEPENDENCY_BY_REGION_BIT, {}, {}, m_desc.input_barriers);
+                            VK_DEPENDENCY_BY_REGION_BIT, {}, {},
+                            rr.composition.barriers(m_desc.input_barriers));
     }
 
     m_desc.depth_clear_value.depthStencil = { m_desc.depth_clear, 0 };
@@ -1993,7 +1995,7 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
         .sType       = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .pNext       = nullptr,
         .renderPass  = *m_desc.pipeline.pass,
-        .framebuffer = *m_desc.fb,
+        .framebuffer = rr.composition.framebuffer(*m_desc.fb, m_desc.vk_output),
         .renderArea =
             VkRect2D {
                 .offset = { 0, 0 },
@@ -2009,7 +2011,7 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
     cmd.BeginRenderPass(pass_begin_info, VK_SUBPASS_CONTENTS_INLINE);
     if (probe) m_sprite_query->record(cmd);
     if (m_desc.clear_before_draw) {
-        TraceRenderCommand(rr, "shader-clear", "recorded", m_desc.output, m_desc.vk_output,
+        TraceRenderCommand(rr, "shader-clear", "recorded", m_desc.output, output_image,
                            m_desc.layer_id, m_desc.reflection_pass);
     }
 
@@ -2088,7 +2090,7 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
     if (m_desc.resolve_msaa) {
         const auto command = TraceRenderCommand(rr, "shader-resolve", "recorded", m_desc.output,
             m_desc.vk_resolve, m_desc.layer_id, m_desc.reflection_pass);
-        TraceRenderCommandInput(rr, command, "resolve-source", m_desc.output, m_desc.vk_output, true);
+        TraceRenderCommandInput(rr, command, "resolve-source", m_desc.output, output_image, true);
     }
 
     if (m_desc.shared_depth) {

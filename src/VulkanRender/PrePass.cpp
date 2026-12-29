@@ -63,15 +63,23 @@ void PrePass::refreshResources(Scene& scene, const Device& device, RenderingReso
     BindPrePassTarget(scene, device, SpecTex_DefaultMS, m_desc.vk_msaa, m_desc.has_msaa);
 }
 
-void PrePass::execute(const Device&, RenderingResources& rr) {
+bool PrePass::prepareComposition(const Device&, CompositionTarget& target) const {
+    return target.start(m_desc.vk_result, m_desc.has_msaa ? &m_desc.vk_msaa : nullptr);
+}
+
+void PrePass::execute(const Device& device, RenderingResources& rr) {
     // This pass is the main scene boundary after reflection, not a device-wide frame
     // initialization. Read live scene values here so scripts/user bindings need no topology
     // rebuild, and let every model LOAD depth regardless of which model is visible first.
     const auto& scene = *rr.scene;
     const auto& color = scene.clearColor;
     const VkClearColorValue clear_color { color[0], color[1], color[2], 1.0f };
+    const auto& result = rr.composition.image(m_desc.vk_result);
     if (scene.clearEnabled) {
-        ClearRenderTargetColor(rr.command, m_desc.vk_result, clear_color, m_desc.layout);
+        // The producer's release gate already excluded outstanding readers.
+        // Acquire the slot while discarding its contents for the stage clear.
+        ClearRenderTargetColor(rr.command, result, clear_color, m_desc.layout,
+            rr.composition.active() ? device.graphics_queue().family_index : VK_QUEUE_FAMILY_IGNORED);
         if (m_desc.has_msaa) {
             // Both representations must start with the same opaque scene clear. The
             // resolve copies alpha as well, while most compose draws only write RGB.
@@ -81,7 +89,7 @@ void PrePass::execute(const Device&, RenderingResources& rr) {
     }
     const auto depth_action = PrepareSceneModelDepth(rr, m_desc.result, scene.clearEnabled);
     TraceRenderCommand(rr, "clear", scene.clearEnabled ? "recorded" : "preserved",
-                       m_desc.result, m_desc.vk_result);
+                       m_desc.result, result);
     if (m_desc.has_msaa) {
         TraceRenderCommand(rr, "clear", scene.clearEnabled ? "recorded" : "preserved",
                            SpecTex_DefaultMS, m_desc.vk_msaa);

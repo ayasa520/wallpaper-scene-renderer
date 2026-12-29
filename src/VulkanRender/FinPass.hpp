@@ -9,6 +9,8 @@ public:
     FinPass(VkImageLayout layout, uint32_t queue_index)
         : m_present_layout(layout), m_present_queue_index(queue_index) {}
 
+    const ImageParameters& result() const { return m_result; }
+    std::string profileName() const override { return "FinPass"; }
     void setPresent(ImageParameters, VkFormat);
 
     void prepare(Scene&, const Device&, RenderingResources&) override;
@@ -16,6 +18,7 @@ public:
     void execute(const Device&, RenderingResources&) override;
     void executeImage(const Device&, RenderingResources&, const ImageParameters&);
     void destory(const Device&, RenderingResources&) override;
+    bool prepareComposition(const Device&, CompositionTarget&) const override;
     bool referencesRenderTarget(std::string_view) const override;
 
 private:

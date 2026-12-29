@@ -2,6 +2,7 @@
 #include "Core/MapSet.hpp"
 #include "Core/NoCopyMove.hpp"
 #include "FrameTraceDump.hpp"
+#include "CompositionTarget.hpp"
 #include "MaskedDrawAttachmentCache.hpp"
 #include "Vulkan/GraphicsPipeline.hpp"
 #include "Vulkan/ImmutableMeshStore.hpp"
@@ -57,6 +58,7 @@ struct RenderingResources {
     Scene* scene { nullptr };
     bool   msaa_compose_dirty { false };
     MipHistoryState mip_history;
+    CompositionTarget composition;
 
     // Command diagnostics follow the renderer lifetime rather than graph/pass objects,
     // which can be replaced while the same physical targets remain live across frames.

@@ -51,7 +51,8 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
 
     return X(vkDestroyInstance) && X(vkCreateDevice) && X(vkDestroyDevice) &&
            X(vkGetPhysicalDeviceFeatures) && X(vkGetPhysicalDeviceProperties2) &&
-           X(vkGetPhysicalDeviceFormatProperties2) && X(vkGetPhysicalDeviceExternalSemaphoreProperties) &&
+           X(vkGetPhysicalDeviceFormatProperties2) && X(vkGetPhysicalDeviceImageFormatProperties2) &&
+           X(vkGetPhysicalDeviceExternalSemaphoreProperties) &&
            X(vkEnumerateDeviceExtensionProperties) && X(vkEnumeratePhysicalDevices) &&
            X(vkGetDeviceProcAddr) && X(vkGetPhysicalDeviceFormatProperties) &&
            X(vkGetPhysicalDeviceMemoryProperties) && X(vkGetPhysicalDeviceMemoryProperties2) &&
@@ -540,6 +541,11 @@ VkFormatProperties PhysicalDevice::GetFormatProperties(VkFormat format) const no
 
 void PhysicalDevice::GetFormatProperties2(VkFormat format, VkFormatProperties2& properties) const noexcept {
     dld->vkGetPhysicalDeviceFormatProperties2(handle, format, &properties);
+}
+
+VkResult PhysicalDevice::GetImageFormatProperties2(const VkPhysicalDeviceImageFormatInfo2& info,
+                                                   VkImageFormatProperties2& out) const noexcept {
+    return dld->vkGetPhysicalDeviceImageFormatProperties2(handle, &info, &out);
 }
 
 std::vector<VkDrmFormatModifierPropertiesEXT>
