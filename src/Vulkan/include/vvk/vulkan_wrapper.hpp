@@ -66,6 +66,7 @@ struct InstanceDispatch {
     PFN_vkGetPhysicalDeviceFeatures              vkGetPhysicalDeviceFeatures {};
     PFN_vkGetPhysicalDeviceExternalSemaphoreProperties vkGetPhysicalDeviceExternalSemaphoreProperties {};
     PFN_vkGetPhysicalDeviceFormatProperties2      vkGetPhysicalDeviceFormatProperties2 {};
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 vkGetPhysicalDeviceImageFormatProperties2 {};
     PFN_vkGetPhysicalDeviceFormatProperties       vkGetPhysicalDeviceFormatProperties {};
     PFN_vkGetPhysicalDeviceMemoryProperties       vkGetPhysicalDeviceMemoryProperties {};
     PFN_vkGetPhysicalDeviceMemoryProperties2      vkGetPhysicalDeviceMemoryProperties2 {};
@@ -418,6 +419,8 @@ public:
 
     VkFormatProperties GetFormatProperties(VkFormat) const noexcept;
     void GetFormatProperties2(VkFormat, VkFormatProperties2&) const noexcept;
+    VkResult GetImageFormatProperties2(const VkPhysicalDeviceImageFormatInfo2&,
+                                      VkImageFormatProperties2&) const noexcept;
     std::vector<VkDrmFormatModifierPropertiesEXT> GetDrmFormatModifierProperties(VkFormat) const;
 
     VkResult EnumerateDeviceExtensionProperties(std::vector<VkExtensionProperties>&) const;

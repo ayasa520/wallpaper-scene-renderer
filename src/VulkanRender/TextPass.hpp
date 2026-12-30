@@ -82,6 +82,7 @@ public:
     std::string residencyKey() const override;
     bool canReuseForResidency(const VulkanPass& next_pass) const override;
     void absorbResidencyGraphState(const VulkanPass&) override;
+    bool prepareComposition(const Device&, CompositionTarget&) const override;
     bool referencesRenderTarget(std::string_view) const override;
     bool referencesTextLayer(int32_t) const override;
 

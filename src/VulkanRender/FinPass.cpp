@@ -22,8 +22,7 @@ void FinPass::setPresent(ImageParameters image, VkFormat format) {
 }
 
 void FinPass::prepare(Scene& scene, const Device& device, RenderingResources&) {
-    // Presentation only transfers the graph result. A resource refresh
-    // needs the current allocation of that target and no drawing resources.
+    // Both presentation paths need the current logical result binding.
     m_result = {};
     const auto it = scene.renderTargets.find(SpecTex_Default);
     if (it != scene.renderTargets.end()) {
@@ -38,9 +37,18 @@ void FinPass::refreshResources(Scene& scene, const Device& device, RenderingReso
     prepare(scene, device, rr);
 }
 
+bool FinPass::prepareComposition(const Device&, CompositionTarget& target) const {
+    return target.ready();
+}
+
 void FinPass::execute(const Device& device, RenderingResources& rr) {
-    if (rr.scene != nullptr) {
+    if (rr.scene != nullptr)
         ResolveComposeMsaaIfNeeded(*rr.scene, device, rr);
+
+    if (rr.composition.active()) {
+        rr.composition.release(device, rr.command);
+        TraceRenderCommand(rr, "present-direct", "recorded", "present", m_present);
+        return;
     }
 
     executeImage(device, rr, m_result);

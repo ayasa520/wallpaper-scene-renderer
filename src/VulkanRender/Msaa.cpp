@@ -41,6 +41,10 @@ bool ResolveComposeMsaaIfNeeded(Scene& scene, const Device& device, RenderingRes
         return false;
     }
 
+    // The pre-pass acquired and cleared the current single-sample slot.
+    // Resolve to that same image even when an intermediate effect, rather
+    // than presentation, is the first reader of the resolved scene color.
+    const auto& destination = rr.composition.image(*resolved);
     auto&                   cmd = rr.command;
     VkImageSubresourceRange range {
         .aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -61,18 +65,18 @@ bool ResolveComposeMsaaIfNeeded(Scene& scene, const Device& device, RenderingRes
         },
         VkImageMemoryBarrier {
             .sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask    = 0,
+            .srcAccessMask    = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
             .dstAccessMask    = VK_ACCESS_TRANSFER_WRITE_BIT,
             // Resolve replaces the 1x image; discard prior destination contents.
             .oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED,
             .newLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            .image            = resolved->handle,
+            .image            = destination.handle,
             .subresourceRange = range,
         },
     };
-    cmd.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_DEPENDENCY_BY_REGION_BIT,
+                        0,
                         {},
                         {},
                         to_transfer);
@@ -98,7 +102,7 @@ bool ResolveComposeMsaaIfNeeded(Scene& scene, const Device& device, RenderingRes
     };
     cmd.ResolveImage(ms->handle,
                      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                     resolved->handle,
+                     destination.handle,
                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      regions);
 
@@ -119,7 +123,7 @@ bool ResolveComposeMsaaIfNeeded(Scene& scene, const Device& device, RenderingRes
             .dstAccessMask    = VK_ACCESS_SHADER_READ_BIT,
             .oldLayout        = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .newLayout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            .image            = resolved->handle,
+            .image            = destination.handle,
             .subresourceRange = range,
         },
     };
@@ -131,7 +135,7 @@ bool ResolveComposeMsaaIfNeeded(Scene& scene, const Device& device, RenderingRes
                         {},
                         after_resolve);
 
-    const auto command = TraceRenderCommand(rr, "compose-resolve", "recorded", def_name, *resolved);
+    const auto command = TraceRenderCommand(rr, "compose-resolve", "recorded", def_name, destination);
     TraceRenderCommandInput(rr, command, "resolve-source", ms_name, *ms, true);
     rr.msaa_compose_dirty = false;
     return true;

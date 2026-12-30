@@ -104,6 +104,7 @@ ExImageParameters::ExImageParameters(ExImageParameters&& o) noexcept
       handle(std::move(o.handle)),
       extent(o.extent),
       format(o.format),
+      usage(o.usage),
       fd(std::exchange(o.fd, -1)),
       handle_type(o.handle_type),
       drm_fourcc(o.drm_fourcc),
@@ -122,6 +123,7 @@ ExImageParameters& ExImageParameters::operator=(ExImageParameters&& o) noexcept 
     handle        = std::move(o.handle);
     extent        = o.extent;
     format        = o.format;
+    usage         = o.usage;
     fd            = std::exchange(o.fd, -1);
     handle_type   = o.handle_type;
     drm_fourcc    = o.drm_fourcc;
