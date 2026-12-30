@@ -471,6 +471,7 @@ std::size_t TextureKey::HashValue(const TextureKey& k) {
     utils::hash_combine(seed, k.sample.anisotropic);
     utils::hash_combine(seed, (int)k.sample_count);
     utils::hash_combine(seed, k.allocation_revision);
+    utils::hash_combine(seed, k.upscale_color);
     return seed;
 }
 
@@ -716,7 +717,26 @@ std::optional<ImageParameters> TextureCache::Query(const std::string& key,
         }
     }
 
-    auto image = CreateTex(target);
+    // A color chain keeps its logical texel dimensions and independent FBOs.
+    // Allocate the higher raster density only for its two composition slots.
+    // If the expanded image cannot be created, the original allocation is
+    // still a valid 1x sampling target for the layer and its readers.
+    std::optional<VmaImageParameters> image;
+    if (target.upscale_color) {
+        const auto& limits = m_device.limits();
+        const auto max_width = std::min(limits.maxImageDimension2D, limits.maxFramebufferWidth);
+        const auto max_height = std::min(limits.maxImageDimension2D, limits.maxFramebufferHeight);
+        if (static_cast<uint32_t>(target.width) <= max_width / 2 &&
+            static_cast<uint32_t>(target.height) <= max_height / 2) {
+            auto enlarged = target;
+            enlarged.width *= 2;
+            enlarged.height *= 2;
+            image = CreateTex(enlarged);
+        }
+        if (!image) LOG_WARN("Texture upscale target='%s' keeping native raster %dx%d",
+                             key.c_str(), target.width, target.height);
+    }
+    if (!image) image = CreateTex(target);
     if (!image) return std::nullopt;
     auto* query = replace;
     if (!query) {
@@ -732,9 +752,10 @@ std::optional<ImageParameters> TextureCache::Query(const std::string& key,
     if (target.usage != TexUsage::DEPTH) {
         m_pending_render_target_clears.push_back({ key, query->image });
         TraceTextureUpload("queue-clear", key, *query->image, VK_IMAGE_LAYOUT_UNDEFINED);
-        LOG_INFO("TextureCacheInitialClearQueued: key='%s' render-target=%dx%d mip-levels=%u "
+        LOG_INFO("TextureCacheInitialClearQueued: key='%s' render-target=%ux%u mip-levels=%u "
                  "transparent-black=true",
-                 key.c_str(), target.width, target.height, target.mipmap_level);
+                 key.c_str(), query->image->extent.width, query->image->extent.height,
+                 target.mipmap_level);
     }
     TraceRenderTargetAllocation(replace ? "replace" : "create", key, *query->image,
                                 query->generation, persist);
@@ -772,11 +793,11 @@ std::size_t TextureCache::EnhancementBytes() const {
     return total;
 }
 
-void TextureCache::BindUpscale(const std::string& key, ImageParameters& image, int mode,
+bool TextureCache::BindUpscale(const std::string& key, ImageParameters& image, int mode,
                                bool is_video, VkExtent2D content, double draw_width,
                                double draw_height) {
     const VkExtent2D size { image.extent.width, image.extent.height };
-    if (!mode || !image.view || draw_width <= 0 || draw_height <= 0) return;
+    if (!mode || !image.view || draw_width <= 0 || draw_height <= 0) return false;
     const bool enlarge =
         video::Upscale::Needed(content.width, content.height, draw_width, draw_height);
     // A restored static layer may be sampled far below its native size.
@@ -810,7 +831,7 @@ void TextureCache::BindUpscale(const std::string& key, ImageParameters& image, i
                 LOG_WARN("Texture upscale key='%s' video=%d source=%ux%u requested=%d active=0 "
                          "VkResult=%d, keeping original", key.c_str(), is_video, size.width,
                          size.height, mode, binding->status);
-                return;
+                return false;
             }
         }
         LOG_INFO("Texture upscale key='%s' video=%d source=%ux%u storage=%ux%u draw=%.0fx%.0f "
@@ -819,10 +840,11 @@ void TextureCache::BindUpscale(const std::string& key, ImageParameters& image, i
                  mode, binding->result ? mode : 0, enlarge ? 2u : 1u,
                  binding->result ? static_cast<size_t>(binding->result->Bytes()) : 0);
     }
-    if (!binding->result) return;
+    if (!binding->result) return false;
     image.handle = binding->result->Output();
     image.view = binding->result->View();
     image.mipmap_level = levels;
+    return enlarge;
 }
 
 void TextureCache::ForgetUpscale(VkImageView view) {

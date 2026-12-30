@@ -118,11 +118,18 @@ std::string SceneDestinationRenderTargetBaseName(int32_t width, int32_t height,
 
 static std::array<std::string, 2> SceneDestinationRenderTargetNames(
     const Scene& scene, int32_t layer_id, int32_t parent_id, bool private_output,
-    int32_t width, int32_t height, const TextureSample& sampler) {
+    const SceneRenderTarget& target) {
+    // A native-size layer and an enlarged one can share the same source.
+    // Their scratch slots must remain distinct throughout graph preparation.
+    const auto shared_name = [&](size_t slot) {
+        auto name = SceneDestinationRenderTargetBaseName(
+            target.width, target.height, target.sample, slot);
+        if (target.RequestsColorUpscale()) name += ".2x";
+        return name;
+    };
     std::array<std::string, 2> names {
-        private_output ? GenImageLayerCompositeTex(layer_id)
-                       : SceneDestinationRenderTargetBaseName(width, height, sampler, 0),
-        SceneDestinationRenderTargetBaseName(width, height, sampler, 1),
+        private_output ? GenImageLayerCompositeTex(layer_id) : shared_name(0),
+        shared_name(1),
     };
     std::array<uint32_t, 2> ancestor_collisions {};
     std::unordered_set<int32_t> visited;
@@ -169,7 +176,7 @@ std::array<std::string, 2> ResolveSceneDestinationRenderTargets(
     Scene& scene, int32_t layer_id, int32_t parent_id, bool private_output,
     const SceneRenderTarget& target) {
     const auto names = SceneDestinationRenderTargetNames(
-        scene, layer_id, parent_id, private_output, target.width, target.height, target.sample);
+        scene, layer_id, parent_id, private_output, target);
     // End the old slot lifetimes before looking up any replacement. When the last owner reruns
     // setup with the same name, the lookup must see a new descriptor and a fresh allocation;
     // another retained owner keeps the shared descriptor alive throughout the operation.

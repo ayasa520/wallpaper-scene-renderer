@@ -234,6 +234,8 @@ public:
     std::size_t SourceSlot() const;
     const std::string& SourceTarget() const;
     void SetDestinationTargets(std::string first_target, std::string second_target);
+    void SetColorUpscale(Scene&, bool enlarge);
+    void ResolveColorUpscale(Scene&, bool active) const;
     void RefreshDestinationTargets(
         Scene& scene, std::optional<std::array<int32_t, 2>> destination_extent = std::nullopt,
         std::optional<TextureSample> destination_sampler = std::nullopt);

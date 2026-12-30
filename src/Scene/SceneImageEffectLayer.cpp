@@ -221,6 +221,58 @@ void SceneImageEffectLayer::SetDestinationTargets(std::string first_target,
     m_pingpong_b = std::move(second_target);
 }
 
+void SceneImageEffectLayer::SetColorUpscale(Scene& scene, bool enlarge) {
+    const auto current = scene.renderTargets.find(m_pingpong_a);
+    if (current == scene.renderTargets.end()) return;
+    if (enlarge) {
+        // Only a sampled color chain can change raster density independently
+        // of its authored dimensions. A copy from the current destination to
+        // an explicit effect FBO requires matching physical pixel extents.
+        if (UsesDirectDraw() || IsFullscreen() || m_owner.Passthrough() ||
+            m_destination_uses_card_size || UsesShapeDraw()) enlarge = false;
+        for (const auto& effect : m_effects) {
+            if (!ShouldExecuteEffect(*effect)) continue;
+            for (const auto& command : effect->commands) {
+                if (command.cmd == SceneImageEffect::CmdType::Copy && !command.authored_src &&
+                    command.authored_dst) enlarge = false;
+            }
+        }
+    }
+    using State = SceneRenderTarget::ColorUpscale;
+    if (current->second.RequestsColorUpscale() == enlarge) {
+        // A new graph preparation can retry an earlier failed model allocation.
+        // A partial update without a source pass must keep its previous binding.
+        if (enlarge && (scene.renderGraphAllResourcesDirty || scene.renderGraphTopologyDirty)) {
+            current->second.color_upscale = State::Pending;
+            scene.renderTargets.at(m_pingpong_b).color_upscale = State::Pending;
+        }
+        return;
+    }
+    // Keep the stable private publication name and rebind only the two
+    // color slots. Re-running FBO setup here would also clear feedback history.
+    auto target = current->second;
+    target.color_upscale = enlarge ? State::Pending : State::Off;
+    target.allowReuse = true;
+    const bool private_output =
+        DeclaredFinalOutputCapability() != FinalOutputCapability::SceneAuthoredWriter;
+    const auto names = ResolveSceneDestinationRenderTargets(
+        scene, m_owner.Id(), m_owner.ParentId(), private_output, target);
+    SetDestinationTargets(names[0], names[1]);
+    scene.MarkRenderGraphTopologyDirty();
+}
+
+void SceneImageEffectLayer::ResolveColorUpscale(Scene& scene, bool active) const {
+    // A failed source allocation leaves the original image bound. Avoid a
+    // second large allocation for either effect slot in that case. A later
+    // writer may share one slot, so never resize it underneath prepared passes.
+    using State = SceneRenderTarget::ColorUpscale;
+    for (const auto* name : { &m_pingpong_a, &m_pingpong_b }) {
+        auto it = scene.renderTargets.find(*name);
+        if (it != scene.renderTargets.end() && it->second.color_upscale == State::Pending)
+            it->second.color_upscale = active ? State::Active : State::Failed;
+    }
+}
+
 void SceneImageEffectLayer::RefreshDestinationTargets(
     Scene& scene, std::optional<std::array<int32_t, 2>> destination_extent,
     std::optional<TextureSample> destination_sampler) {

@@ -459,6 +459,7 @@ private:
         // suffice: a same-key dimension change can require new destination slots and projection.
         // No GPU work is submitted between these CPU updates and the graph's resource handoff.
         m_scene->RefreshImageSourceTextures();
+        PrepareImageEffectUpscaling(*m_scene);
         const bool requires_topology_rebuild = m_rg == nullptr || m_scene->renderGraphTopologyDirty;
         if (m_rg) {
             if (requires_topology_rebuild) {
@@ -865,6 +866,12 @@ private:
             // its pending refresh with old display geometry, source cards and target extents.
             // Unchanged descriptors remain inert, preserving script-authored sizes and history.
             m_scene->RefreshImageSourceTextures();
+            if (m_scene->imageUpscale || m_scene->videoUpscale) {
+                // Destination slots are part of graph identity. Resolve the
+                // actual camera crop before selecting them for the first draw.
+                m_render->UpdateCameraFillMode(*m_scene, m_fillmode);
+                PrepareImageEffectUpscaling(*m_scene);
+            }
 
             if (m_rg) {
                 m_render->clearLastRenderGraph(true);
