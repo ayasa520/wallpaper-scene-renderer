@@ -1278,7 +1278,7 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
             int32_t value {};
             if (msg->findInt32("value", &value)) {
                 auto& mode = property == PROPERTY_VIDEO_UPSCALE ? m_video_upscale : m_image_upscale;
-                mode = std::clamp(value, 0, 2);
+                mode = std::clamp(value, 0, property == PROPERTY_VIDEO_UPSCALE ? 4 : 2);
                 auto nmsg = CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_SET_UPSCALE);
                 nmsg->setInt32("video", m_video_upscale);
                 nmsg->setInt32("image", m_image_upscale);

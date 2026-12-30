@@ -26,6 +26,16 @@ namespace wallpaper
 {
 namespace vulkan
 {
+struct TextureEnhancement {
+    VkImageView source {};
+    int mode {};
+    bool video {};
+    bool enlarge {};
+    bool pending { true };
+    VkResult status { VK_SUCCESS };
+    std::shared_ptr<video::Upscale> result;
+};
+
 VkFormat ToVkType(TextureFormat tf) {
     switch (tf) {
     case TextureFormat::BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
@@ -756,63 +766,85 @@ void TextureCache::purgePendingUploads(std::string_view key) {
 
 std::size_t TextureCache::EnhancementBytes() const {
     std::size_t total = 0;
-    for (const auto& item : m_enhancements) total += item.result->Bytes();
+    for (const auto& item : m_enhancements)
+        if (item->result) total += item->result->Bytes();
     return total;
 }
 
 void TextureCache::BindUpscale(const std::string& key, ImageParameters& image, int mode,
                                bool is_video, double draw_width, double draw_height) {
     const VkExtent2D size { image.extent.width, image.extent.height };
-    if (!mode || !image.view || !video::Upscale::Needed(size.width, size.height,
-                                                       draw_width, draw_height)) return;
-    // Cache by the physical source. Data bindings for the same key never
-    // enter this path. Keep the result across a graph rebuild even if the
-    // old passes have already been released when their replacements bind.
-    for (auto& item : m_enhancements) {
-        if (item.source != image.view || item.mode != mode) continue;
-        image.upscale = item.result;
-        break;
+    if (!mode || !image.view || draw_width <= 0 || draw_height <= 0) return;
+    const bool enlarge = video::Upscale::Needed(size.width, size.height, draw_width, draw_height);
+    if (!enlarge && !is_video) return;
+    // A restored video can feed two layers at different magnifications.
+    // Cache the decision per physical source and scale. A failed allocation
+    // can be retried when a later graph refresh binds the source again.
+    auto& binding = image.upscale;
+    for (const auto& item : m_enhancements) {
+        if (item->source == image.view && item->mode == mode && item->enlarge == enlarge &&
+            item->status == VK_SUCCESS) {
+            binding = item;
+            break;
+        }
     }
-    if (!image.upscale) {
-        constexpr size_t limit = 256ull << 20;
-        const auto used = EnhancementBytes();
-        if (used >= limit) return;
-        for (int quality = mode; quality && !image.upscale; --quality)
-            image.upscale = video::Upscale::Create(*m_device.gpu(), *m_device.handle(),
-                m_device.graphics_queue().family_index, quality, size, VK_FORMAT_R8G8B8A8_UNORM,
-                image.view, limit - used);
+    if (!binding) {
+        binding = std::make_shared<TextureEnhancement>();
+        binding->source = image.view;
+        binding->mode = mode;
+        binding->video = is_video;
+        binding->enlarge = enlarge;
+        m_enhancements.push_back(binding);
+        if (enlarge || mode >= video::Upscale::SoftRestore) {
+            binding->result = video::Upscale::Create(*m_device.gpu(), *m_device.handle(),
+                m_device.graphics_queue().family_index, mode, enlarge, size,
+                VK_FORMAT_R8G8B8A8_UNORM, binding->status, image.view);
+            if (!binding->result) {
+                LOG_WARN("Texture upscale key='%s' video=%d source=%ux%u requested=%d active=0 "
+                         "VkResult=%d, keeping original", key.c_str(), is_video, size.width,
+                         size.height, mode, binding->status);
+                return;
+            }
+        }
         LOG_INFO("Texture upscale key='%s' video=%d source=%ux%u draw=%.0fx%.0f requested=%d "
-                 "active=%d bytes=%zu", key.c_str(), is_video, size.width, size.height,
-                 draw_width, draw_height, mode, image.upscale ? image.upscale->Mode() : 0,
-                 image.upscale ? static_cast<size_t>(image.upscale->Bytes()) : 0);
-        if (!image.upscale) return;
-        m_enhancements.push_back({ image.view, image.upscale, mode, is_video, true });
+                 "active=%d scale=%u bytes=%zu", key.c_str(), is_video, size.width, size.height,
+                 draw_width, draw_height, mode, binding->result ? mode : 0, enlarge ? 2u : 1u,
+                 binding->result ? static_cast<size_t>(binding->result->Bytes()) : 0);
     }
-    image.handle = image.upscale->Output();
-    image.view = image.upscale->View();
+    if (!binding->result) return;
+    image.handle = binding->result->Output();
+    image.view = binding->result->View();
     image.mipmap_level = 1;
 }
 
 void TextureCache::ForgetUpscale(VkImageView view) {
-    std::erase_if(m_enhancements, [view](const auto& item) { return item.source == view; });
+    std::erase_if(m_enhancements, [view](const auto& item) { return item->source == view; });
 }
 
 void TextureCache::VideoUploaded(VkImageView view) {
     for (auto& item : m_enhancements) {
-        if (item.video && item.source == view) item.pending = true;
+        if (item->video && item->source == view) item->pending = true;
     }
 }
 
-void TextureCache::RecordUpscales(vvk::CommandBuffer& cmd) {
+VideoUpscaleStatus TextureCache::RecordUpscales(vvk::CommandBuffer& cmd, int video_mode) {
     // The previous fence has retired and all current bindings now exist.
     // Entries held only by this cache have no remaining readers.
-    std::erase_if(m_enhancements, [](auto& item) { return item.result.use_count() == 1; });
-    for (auto& item : m_enhancements) {
-        if (!item.pending) continue;
-        item.result->Record(*cmd);
-        if (!item.video) m_static_uploads.push_back(item.result);
-        item.pending = false;
+    std::erase_if(m_enhancements, [](const auto& item) { return item.use_count() == 1; });
+    VideoUpscaleStatus state { .mode = video_mode };
+    for (const auto& item : m_enhancements) {
+        if (item->video && item->mode == video_mode) {
+            if (item->status != VK_SUCCESS) state.error = item->status;
+            else if (!item->result) ++state.skipped;
+            else if (item->enlarge) ++state.upscaled;
+            else ++state.restored;
+        }
+        if (!item->result || !item->pending) continue;
+        item->result->Record(*cmd);
+        if (!item->video) m_static_uploads.push_back(item->result);
+        item->pending = false;
     }
+    return state;
 }
 
 void TextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
@@ -861,7 +893,9 @@ std::size_t TextureCache::GetTrackedBytes() const {
 }
 
 std::size_t TextureCache::GetTrackedImageCount() const {
-    std::size_t total = (m_transparent_pixel ? 1u : 0u) + m_enhancements.size();
+    std::size_t total = m_transparent_pixel ? 1u : 0u;
+    for (const auto& item : m_enhancements)
+        if (item->result) ++total;
     for (const auto& [_, texture] : m_tex_map) {
         total += texture.images.slots.size();
     }

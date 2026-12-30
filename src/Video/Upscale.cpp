@@ -47,26 +47,42 @@ struct Image {
     }
 };
 
+// A band writes [first,end) in the frame. Overlapping feature rows start
+// at origin and are discarded after their contribution to those pixels.
+struct Band {
+    int32_t origin, first, end;
+};
+
 struct Pass {
     VkDescriptorSet set {};
     VkPipeline      pipeline {};
     Image*          dst {};
+};
+
+struct Stage {
+    std::vector<Pass> passes;
+    uint32_t          scale;
 };
 } // namespace
 
 struct Upscale::Impl {
     VkDevice                         device;
     VkPhysicalDeviceMemoryProperties memory {};
-    VkDeviceSize                     remaining {};
-    int                              mode {};
+    VkResult                         error { VK_SUCCESS };
+    uint32_t                         scale {}, rows {}, halo {}, band_height {};
     VkExtent2D                       size {};
     VkSampler                        sampler {};
     VkDescriptorPool                 pool {};
     VkDescriptorSetLayout            bindings {};
     VkPipelineLayout                 layout {};
-    Image                            input, output;
+    Image                            input, restored, output;
     std::array<Image, 8>             scratch {};
-    std::vector<Pass>                passes;
+    std::vector<Stage>               stages;
+
+    bool succeeded(VkResult result) {
+        error = result;
+        return result == VK_SUCCESS;
+    }
 
     bool allocate(Image& image, VkExtent2D extent, VkFormat format, VkImageUsageFlags usage) {
         VkImageCreateInfo info { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -76,69 +92,95 @@ struct Upscale::Impl {
         info.mipLevels = info.arrayLayers = 1;
         info.samples                      = VK_SAMPLE_COUNT_1_BIT;
         info.usage                        = VK_IMAGE_USAGE_SAMPLED_BIT | usage;
-        if (vkCreateImage(device, &info, nullptr, &image.handle) != VK_SUCCESS) return false;
+        if (! succeeded(vkCreateImage(device, &info, nullptr, &image.handle))) return false;
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(device, image.handle, &req);
-        if (req.size > remaining) return false;
         VkMemoryAllocateInfo alloc { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
         alloc.allocationSize = req.size;
+        error                = VK_ERROR_FEATURE_NOT_PRESENT;
         for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
             if ((req.memoryTypeBits & (1u << i)) &&
                 (memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
                 alloc.memoryTypeIndex = i;
-                if (vkAllocateMemory(device, &alloc, nullptr, &image.memory) == VK_SUCCESS) break;
+                if (succeeded(vkAllocateMemory(device, &alloc, nullptr, &image.memory))) break;
+                if (error != VK_ERROR_OUT_OF_DEVICE_MEMORY) return false;
             }
         }
-        if (! image.memory ||
-            vkBindImageMemory(device, image.handle, image.memory, 0) != VK_SUCCESS)
+        if (error != VK_SUCCESS ||
+            ! succeeded(vkBindImageMemory(device, image.handle, image.memory, 0)))
             return false;
-        remaining -= req.size;
         image.bytes = req.size;
         VkImageViewCreateInfo view { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
         view.image            = image.handle;
         view.viewType         = VK_IMAGE_VIEW_TYPE_2D;
         view.format           = format;
         view.subresourceRange = color;
-        return vkCreateImageView(device, &view, nullptr, &image.view) == VK_SUCCESS;
+        return succeeded(vkCreateImageView(device, &view, nullptr, &image.view));
+    }
+
+    bool allocate_features(size_t count) {
+        // Bound the working set by reusing feature maps across horizontal
+        // bands and both networks. A failed device allocation can be retried
+        // with fewer rows without changing the model or output dimensions.
+        for (uint32_t height = std::min(size.height, 512u);; height /= 2) {
+            const auto core  = height == size.height ? height : height - 2 * halo;
+            const auto bands = (size.height + core - 1) / core;
+            rows             = (size.height + bands - 1) / bands;
+            band_height      = bands == 1 ? rows : rows + 2 * halo;
+            size_t i         = 0;
+            for (; i < count; ++i) {
+                if (! allocate(scratch[i],
+                               { size.width, band_height },
+                               feature_format,
+                               VK_IMAGE_USAGE_STORAGE_BIT))
+                    break;
+            }
+            if (i == count) return true;
+            if (error != VK_ERROR_OUT_OF_DEVICE_MEMORY || height / 2 <= 2 * halo) return false;
+            for (auto& image : scratch) image.destroy(device);
+        }
     }
 
     bool setup(uint32_t count) {
         VkSamplerCreateInfo s { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
         s.magFilter = s.minFilter = VK_FILTER_LINEAR;
         s.addressModeU = s.addressModeV = s.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        if (vkCreateSampler(device, &s, nullptr, &sampler) != VK_SUCCESS) return false;
+        if (! succeeded(vkCreateSampler(device, &s, nullptr, &sampler))) return false;
         constexpr auto               sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         constexpr auto               storage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         VkDescriptorSetLayoutBinding b[]     = {
-            { 0, sampled, 7, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 0, sampled, 8, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
             { 1, storage, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
         };
         VkDescriptorSetLayoutCreateInfo set { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
         set.bindingCount = 2;
         set.pBindings    = b;
-        if (vkCreateDescriptorSetLayout(device, &set, nullptr, &bindings) != VK_SUCCESS)
+        if (! succeeded(vkCreateDescriptorSetLayout(device, &set, nullptr, &bindings)))
             return false;
         VkPipelineLayoutCreateInfo pl { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         pl.setLayoutCount = 1;
         pl.pSetLayouts    = &bindings;
-        if (vkCreatePipelineLayout(device, &pl, nullptr, &layout) != VK_SUCCESS) return false;
-        VkDescriptorPoolSize       sizes[] = { { sampled, count * 7 }, { storage, count } };
+        const VkPushConstantRange range { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Band) };
+        pl.pushConstantRangeCount = 1;
+        pl.pPushConstantRanges    = &range;
+        if (! succeeded(vkCreatePipelineLayout(device, &pl, nullptr, &layout))) return false;
+        VkDescriptorPoolSize       sizes[] = { { sampled, count * 8 }, { storage, count } };
         VkDescriptorPoolCreateInfo dp { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         dp.maxSets       = count;
         dp.poolSizeCount = 2;
         dp.pPoolSizes    = sizes;
-        return vkCreateDescriptorPool(device, &dp, nullptr, &pool) == VK_SUCCESS;
+        return succeeded(vkCreateDescriptorPool(device, &dp, nullptr, &pool));
     }
 
-    bool build(Kernel kernel, Image& dst, const std::array<VkImageView, 7>& views) {
-        auto& pass = passes.emplace_back();
+    bool build(Stage& stage, Kernel kernel, Image& dst, const std::array<VkImageView, 8>& views) {
+        auto& pass = stage.passes.emplace_back();
         pass.dst   = &dst;
         VkDescriptorSetAllocateInfo alloc { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
         alloc.descriptorPool     = pool;
         alloc.descriptorSetCount = 1;
         alloc.pSetLayouts        = &bindings;
-        if (vkAllocateDescriptorSets(device, &alloc, &pass.set) != VK_SUCCESS) return false;
-        VkDescriptorImageInfo read[7];
+        if (! succeeded(vkAllocateDescriptorSets(device, &alloc, &pass.set))) return false;
+        VkDescriptorImageInfo read[8];
         for (size_t i = 0; i < views.size(); ++i) read[i] = { sampler, views[i], read_layout };
         VkDescriptorImageInfo write { VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL };
         VkWriteDescriptorSet  writes[] = {
@@ -147,7 +189,7 @@ struct Upscale::Impl {
               pass.set,
               0,
               0,
-              7,
+              8,
               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
               read,
               nullptr,
@@ -168,7 +210,7 @@ struct Upscale::Impl {
         code.codeSize = kernel.size_bytes();
         code.pCode    = kernel.data();
         VkShaderModule module {};
-        if (vkCreateShaderModule(device, &code, nullptr, &module) != VK_SUCCESS) return false;
+        if (! succeeded(vkCreateShaderModule(device, &code, nullptr, &module))) return false;
         VkComputePipelineCreateInfo p { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
         p.layout       = layout;
         p.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -178,7 +220,76 @@ struct Upscale::Impl {
         const auto result =
             vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &p, nullptr, &pass.pipeline);
         vkDestroyShaderModule(device, module, nullptr);
-        return result == VK_SUCCESS;
+        return succeeded(result);
+    }
+
+    bool add_stage(std::span<const Kernel> convolutions, Kernel finish, VkImageView source,
+                   Image& dst, uint32_t factor, VkImageView original = VK_NULL_HANDLE) {
+        auto& stage = stages.emplace_back();
+        stage.scale = factor;
+        // S only samples its predecessor and can ping-pong between two
+        // images. Both M networks feed seven maps into a 1x1 convolution.
+        const size_t maps = convolutions.size() == std::size(modelS) ? 2 : scratch.size();
+        std::array<VkImageView, 8> reads;
+        for (size_t i = 0; i < convolutions.size(); ++i) {
+            reads.fill(source);
+            if (i == 7) {
+                for (size_t j = 0; j < 7; ++j) reads[j] = scratch[j].view;
+            } else if (i) {
+                reads[0] = scratch[(i - 1) % maps].view;
+            }
+            if (! build(stage, convolutions[i], scratch[i % maps], reads)) return false;
+        }
+        reads.fill(source);
+        if (factor == 2) {
+            reads[1] = scratch[(convolutions.size() - 1) % maps].view;
+            // Interpolating alpha from the half-float restoration target
+            // can round differently from filtering the original UNORM.
+            if (original) reads[2] = original;
+        } else {
+            // Restore adds the RGB correction to MAIN in its final 1x1 pass.
+            for (size_t j = 0; j < 7; ++j) reads[j + 1] = scratch[j].view;
+        }
+        return build(stage, finish, dst, reads);
+    }
+
+    bool initialize(int mode, VkFormat format, VkImageView source) {
+        const bool restore = mode >= SoftRestore;
+        const bool soft    = mode == SoftRestore;
+        const bool enlarge = scale == 2;
+        const bool small   = mode == 1;
+        halo               = small ? 4 : 7;
+        if (! source) {
+            if (! allocate(input, size, format, VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return false;
+            source = input.view;
+        }
+        if (! allocate(output,
+                       { size.width * scale, size.height * scale },
+                       result_format,
+                       VK_IMAGE_USAGE_STORAGE_BIT |
+                           (input.handle ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0)))
+            return false;
+        if (restore && enlarge &&
+            ! allocate(restored, size, feature_format, VK_IMAGE_USAGE_STORAGE_BIT))
+            return false;
+        if (! allocate_features(small ? 2 : (enlarge ? 8 : 7))) return false;
+        const std::span<const Kernel> up =
+            small ? std::span<const Kernel>(modelS) : std::span<const Kernel>(modelM);
+        if (! setup((restore ? std::size(modelSoft) + 1 : 0) + (enlarge ? up.size() + 1 : 0)))
+            return false;
+        if (restore) {
+            const Kernel finish =
+                enlarge ? (soft ? Kernel(finishSoft_rgba16f) : Kernel(finishRestore_rgba16f))
+                        : (soft ? Kernel(finishSoft_rgba8) : Kernel(finishRestore_rgba8));
+            if (! add_stage(soft ? modelSoft : modelRestore,
+                            finish,
+                            source,
+                            enlarge ? restored : output,
+                            1))
+                return false;
+            return ! enlarge || add_stage(up, shuffleRestored, restored.view, output, 2, source);
+        }
+        return add_stage(up, shuffle, source, output, 2);
     }
 };
 
@@ -190,8 +301,9 @@ Upscale::~Upscale() {
 
 void Upscale::ReleaseScratch() {
     auto& r = *impl_;
-    for (auto& pass : r.passes) vkDestroyPipeline(r.device, pass.pipeline, nullptr);
-    r.passes.clear();
+    for (auto& stage : r.stages)
+        for (auto& pass : stage.passes) vkDestroyPipeline(r.device, pass.pipeline, nullptr);
+    r.stages.clear();
     vkDestroyDescriptorPool(r.device, r.pool, nullptr);
     vkDestroyPipelineLayout(r.device, r.layout, nullptr);
     vkDestroyDescriptorSetLayout(r.device, r.bindings, nullptr);
@@ -201,6 +313,7 @@ void Upscale::ReleaseScratch() {
     r.bindings = {};
     r.sampler  = {};
     for (auto& image : r.scratch) image.destroy(r.device);
+    r.restored.destroy(r.device);
     r.input.destroy(r.device);
 }
 
@@ -209,18 +322,20 @@ bool Upscale::Needed(uint32_t w, uint32_t h, double dw, double dh) {
 }
 
 std::shared_ptr<Upscale> Upscale::Create(VkPhysicalDevice gpu, VkDevice device, uint32_t family,
-                                         int mode, VkExtent2D size, VkFormat format,
-                                         VkImageView source, VkDeviceSize budget) {
+                                         int mode, bool enlarge, VkExtent2D size, VkFormat format,
+                                         VkResult& status, VkImageView source) {
+    status            = VK_ERROR_FEATURE_NOT_PRESENT;
     const auto [w, h] = size;
-    if (! w || ! h || mode < 1 || mode > 2 || uint64_t(w) * h > budget / 32) return {};
-    uint32_t count = 0;
+    if (! w || ! h || mode < 1 || mode > Restore || (! enlarge && mode < SoftRestore)) return {};
+    const auto scale = enlarge ? 2u : 1u;
+    uint32_t   count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, nullptr);
     std::vector<VkQueueFamilyProperties> queues(count);
     vkGetPhysicalDeviceQueueFamilyProperties(gpu, &count, queues.data());
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(gpu, &props);
     if (family >= count || ! (queues[family].queueFlags & VK_QUEUE_COMPUTE_BIT) ||
-        std::max(w, h) > props.limits.maxImageDimension2D / 2)
+        std::max(w, h) > props.limits.maxImageDimension2D / scale)
         return {};
     auto supports = [&](VkFormat fmt, VkFormatFeatureFlags required) {
         VkFormatProperties f;
@@ -238,39 +353,13 @@ std::shared_ptr<Upscale> Upscale::Create(VkPhysicalDevice gpu, VkDevice device, 
     auto  result = std::shared_ptr<Upscale>(new Upscale(device));
     auto& r      = *result->impl_;
     vkGetPhysicalDeviceMemoryProperties(gpu, &r.memory);
-    r.remaining = budget;
-    r.mode      = mode;
-    r.size      = size;
-    if (! source) {
-        if (! r.allocate(r.input, size, format, VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return {};
-        source = r.input.view;
-    }
-    if (! r.allocate(r.output,
-                     { w * 2, h * 2 },
-                     result_format,
-                     VK_IMAGE_USAGE_STORAGE_BIT |
-                         (r.input.handle ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0)))
+    r.size  = size;
+    r.scale = scale;
+    if (! r.initialize(mode, format, source)) {
+        status = r.error;
         return {};
-    // S only reads its predecessor. M keeps all seven feature maps live
-    // for the final 1x1 convolution, so those images cannot alias.
-    const size_t maps = mode == 1 ? 2 : 8;
-    for (size_t i = 0; i < maps; ++i)
-        if (! r.allocate(r.scratch[i], size, feature_format, VK_IMAGE_USAGE_STORAGE_BIT)) return {};
-    std::span<const Kernel> kernels =
-        mode == 1 ? std::span<const Kernel>(modelS) : std::span<const Kernel>(modelM);
-    if (! r.setup(kernels.size())) return {};
-    std::array<VkImageView, 7> reads;
-    for (size_t i = 0; i < kernels.size(); ++i) {
-        const bool last = i + 1 == kernels.size();
-        reads.fill(source);
-        if (last)
-            reads[1] = r.scratch[(i - 1) % maps].view;
-        else if (i == 7) {
-            for (size_t j = 0; j < reads.size(); ++j) reads[j] = r.scratch[j].view;
-        } else if (i)
-            reads[0] = r.scratch[(i - 1) % maps].view;
-        if (! r.build(kernels[i], last ? r.output : r.scratch[i % maps], reads)) return {};
     }
+    status = VK_SUCCESS;
     return result;
 }
 
@@ -305,26 +394,59 @@ void Upscale::Record(VkCommandBuffer cmd) {
         ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cmd, transfer, compute, 0, 1, &ready, 0, nullptr, 0, nullptr);
     }
-    for (const auto& pass : r.passes) {
-        const bool last  = pass.dst == &r.output;
-        const bool blit  = last && r.input.handle;
-        const auto scale = last ? 2u : 1u;
-        // Submissions share these images. Discard pixels only once earlier
-        // readers (including a previous frame's blit or draw) have finished.
+    for (const auto& stage : r.stages) {
+        auto*      dst  = stage.passes.back().dst;
+        const bool last = dst == &r.output;
+        const bool blit = last && r.input.handle;
+        // Transition the full-frame destination once. Discarding it between
+        // bands would also discard rows already written by this stage.
         transition(cmd,
-                   pass.dst->handle,
+                   dst->handle,
                    VK_IMAGE_LAYOUT_UNDEFINED,
                    VK_IMAGE_LAYOUT_GENERAL,
                    last ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : compute,
                    0,
                    compute,
                    VK_ACCESS_SHADER_WRITE_BIT);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.pipeline);
-        vkCmdBindDescriptorSets(
-            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r.layout, 0, 1, &pass.set, 0, nullptr);
-        vkCmdDispatch(cmd, (scale * r.size.width + 7) / 8, (scale * r.size.height + 7) / 8, 1);
+        for (uint32_t first = 0; first < r.size.height; first += r.rows) {
+            // Each 3x3 pass expands the receptive field by one pixel. Move
+            // the first/last bands against the physical edge so every pass
+            // clamps to the same texel as a full-frame dispatch would.
+            const auto origin =
+                std::min(first > r.halo ? first - r.halo : 0, r.size.height - r.band_height);
+            const auto end = std::min(first + r.rows, r.size.height);
+            const Band band { int32_t(origin), int32_t(first), int32_t(end) };
+            vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(band), &band);
+            for (const auto& pass : stage.passes) {
+                const bool finish = pass.dst == dst;
+                if (! finish)
+                    transition(cmd,
+                               pass.dst->handle,
+                               VK_IMAGE_LAYOUT_UNDEFINED,
+                               VK_IMAGE_LAYOUT_GENERAL,
+                               compute,
+                               0,
+                               compute,
+                               VK_ACCESS_SHADER_WRITE_BIT);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pass.pipeline);
+                vkCmdBindDescriptorSets(
+                    cmd, VK_PIPELINE_BIND_POINT_COMPUTE, r.layout, 0, 1, &pass.set, 0, nullptr);
+                const auto width  = finish ? r.size.width * stage.scale : r.size.width;
+                const auto height = finish ? (end - first) * stage.scale : r.band_height;
+                vkCmdDispatch(cmd, (width + 7) / 8, (height + 7) / 8, 1);
+                if (! finish)
+                    transition(cmd,
+                               pass.dst->handle,
+                               VK_IMAGE_LAYOUT_GENERAL,
+                               read_layout,
+                               compute,
+                               VK_ACCESS_SHADER_WRITE_BIT,
+                               compute,
+                               VK_ACCESS_SHADER_READ_BIT);
+            }
+        }
         transition(cmd,
-                   pass.dst->handle,
+                   dst->handle,
                    VK_IMAGE_LAYOUT_GENERAL,
                    blit ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : read_layout,
                    compute,
@@ -335,11 +457,11 @@ void Upscale::Record(VkCommandBuffer cmd) {
 }
 
 VkDeviceSize Upscale::Bytes() const {
-    auto bytes = impl_->input.bytes + impl_->output.bytes;
+    auto bytes = impl_->input.bytes + impl_->restored.bytes + impl_->output.bytes;
     for (auto& image : impl_->scratch) bytes += image.bytes;
     return bytes;
 }
 VkImage     Upscale::Output() const { return impl_->output.handle; }
 VkImageView Upscale::View() const { return impl_->output.view; }
-int         Upscale::Mode() const { return impl_->mode; }
+uint32_t    Upscale::Scale() const { return impl_->scale; }
 } // namespace wallpaper::video

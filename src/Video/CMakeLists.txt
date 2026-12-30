@@ -41,12 +41,6 @@ endif()
 message(STATUS "Video decoding: ${video_backends}")
 set_property(TARGET wpVideo PROPERTY POSITION_INDEPENDENT_CODE ON)
 
-if(BUILD_TESTING)
-    add_executable(video_decode_test tests/video_decode_test.cpp)
-    target_link_libraries(video_decode_test PRIVATE wpVideo)
-    add_test(NAME video_decode COMMAND video_decode_test)
-endif()
-
 # Keep model translation out of the playback path. Both the standalone
 # video renderer and the scene renderer use the same embedded kernels.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -59,6 +53,8 @@ add_custom_command(
             "${WP_GLSLANG}" "${upscale_shaders}"
     DEPENDS shaders/compile.py shaders/Anime4K_Upscale_CNN_x2_S.glsl
             shaders/Anime4K_Upscale_CNN_x2_M.glsl
+            shaders/Anime4K_Restore_CNN_Soft_M.glsl
+            shaders/Anime4K_Restore_CNN_M.glsl
     VERBATIM)
 add_library(wpUpscale STATIC Upscale.cpp "${upscale_shaders}")
 target_include_directories(wpUpscale PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" PUBLIC include)
@@ -66,3 +62,12 @@ target_compile_features(wpUpscale PUBLIC cxx_std_20)
 target_link_libraries(wpUpscale PUBLIC Vulkan::Vulkan)
 set_property(TARGET wpUpscale PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(wpVideoVulkan INTERFACE wpUpscale)
+
+if(BUILD_TESTING)
+    add_executable(video_decode_test tests/video_decode_test.cpp)
+    target_link_libraries(video_decode_test PRIVATE wpVideo)
+    add_test(NAME video_decode COMMAND video_decode_test)
+    add_executable(video_upscale_test tests/video_upscale_test.cpp)
+    target_link_libraries(video_upscale_test PRIVATE wpUpscale PkgConfig::WP_VIDEO)
+    add_test(NAME video_upscale COMMAND video_upscale_test)
+endif()

@@ -12,10 +12,13 @@ namespace wallpaper::video
 class Upscale {
 public:
     static bool Needed(uint32_t width, uint32_t height, double draw_width, double draw_height);
+    // S and M are magnification-only. Both restoration modes can also
+    // produce a native-resolution frame without the second network.
+    static constexpr int            SoftRestore = 3;
+    static constexpr int            Restore     = 4;
     static std::shared_ptr<Upscale> Create(VkPhysicalDevice gpu, VkDevice device, uint32_t family,
-                                           int mode, VkExtent2D size, VkFormat format,
-                                           VkImageView  source = VK_NULL_HANDLE,
-                                           VkDeviceSize budget = 256ull << 20);
+                                           int mode, bool enlarge, VkExtent2D size, VkFormat format,
+                                           VkResult& status, VkImageView source = VK_NULL_HANDLE);
     ~Upscale();
     VkImage      BeginUpload(VkCommandBuffer cmd);
     void         Record(VkCommandBuffer cmd);
@@ -23,7 +26,7 @@ public:
     VkDeviceSize Bytes() const;
     VkImage      Output() const;
     VkImageView  View() const;
-    int          Mode() const;
+    uint32_t     Scale() const;
 
 private:
     struct Impl;

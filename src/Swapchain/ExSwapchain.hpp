@@ -39,6 +39,16 @@ struct ExPlane {
     uint32_t offset { 0 };
 };
 
+// Populated by the rendering thread before publishing a slot. Report the
+// bindings retained by this frame, including mixed 1x/2x video layers.
+struct VideoUpscaleStatus {
+    int32_t  mode {};
+    uint32_t upscaled {};
+    uint32_t restored {};
+    uint32_t skipped {};
+    int32_t  error {};
+};
+
 struct ExHandle {
     constexpr static std::size_t MAX_PLANES { 4 };
     constexpr static uint64_t    INVALID_DRM_MODIFIER { std::numeric_limits<uint64_t>::max() };
@@ -53,6 +63,7 @@ struct ExHandle {
     uint32_t    n_planes { 0 };
     bool        premultiplied { false };
     std::array<ExPlane, MAX_PLANES> planes {};
+    VideoUpscaleStatus video_upscale {};
 
     ExHandle() = default;
     ExHandle(int id): m_id(id) {};

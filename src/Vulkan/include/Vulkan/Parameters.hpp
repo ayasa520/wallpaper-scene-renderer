@@ -15,6 +15,8 @@ namespace video { class Upscale; }
 namespace vulkan
 {
 
+struct TextureEnhancement;
+
 struct QueueParameters {
     vvk::Queue handle;
     uint32_t   family_index;
@@ -94,9 +96,9 @@ struct ImageParameters {
     // images continue to have their own owners and leave this target-specific reference empty.
     std::shared_ptr<const VmaImageParameters> allocation_owner;
 
-    // Only compatible color bindings retain an enhanced sampling image.
+    // Retain the decision as long as a prepared pass binds the color input.
     // Its logical extent and sampler continue to describe the source.
-    std::shared_ptr<video::Upscale> upscale;
+    std::shared_ptr<TextureEnhancement> upscale;
 
     ImageParameters()  = default;
     ImageParameters(const VmaImageParameters& o) noexcept

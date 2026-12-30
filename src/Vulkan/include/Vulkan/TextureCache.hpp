@@ -83,7 +83,7 @@ public:
                      double draw_width, double draw_height);
     void ForgetUpscale(VkImageView);
     void VideoUploaded(VkImageView);
-    void RecordUpscales(vvk::CommandBuffer&);
+    VideoUpscaleStatus RecordUpscales(vvk::CommandBuffer&, int video_mode);
     void RecordUploads(vvk::CommandBuffer&);
     void RetireCompletedUploads();
     void MarkShareReady(std::string_view key);
@@ -110,14 +110,7 @@ private:
         TextureSample      sample;
     };
 
-    struct Enhancement {
-        VkImageView source;
-        std::shared_ptr<video::Upscale> result;
-        int mode;
-        bool video;
-        bool pending;
-    };
-    std::vector<Enhancement> m_enhancements;
+    std::vector<std::shared_ptr<TextureEnhancement>> m_enhancements;
     std::vector<std::shared_ptr<video::Upscale>> m_static_uploads;
     std::size_t EnhancementBytes() const;
 

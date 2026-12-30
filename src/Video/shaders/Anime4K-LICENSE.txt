@@ -1,4 +1,4 @@
-Anime4K v3.2 Upscale CNN x2 (S and M)
+Anime4K v3.2 Upscale CNN x2 (S and M), v4.0 Restore CNN (Soft M and M)
 https://github.com/bloc97/Anime4K
 
 MIT License
