@@ -812,9 +812,22 @@ void BindImageColor(wallpaper::Scene& scene, const Device& device, const ShaderD
     if (source == scene.textures.end() || key.starts_with("util/")) return;
     const auto& texture = source->second;
     const int mode = texture.isVideo ? scene.videoUpscale : scene.imageUpscale;
-    if (!mode || texture.isSprite || texture.mipmap_larger ||
+    if (!mode || texture.isSprite ||
         texture.sample.magFilter != TextureFilter::LINEAR || images.slots[0].extent.depth != 1)
         return;
+    const auto extent = images.slots.front().extent;
+    VkExtent2D content { extent.width, extent.height };
+    if (texture.mipmap_larger) {
+        // The card crops a top-left rectangle out of a padded allocation.
+        // Use the visible pixels for the magnification test and convolution,
+        // keeping the allocation aspect ratio for the material's existing UVs.
+        if (texture.isVideo || texture.mapWidth <= 0 || texture.mapHeight <= 0 ||
+            texture.mapWidth > texture.width || texture.mapHeight > texture.height ||
+            static_cast<uint32_t>(texture.width) != extent.width ||
+            static_cast<uint32_t>(texture.height) != extent.height) return;
+        content = { static_cast<uint32_t>(texture.mapWidth),
+                    static_cast<uint32_t>(texture.mapHeight) };
+    }
     if (!texture.isVideo) {
         if (scene.textureResolution.drop_mip0) return;
         if (texture.format != TextureFormat::RGBA8 && texture.format != TextureFormat::RGB8 &&
@@ -841,7 +854,8 @@ void BindImageColor(wallpaper::Scene& scene, const Device& device, const ShaderD
                          scene.physicalOutputExtent[0] / cam->second->Width();
     const double height = static_cast<double>(layer->size[1]) * std::abs(scale.y()) *
                           scene.physicalOutputExtent[1] / cam->second->Height();
-    device.tex_cache().BindUpscale(key, images.slots.front(), mode, texture.isVideo, width, height);
+    device.tex_cache().BindUpscale(key, images.slots.front(), mode, texture.isVideo, content,
+                                   width, height);
 }
 
 bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& device,

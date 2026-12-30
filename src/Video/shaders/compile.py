@@ -10,7 +10,8 @@ import tempfile
 PREFIX = """#version 450
 layout(local_size_x=8, local_size_y=8) in;
 layout(binding=0) uniform sampler2D inputs[8];
-layout(push_constant) uniform Band { int origin; int first; int end; } band;
+layout(push_constant) uniform Band { int origin; int first; int end; int width; int height; } band;
+#define contentSize ivec2(band.width, band.height)
 #define invocation ivec2(gl_GlobalInvocationID.xy)
 """
 
@@ -26,8 +27,10 @@ void main() {
 #ifdef RESTORED
     base.a = textureLod(inputs[2], uv, 0).a;
 #endif
-    vec4 residual = texelFetch(inputs[1], p / 2 - ivec2(0, band.origin), 0);
-    base.rgb += residual[(p.y % 2) * 2 + (p.x % 2)];
+    if (all(lessThan(p / 2, contentSize))) {
+        vec4 residual = texelFetch(inputs[1], p / 2 - ivec2(0, band.origin), 0);
+        base.rgb += residual[(p.y % 2) * 2 + (p.x % 2)];
+    }
     imageStore(dst, p, base);
 }
 """
@@ -49,16 +52,20 @@ def convolution(block, *, finish=False, fmt="rgba16f"):
 """
     for i, name in enumerate(re.findall(r"^//!BIND (\w+)", block, re.M)):
         pixel = "globalPixel" if name == "MAIN" else "localPixel"
+        extent = "contentSize" if name == "MAIN" else f"textureSize(inputs[{i}], 0)"
         code += f"""
-#define {name}_texOff(d) texelFetch(inputs[{i}], clamp({pixel} + ivec2(d), ivec2(0), textureSize(inputs[{i}], 0) - 1), 0)
+#define {name}_texOff(d) texelFetch(inputs[{i}], clamp({pixel} + ivec2(d), ivec2(0), {extent} - 1), 0)
 #define {name}_tex(uv) texelFetch(inputs[{i}], {pixel}, 0)
 """
     code += block[block.index("#define"):]
     if finish:
         return code + """
 void main() {
-    if (globalPixel.x < imageSize(dst).x && globalPixel.y < band.end)
+    if (globalPixel.x >= imageSize(dst).x || globalPixel.y >= band.end) return;
+    if (all(lessThan(globalPixel, contentSize)))
         imageStore(dst, globalPixel, hook());
+    else
+        imageStore(dst, globalPixel, texelFetch(inputs[0], globalPixel, 0));
 }
 """
     return code + """

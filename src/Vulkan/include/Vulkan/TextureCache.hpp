@@ -80,10 +80,10 @@ public:
                                          bool persist = false);
 
     void BindUpscale(const std::string& key, ImageParameters&, int mode, bool is_video,
-                     double draw_width, double draw_height);
+                     VkExtent2D content, double draw_width, double draw_height);
     void ForgetUpscale(VkImageView);
     void VideoUploaded(VkImageView);
-    VideoUpscaleStatus RecordUpscales(vvk::CommandBuffer&, int video_mode);
+    FrameUpscaleStatus RecordUpscales(vvk::CommandBuffer&, int video_mode, int image_mode);
     void RecordUploads(vvk::CommandBuffer&);
     void RetireCompletedUploads();
     void MarkShareReady(std::string_view key);

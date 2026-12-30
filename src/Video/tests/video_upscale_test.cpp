@@ -3,6 +3,7 @@
 #include <glib.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <vector>
 
@@ -14,6 +15,7 @@ namespace
 // several band boundaries; every interior period must render identically.
 constexpr uint32_t width = 37, height = 1031, period = 31;
 constexpr size_t   pixels = width * height;
+constexpr size_t   mip_offset = 5 * pixels;
 using Pixel               = std::array<uint8_t, 4>;
 using Frame               = std::vector<Pixel>;
 
@@ -89,7 +91,7 @@ struct Fixture {
         // The upload and readback use disjoint ranges of one coherent
         // buffer. No window, external memory extensions or decoder needed.
         VkBufferCreateInfo b { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-        b.size  = pixels * sizeof(Pixel) * 5;
+        b.size  = (mip_offset + pixels) * sizeof(Pixel);
         b.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         g_assert_cmpint(vkCreateBuffer(device, &b, nullptr, &buffer), ==, VK_SUCCESS);
         VkMemoryRequirements req;
@@ -124,7 +126,8 @@ struct Fixture {
         return true;
     }
 
-    Frame run(int mode, bool enlarge) {
+    Frame run(int mode, bool enlarge, VkExtent2D content = { width, height },
+              uint32_t mip_levels = 1) {
         VkResult status;
         auto     effect = Upscale::Create(gpu,
                                           device,
@@ -133,7 +136,8 @@ struct Fixture {
                                           enlarge,
                                           { width, height },
                                           VK_FORMAT_R8G8B8A8_UNORM,
-                                          status);
+                                          status,
+                                          { VK_NULL_HANDLE, content, mip_levels });
         if (mode == 1 && ! effect && status == VK_ERROR_FEATURE_NOT_PRESENT) return {};
         g_assert_cmpint(status, ==, VK_SUCCESS);
         g_assert_nonnull(effect.get());
@@ -152,6 +156,14 @@ struct Fixture {
         copy.imageExtent  = { width * scale, height * scale, 1 };
         vkCmdCopyImageToBuffer(
             cmd, effect->Output(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        if (mip_levels > 1) {
+            copy.bufferOffset              = mip_offset * sizeof(Pixel);
+            copy.imageSubresource.mipLevel = mip_levels - 1;
+            copy.imageExtent = { std::max(1u, width * scale >> (mip_levels - 1)),
+                                 std::max(1u, height * scale >> (mip_levels - 1)), 1 };
+            vkCmdCopyImageToBuffer(
+                cmd, effect->Output(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+        }
         VkMemoryBarrier read { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         read.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -171,12 +183,21 @@ struct Fixture {
         submit.pCommandBuffers    = &cmd;
         g_assert_cmpint(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE), ==, VK_SUCCESS);
         g_assert_cmpint(vkQueueWaitIdle(queue), ==, VK_SUCCESS);
+        // A static texture retains only the final sampling image once
+        // its upload fence signals. Later draws keep using the same view.
+        const auto bytes  = effect->Bytes();
+        const auto output = effect->Output();
+        const auto view   = effect->View();
+        effect->ReleaseScratch();
+        g_assert_true(effect->Output() == output && effect->View() == view);
+        g_assert_cmpuint(effect->Bytes(), >, 0);
+        g_assert_cmpuint(effect->Bytes(), <, bytes);
         auto       out    = mapped + pixels;
         const auto stride = width * scale;
         // Ignore the physical image edges. Interior rows see identical
         // input over the full receptive field of both networks. Normalized
         // texture coordinates may differ by one UNORM step after filtering.
-        for (uint32_t y = 16 * scale; y < (height - period - 16) * scale; ++y) {
+        for (uint32_t y = 16 * scale; y + (period + 16) * scale < content.height * scale; ++y) {
             for (uint32_t x = 0; x < stride; ++x) {
                 const auto& a = out[y * stride + x];
                 const auto& b = out[(y + period * scale) * stride + x];
@@ -223,6 +244,32 @@ void CheckBands() {
     const auto native_soft = fixture.run(Upscale::SoftRestore, false);
     const auto native      = fixture.run(Upscale::Restore, false);
     g_assert_true(native != native_soft);
+
+    // A padded image uses the same UV rectangle at either scale.
+    constexpr VkExtent2D content { 31, 731 };
+    const auto large  = fixture.run(Upscale::Restore, true, content);
+    for (size_t i = 0; i < large.size(); ++i)
+        g_assert_cmpuint(large[i][3], ==, m[i][3]);
+
+    // A linear alpha ramp survives successive bilinear blits, including
+    // across odd extents. Check the last level after four UNORM roundings.
+    constexpr uint32_t levels = 5, last_width = width >> (levels - 1);
+    for (size_t i = 0; i < pixels; ++i) fixture.mapped[i][3] = uint8_t((i % width) * 6);
+    const auto padded = fixture.run(Upscale::Restore, false, content, levels);
+    for (size_t i = 0; i < last_width * (height >> (levels - 1)); ++i) {
+        const double x = (i % last_width + 0.5) * width / last_width - 0.5;
+        g_assert_cmpfloat(std::abs(fixture.mapped[mip_offset + i][3] - x * 6), <=, 2.0);
+    }
+    // Poison the unused area to detect convolution past the card's last texel.
+    for (size_t i = 0; i < pixels; ++i) {
+        if (i % width < content.width && i / width < content.height) continue;
+        g_assert_true(padded[i] == fixture.mapped[i]);
+        fixture.mapped[i] = { 255, 0, 255, 0 };
+    }
+    const auto changed = fixture.run(Upscale::Restore, false, content);
+    for (uint32_t y = 0; y < content.height; ++y)
+        for (uint32_t x = 0; x < content.width; ++x)
+            g_assert_true(padded[y * width + x] == changed[y * width + x]);
 }
 } // namespace
 
