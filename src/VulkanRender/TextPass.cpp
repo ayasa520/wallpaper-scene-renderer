@@ -468,6 +468,12 @@ void TextPass::absorbResidencyGraphState(const VulkanPass& next_pass) {
     m_desc.effect_snapshot_camera = next->m_desc.effect_snapshot_camera;
 }
 
+bool TextPass::prepareComposition(const Device& device, CompositionTarget& target) const {
+    const auto* depth = m_desc.depth_image;
+    return !m_desc.resolve_msaa && target.bind(device, *m_desc.framebuffer, *m_desc.pipeline.pass,
+                                              m_desc.vk_output, depth ? *depth->view : VK_NULL_HANDLE);
+}
+
 bool TextPass::referencesRenderTarget(std::string_view render_target) const {
     // A text pass only owns its compose/bridge output. Glyph atlas pages are imported texture-cache
     // entries, not render-graph targets. Compose text also writes `_rt_FullFrameBufferMultiSampled`
@@ -945,8 +951,9 @@ void TextPass::updateBeforeUpload() {
 }
 
 void TextPass::execute(const Device&, RenderingResources& rr) {
+    const auto& output_image = rr.composition.image(m_desc.vk_output);
     const auto trace_text = [&](const char* kind, const char* result, uint32_t count = 0) {
-        return TraceRenderCommand(rr, kind, result, m_desc.output, m_desc.vk_output,
+        return TraceRenderCommand(rr, kind, result, m_desc.output, output_image,
                                   m_desc.layer_id, m_desc.reflection_pass, count);
     };
     if (m_desc.should_execute && !m_desc.should_execute()) {
@@ -978,8 +985,8 @@ void TextPass::execute(const Device&, RenderingResources& rr) {
         m_traced_atlas_version != primitive->atlas_version;
 
     const VkExtent2D output_extent {
-        .width = m_desc.vk_output.extent.width,
-        .height = m_desc.vk_output.extent.height,
+        .width = output_image.extent.width,
+        .height = output_image.extent.height,
     };
     std::array<VkClearValue, 3> clear_values {};
     if (m_desc.clear_before_draw) {
@@ -1005,13 +1012,13 @@ void TextPass::execute(const Device&, RenderingResources& rr) {
                  "image=%p extent=%ux%u atlas=%u pages=%zu",
                  m_desc.layer_id, m_desc.output.c_str(), m_desc.reflection_pass ? "true" : "false",
                  m_desc.clear_before_draw ? "opaque-clear" : "framebuffer-load",
-                 reinterpret_cast<void*>(m_desc.vk_output.handle), output_extent.width,
+                 reinterpret_cast<void*>(output_image.handle), output_extent.width,
                  output_extent.height, primitive->atlas_version, primitive->glyph_pages.size());
     }
     VkRenderPassBeginInfo begin_info {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = *m_desc.pipeline.pass,
-        .framebuffer = *m_desc.framebuffer,
+        .framebuffer = rr.composition.framebuffer(*m_desc.framebuffer, m_desc.vk_output),
         .renderArea = VkRect2D { .offset = { 0, 0 }, .extent = output_extent },
         .clearValueCount = 1u + (m_desc.shared_depth ? 1u : 0u) + (m_desc.resolve_msaa ? 1u : 0u),
         .pClearValues = clear_values.data(),
@@ -1023,7 +1030,7 @@ void TextPass::execute(const Device&, RenderingResources& rr) {
         LOG_INFO("TextDestinationBegin: layer=%d name='%s' output='%s' image=%p "
                  "extent=%ux%u clear=%s atlas=%u pages=%zu opaque-background=%s",
                  m_desc.layer_id, node->Name().c_str(), m_desc.output.c_str(),
-                 reinterpret_cast<void*>(m_desc.vk_output.handle), output_extent.width,
+                 reinterpret_cast<void*>(output_image.handle), output_extent.width,
                  output_extent.height, m_desc.clear_before_draw ? "true" : "false",
                  primitive->atlas_version, primitive->glyph_pages.size(),
                  primitive->object.opaquebackground ? "true" : "false");
@@ -1035,14 +1042,14 @@ void TextPass::execute(const Device&, RenderingResources& rr) {
     const auto begin_command = trace_text(m_desc.clear_before_draw ? "text-clear" : "text-load",
                                          "recorded");
     if (!m_desc.clear_before_draw) {
-        TraceRenderCommandInput(rr, begin_command, "attachment", m_desc.output, m_desc.vk_output, true);
+        TraceRenderCommandInput(rr, begin_command, "attachment", m_desc.output, output_image, true);
     }
 
     VkViewport viewport {
         .x = 0.0f,
-        .y = static_cast<float>(m_desc.vk_output.extent.height),
-        .width = static_cast<float>(m_desc.vk_output.extent.width),
-        .height = -static_cast<float>(m_desc.vk_output.extent.height),
+        .y = static_cast<float>(output_image.extent.height),
+        .width = static_cast<float>(output_image.extent.width),
+        .height = -static_cast<float>(output_image.extent.height),
         .minDepth = 0.0f,
         .maxDepth = 1.0f,
     };
@@ -1145,7 +1152,7 @@ void TextPass::execute(const Device&, RenderingResources& rr) {
     if (m_desc.resolve_msaa) {
         const auto command = TraceRenderCommand(rr, "text-resolve", "recorded", m_desc.output,
             m_desc.vk_resolve, m_desc.layer_id, m_desc.reflection_pass);
-        TraceRenderCommandInput(rr, command, "resolve-source", m_desc.output, m_desc.vk_output, true);
+        TraceRenderCommandInput(rr, command, "resolve-source", m_desc.output, output_image, true);
     }
     if (m_desc.shared_depth) {
         rr.model_depth_images.at(m_desc.output).layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;

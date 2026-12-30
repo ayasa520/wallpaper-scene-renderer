@@ -115,7 +115,8 @@ VmaImageParameters* AcquireSceneDepthImage(const Device& device, RenderingResour
 }
 
 void ClearRenderTargetColor(vvk::CommandBuffer& cmd, const ImageParameters& image,
-                            const VkClearColorValue& color, VkImageLayout final_layout) {
+                            const VkClearColorValue& color, VkImageLayout final_layout,
+                            uint32_t acquire_family) {
     const VkImageSubresourceRange range {
         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
         .baseMipLevel = 0,
@@ -132,8 +133,9 @@ void ClearRenderTargetColor(vvk::CommandBuffer& cmd, const ImageParameters& imag
         .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .srcQueueFamilyIndex = acquire_family == VK_QUEUE_FAMILY_IGNORED
+                                   ? VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_FOREIGN_EXT,
+        .dstQueueFamilyIndex = acquire_family,
         .image = image.handle,
         .subresourceRange = range,
     };

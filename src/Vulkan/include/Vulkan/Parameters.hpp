@@ -62,6 +62,7 @@ struct ExImageParameters : NoCopy {
     vvk::Image handle;
     VkExtent3D extent;
     VkFormat   format { VK_FORMAT_R8G8B8A8_UNORM };
+    VkImageUsageFlags usage {};
     int        fd { -1 };
     ExternalFrameHandleType          handle_type { ExternalFrameHandleType::NONE };
     uint32_t                         drm_fourcc { 0 };

@@ -443,6 +443,7 @@ void VulkanRender::Impl::abandonDeviceOwnedResourcesAfterFault() {
     // ownership so process shutdown or backend replacement does not call back into driver destroy
     // functions with a broken device.  The leaked objects are bounded to this renderer instance and
     // are preferable to a SIGSEGV while switching away from the failed scene.
+    m_rendering_resources.composition.abandon();
     m_rendering_resources.sem_swap_wait_image.abandon();
     for (auto& semaphore : m_rendering_resources.sem_offscreen_acquire) semaphore.abandon();
     m_rendering_resources.fence_frame.abandon();
@@ -497,7 +498,7 @@ void VulkanRender::Impl::destroy() {
             return;
         }
 
-        // res
+        m_rendering_resources.composition.reset();
         for (auto& p : m_passes) {
             p->destory(*m_device, m_rendering_resources);
         }
@@ -664,7 +665,8 @@ bool VulkanRender::Impl::reconfigureOffscreenExport(
 
     // Retire deferred staging before Reconfigure() waits the device idle and
     // replaces the exported ring the pending submission rendered into.
-    (void)drainOffscreenFrame();
+    if (!drainOffscreenFrame()) return false;
+    m_rendering_resources.composition.reset();
     const bool ok = m_ex_swapchain->Reconfigure(*m_device,
                                                 width,
                                                 height,
@@ -869,6 +871,12 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
     rr.msaa_compose_dirty = false;
     rr.scene = &scene;
     m_finpass->setPresent(image, image.format);
+    // Diagnostic partial frames use the exact intermediate output chosen by
+    // the caller and must retain the ordinary transfer presentation path.
+    if (m_finpass->prepared() && !wallpaper::diagnostics::Options().present_after) {
+        rr.composition.select(*m_device, scene, m_finpass->result(), m_passes,
+                              m_ex_swapchain->renderSlots(), slot_id);
+    }
 
     if (trace_frame) LOG_INFO("OffscreenFirstFrameTrace: stage=pass-update-begin");
     for (auto* p : m_passes) {
@@ -1282,7 +1290,8 @@ void VulkanRender::Impl::clearLastRenderGraph(bool clear_scene_caches) {
         return;
     }
     // Pass destruction below must not race the deferred offscreen submission.
-    (void)drainOffscreenFrame();
+    if (!drainOffscreenFrame()) return;
+    m_rendering_resources.composition.reset();
 
     /*
      * The next submitted frame is the first point where a newly compiled
@@ -1446,7 +1455,8 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
     if (! m_inited) return;
     // Framebuffer drops, stale-pass destruction and residency releases below
     // must not race the deferred offscreen submission.
-    (void)drainOffscreenFrame();
+    if (!drainOffscreenFrame()) return;
+    m_rendering_resources.composition.reset();
     SyncSceneMsaa(scene, *m_device);
     const int msaa_samples = scene.MsaaSampleCount();
     if (msaa_samples != m_compiled_msaa_samples) {
@@ -1688,7 +1698,8 @@ void VulkanRender::Impl::warmupRenderGraphPipelines(Scene& scene, rg::RenderGrap
     if (m_device_faulted) return;
     if (!m_inited || !m_device || !m_rendering_resources.pipeline_cache) return;
     // setRenderTargetSize() can reallocate screen-bound render targets.
-    (void)drainOffscreenFrame();
+    if (!drainOffscreenFrame()) return;
+    m_rendering_resources.composition.reset();
 
     std::chrono::steady_clock::time_point started_at;
     if constexpr (wallpaper::diagnostics::Enabled) started_at = std::chrono::steady_clock::now();

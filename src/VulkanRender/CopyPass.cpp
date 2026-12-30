@@ -66,10 +66,16 @@ void CopyPass::refreshResources(Scene& scene, const Device& device, RenderingRes
     setPrepared(bind(m_desc.src, m_desc.vk_src) && bind(m_desc.dst, m_desc.vk_dst));
 }
 
+bool CopyPass::prepareComposition(const Device&, CompositionTarget& target) const {
+    return target.ready();
+}
+
 void CopyPass::execute(const Device& device, RenderingResources& rr) {
+    const auto& src = rr.composition.image(m_desc.vk_src);
+    const auto& dst = rr.composition.image(m_desc.vk_dst);
     const auto trace_copy = [&](const char* result, bool recorded) {
-        const auto command = TraceRenderCommand(rr, "copy", result, m_desc.dst, m_desc.vk_dst);
-        TraceRenderCommandInput(rr, command, "copy-source", m_desc.src, m_desc.vk_src, recorded);
+        const auto command = TraceRenderCommand(rr, "copy", result, m_desc.dst, dst);
+        TraceRenderCommandInput(rr, command, "copy-source", m_desc.src, src, recorded);
     };
     if (m_desc.should_execute && !m_desc.should_execute()) {
         // The render graph still declares this copy as an ordering edge, but runtime visibility can
@@ -85,8 +91,6 @@ void CopyPass::execute(const Device& device, RenderingResources& rr) {
     }
 
     auto& cmd = rr.command;
-    auto& src = m_desc.vk_src;
-    auto& dst = m_desc.vk_dst;
 
     if (! (src.handle && dst.handle)) {
         // A prepared copy with missing image handles cannot record a GPU read, but the frame has

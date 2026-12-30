@@ -17,6 +17,7 @@ namespace vulkan
 {
 
 class Device;
+class CompositionTarget;
 class RenderingResources;
 class Resource;
 
@@ -53,6 +54,9 @@ public:
     virtual std::string profileName() const { return residencyKey(); }
     virtual bool canReuseForResidency(const VulkanPass& next_pass) const;
     virtual void absorbResidencyGraphState(const VulkanPass&) {}
+    // Called only for passes referencing the main target. Every such pass
+    // must support the same rotating image or the entire graph stays local.
+    virtual bool prepareComposition(const Device&, CompositionTarget&) const { return false; }
     virtual bool referencesRenderTarget(std::string_view) const { return false; }
     virtual bool referencesImportedTexture(std::string_view) const { return false; }
     virtual bool referencesTextLayer(int32_t) const { return false; }

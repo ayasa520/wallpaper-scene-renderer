@@ -11,7 +11,8 @@ struct RenderingResources;
 class Device;
 
 void ClearRenderTargetColor(vvk::CommandBuffer&, const ImageParameters&,
-                            const VkClearColorValue&, VkImageLayout final_layout);
+                            const VkClearColorValue&, VkImageLayout final_layout,
+                            uint32_t acquire_family = VK_QUEUE_FAMILY_IGNORED);
 
 enum class SceneDepthAction { Unused, Preserved, LayoutInitialized, Cleared };
 

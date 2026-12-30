@@ -32,6 +32,7 @@ public:
     void execute(const Device&, RenderingResources&) override;
     void destory(const Device&, RenderingResources&) override;
     std::string residencyKey() const override;
+    bool prepareComposition(const Device&, CompositionTarget&) const override;
     bool referencesRenderTarget(std::string_view) const override;
 
 private:

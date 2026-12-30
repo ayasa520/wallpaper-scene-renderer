@@ -13,6 +13,10 @@ namespace wallpaper
 namespace vulkan
 {
 
+inline constexpr VkImageUsageFlags CompositionImageUsage =
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
 struct VulkanExHandle : NoCopy {
     ExHandle          handle;
     ExImageParameters image;
@@ -66,6 +70,10 @@ public:
     [[nodiscard]] std::lock_guard<std::mutex> acquireRenderLock() {
         return std::lock_guard(m_generation_mutex);
     }
+
+    // Borrow only while holding acquireRenderLock(). A generation change
+    // invalidates all image views and framebuffers derived from these slots.
+    std::span<const VulkanExHandle> renderSlots() const { return m_active->handles; }
 
     ExImageParameters& GetInprogressImage() {
         auto* active = m_active.get();
