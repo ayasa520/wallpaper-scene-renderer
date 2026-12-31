@@ -154,35 +154,20 @@ const PassNode& RenderGraphBuilder::workPassNode() const {
 }
 
 std::vector<std::vector<TexNode*>> RenderGraph::getLastReadTexs(std::span<const NodeID> nodes) const {
-    std::vector<std::vector<TexNode*>> res;
-    std::vector<Set<NodeID>> nodes_ids;
-    // get in
-    std::transform(nodes.begin(), nodes.end(), std::back_inserter(nodes_ids), [this, &nodes_ids](auto& n) {
-        Set<NodeID> sets;
-        const auto& ids = m_dg.GetNodeIn(n);
-        for(const auto& id:ids) sets.insert(id);
-        return sets;
-    });
-    // get last in
-    {
-        Set<NodeID> sets;
-        std::for_each(std::rbegin(nodes_ids), std::rend(nodes_ids), [&sets](auto& ids) {
-            std::vector<NodeID> copy {ids.begin(), ids.end()};
-            std::for_each(copy.begin(), copy.end(), [&sets, &ids](auto& id) { 
-                if(exists(sets, id))
-                    ids.erase(id);
-                else sets.insert(id);
-            });
-        });
+    // A texture version points directly to its readers. Rank the scheduled passes
+    // once, then visit each texture's outgoing edges once instead of scanning the
+    // entire dependency graph for the inputs of every pass. Zero excludes virtual
+    // writers, version edges and any passes omitted from this execution order.
+    std::vector<size_t> rank(m_dg.NodeNum(), 0);
+    for (size_t i = 0; i < nodes.size(); ++i) rank[nodes[i]] = i + 1;
+
+    std::vector<std::vector<TexNode*>> result(nodes.size());
+    for (NodeID id = 0; id < m_dg.NodeNum(); ++id) {
+        auto* tex = getTexNode(id);
+        if (!tex) continue;
+        size_t last = 0;
+        for (const auto reader : m_dg.GetNodeOut(id)) last = std::max(last, rank[reader]);
+        if (last != 0) result[last - 1].push_back(tex);
     }
-    // to tex node
-    std::transform(nodes_ids.begin(), nodes_ids.end(), std::back_inserter(res), [this](auto& ids) {
-        std::vector<TexNode*> texs;
-        for(auto& id:ids) {
-            auto* tex = getTexNode(id);
-            if(tex != nullptr) texs.push_back(tex);
-        }
-        return texs;
-    });
-    return res; 
+    return result;
 }
