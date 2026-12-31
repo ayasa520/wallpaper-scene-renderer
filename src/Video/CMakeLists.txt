@@ -20,10 +20,6 @@ add_library(wpVideo STATIC Decode.cpp DmaBufFrame.cpp)
 target_include_directories(wpVideo PUBLIC include)
 target_compile_features(wpVideo PUBLIC cxx_std_20)
 target_link_libraries(wpVideo PUBLIC PkgConfig::WP_VIDEO)
-# Only the Vulkan frontends build the shared upload implementation.
-# Decoder-only clients do not require Vulkan headers or a loader.
-add_library(wpVideoVulkan INTERFACE)
-target_link_libraries(wpVideoVulkan INTERFACE wpVideo)
 
 set(video_backends "software")
 if(TARGET PkgConfig::WP_VA)
@@ -34,12 +30,30 @@ endif()
 if(TARGET PkgConfig::WP_CUDA)
     string(APPEND video_backends ", CUDA")
     target_sources(wpVideo PRIVATE CudaMemory.c CudaFrame.cpp)
-    target_sources(wpVideoVulkan INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/CudaVulkanBuffer.cpp")
     target_link_libraries(wpVideo PUBLIC PkgConfig::WP_CUDA)
     target_compile_definitions(wpVideo PUBLIC WP_VIDEO_HAS_CUDA)
 endif()
 message(STATUS "Video decoding: ${video_backends}")
 set_property(TARGET wpVideo PROPERTY POSITION_INDEPENDENT_CODE ON)
+
+if(BUILD_TESTING)
+    add_executable(video_decode_test tests/video_decode_test.cpp)
+    target_link_libraries(video_decode_test PRIVATE wpVideo)
+    add_test(NAME video_decode COMMAND video_decode_test)
+endif()
+
+# The two Vulkan frontends opt in before adding this directory. A decoder-only
+# client can configure wpVideo and its tests without a shader toolchain or loader.
+option(WP_VIDEO_VULKAN "Build Vulkan video uploads and Anime4K kernels" OFF)
+if(NOT WP_VIDEO_VULKAN)
+    return()
+endif()
+
+add_library(wpVideoVulkan INTERFACE)
+target_link_libraries(wpVideoVulkan INTERFACE wpVideo)
+if(TARGET PkgConfig::WP_CUDA)
+    target_sources(wpVideoVulkan INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/CudaVulkanBuffer.cpp")
+endif()
 
 # Keep model translation out of the playback path. Both the standalone
 # video renderer and the scene renderer use the same embedded kernels.
@@ -64,9 +78,6 @@ set_property(TARGET wpUpscale PROPERTY POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(wpVideoVulkan INTERFACE wpUpscale)
 
 if(BUILD_TESTING)
-    add_executable(video_decode_test tests/video_decode_test.cpp)
-    target_link_libraries(video_decode_test PRIVATE wpVideo)
-    add_test(NAME video_decode COMMAND video_decode_test)
     add_executable(video_upscale_test tests/video_upscale_test.cpp)
     target_link_libraries(video_upscale_test PRIVATE wpUpscale PkgConfig::WP_VIDEO)
     add_test(NAME video_upscale COMMAND video_upscale_test)
