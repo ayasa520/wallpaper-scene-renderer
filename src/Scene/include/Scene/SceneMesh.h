@@ -66,7 +66,8 @@ public:
 	MeshPrimitive Primitive() const { return m_primitive; }
 	uint32_t PointSize() const { return m_pointSize; }
 
-	bool Dynamic() const { return m_dynamic; }
+	bool Dynamic() const { return m_dynamic || m_data->animated_geometry; }
+	void SetAnimatedGeometry() { m_data->animated_geometry = true; }
 	const auto& Dirty() const { return m_dirty; }
 	auto& Dirty() { return m_dirty; }
 	// Each draw owns its upload allocations even when several draws consume this same mesh.
@@ -188,6 +189,8 @@ private:
 		Eigen::Vector3f bounds_max { Eigen::Vector3f::Zero() };
 		uint32_t index_element_bytes { 2 };
 		bool file_immutable { false };
+		// Path animation can replace the geometry shared by several otherwise static draws.
+		bool animated_geometry { false };
 		bool bounds_valid { false };
 	};
 

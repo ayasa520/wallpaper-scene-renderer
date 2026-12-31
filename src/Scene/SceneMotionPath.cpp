@@ -1,4 +1,6 @@
 #include "SceneMotionPath.h"
+#include "SceneMesh.h"
+#include "SpecTexs.hpp"
 
 #include <Eigen/Geometry>
 #include <algorithm>
@@ -144,4 +146,81 @@ Matrix4d SceneMotionPath::Transform(float progress, bool align) const {
         pose.rotate(AngleAxisd(std::atan2(heading.y(), heading.x()), Vector3d::UnitZ()));
     }
     return pose.matrix();
+}
+
+bool SceneMotionPath::BuildStrip(SceneMesh& mesh, const ScenePathDeformation& deformation,
+                                 const std::array<float, 2>& size) const {
+    if (m_samples.size() < 2) return false;
+    const float total = m_samples.back().distance;
+    const float width = deformation.width > 0 ? deformation.width : size[1];
+    const float length = deformation.length > 0 ? deformation.length : size[0];
+    if (!(total > kEpsilon && width > 0 && length > kEpsilon) ||
+        !std::isfinite(total) || !std::isfinite(width) || !std::isfinite(length) ||
+        !std::isfinite(deformation.progress)) return false;
+
+    // The moving window has its own length. On an open curve the two alignment
+    // flags decide whether each endpoint starts inside the path or just outside.
+    // Clipping the window also clips its UVs, so longer text scrolls through the
+    // same visible surface without being compressed to fit.
+    const float progress = std::clamp(deformation.progress, 0.0f, 1.0f);
+    const float extent = m_closed ? std::min(length, total) : length;
+    const float start = m_closed ? progress * total - extent :
+        std::lerp(deformation.align_start ? 0.0f : -extent,
+                  deformation.align_end ? total - extent : total, progress);
+    const float end = start + extent;
+    std::vector<float> positions, uvs;
+    std::vector<uint32_t> indices;
+    Vector3f low = Vector3f::Constant(std::numeric_limits<float>::max());
+    Vector3f high = -low;
+    auto append = [&](const Sample& a, const Sample& b, float distance, float offset) {
+        const float span = b.distance - a.distance;
+        const float t = span > 0 ? (distance - a.distance) / span : 0.0f;
+        const Vector3f center = a.position + t * (b.position - a.position);
+        const Vector3f tangent = a.tangent + t * (b.tangent - a.tangent);
+        const Vector3f side(-tangent.y(), tangent.x(), 0);
+        const Vector3f half = side * (0.5f * width);
+        const float u = std::clamp((distance + offset - start) / extent, 0.0f, 1.0f);
+        const uint32_t column = static_cast<uint32_t>(positions.size() / 3);
+        for (float v : { 0.0f, 1.0f }) {
+            const Vector3f p = center + (1.0f - 2.0f * v) * half;
+            low = low.cwiseMin(p);
+            high = high.cwiseMax(p);
+            positions.insert(positions.end(), p.data(), p.data() + 3);
+            uvs.insert(uvs.end(), { u, v });
+        }
+        if (column) {
+            indices.insert(indices.end(), { column + 1, column, column - 1,
+                                            column - 1, column, column - 2 });
+        }
+    };
+    auto interval = [&](float offset) {
+        const float left = std::clamp(start - offset, 0.0f, total);
+        const float right = std::clamp(end - offset, 0.0f, total);
+        auto current = std::upper_bound(m_samples.begin(), m_samples.end(), left,
+            [](float distance, const Sample& sample) { return distance < sample.distance; });
+        if (current == m_samples.end()) --current;
+        append(*std::prev(current), *current, left, offset);
+        while (current->distance < right) {
+            append(*current, *current, current->distance, offset);
+            ++current;
+        }
+        append(*std::prev(current), *current, right, offset);
+    };
+    if (m_closed && start < 0) interval(-total);
+    interval(0);
+
+    SceneVertexArray vertices({ { WE_IN_POSITION.data(), VertexType::FLOAT3 },
+                                { WE_IN_TEXCOORD.data(), VertexType::FLOAT2 } },
+                              positions.size() / 3);
+    vertices.SetVertex(WE_IN_POSITION, positions);
+    vertices.SetVertex(WE_IN_TEXCOORD, uvs);
+    SceneMesh strip;
+    strip.AddVertexArray(std::move(vertices));
+    strip.SetIndexElementBytes(4);
+    strip.AddIndexArray(SceneIndexArray(indices));
+    strip.SetBounds(low, high);
+    strip.SetAnimatedGeometry();
+    mesh.ChangeMeshDataFrom(strip);
+    mesh.SetDirty();
+    return true;
 }

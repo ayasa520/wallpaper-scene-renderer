@@ -66,9 +66,9 @@ const WPShaderValueData* WPNodeTransformResolver::FindNodeData(const SceneDraw& 
 namespace
 {
 const SceneObject* PathSource(const Scene& scene, const SceneObject& object) {
-    const auto& binding = object.Path();
-    if (!binding.follow || !binding.source_id) return nullptr;
-    const auto* source = scene.FindSceneObject(binding.source_id);
+    const int32_t id = object.Path().TransformSource();
+    if (!id) return nullptr;
+    const auto* source = scene.FindSceneObject(id);
     if (!source || !source->MotionPath() || !source->RuntimeTransform()) return nullptr;
 
     // The path is a transform dependency, separate from the visibility hierarchy.
@@ -76,8 +76,8 @@ const SceneObject* PathSource(const Scene& scene, const SceneObject& object) {
     const auto* ancestor = source;
     for (size_t i = 0; ancestor; ++i) {
         if (ancestor == &object || i >= scene.sceneObjects.size()) return nullptr;
-        const auto& path = ancestor->Path();
-        const auto* next = path.follow ? scene.FindSceneObject(path.source_id) : nullptr;
+        const int32_t next_id = ancestor->Path().TransformSource();
+        const auto* next = next_id ? scene.FindSceneObject(next_id) : nullptr;
         ancestor = next && next->MotionPath() ? next : scene.FindSceneObject(ancestor->ParentId());
     }
     return source;
@@ -102,7 +102,10 @@ Matrix4d WPNodeTransformResolver::ResolveObjectTransform(const SceneObject& obje
         const auto* data = FindNodeData(object.LayerNode());
         if (path_source) {
             const auto& path = object.Path();
-            local = path_source->MotionPath()->Transform(path.progress, path.align) * local;
+            // A strip's vertices already span the curve. A follower instead needs
+            // a single sampled pose in the same path-local coordinate system.
+            if (!path.deformation)
+                local = path_source->MotionPath()->Transform(path.progress, path.align) * local;
         } else if (data != nullptr && data->IsBoneAttached()) {
             const auto it = m_node_data_map.find(parent->LayerNode());
             if (it != m_node_data_map.end() && it->second.puppet_layer.hasPuppet()) {

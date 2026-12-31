@@ -656,12 +656,21 @@ void SceneImageEffectLayer::SetFinalCompositeSource(std::string source) {
 }
 
 void SceneImageEffectLayer::SyncResolvedOutputMesh() {
+    // Only the final draw follows the curve. Private source and intermediate
+    // effect passes still cover their complete rectangular texture allocations.
+    if (const auto& strip = m_owner.Path().deformation) {
+        strip->path->BuildStrip(*m_final_mesh, *strip, m_card_size);
+    }
     // Source/direct image draws share the retained card or imported mesh data. A size update
     // writes that retained resource, so also invalidate the active owner's GPU mesh handle.
     // Cold dynamic creation completes forward-reference dimensions before publishing its handle;
     // the retained effect meshes are already available at that point.
     if (auto* owner_node = m_owner.LayerNode(); owner_node != nullptr) {
-        if (auto* owner_mesh = owner_node->Mesh(); owner_mesh != nullptr) owner_mesh->SetDirty();
+        if (auto* owner_mesh = owner_node->Mesh(); owner_mesh != nullptr) {
+            if (m_owner.Path().deformation && UsesDirectDraw())
+                owner_mesh->ChangeMeshDataFrom(*m_final_mesh);
+            owner_mesh->SetDirty();
+        }
     }
     for (auto& effect : m_effects) {
         for (auto& node : effect->nodes) {

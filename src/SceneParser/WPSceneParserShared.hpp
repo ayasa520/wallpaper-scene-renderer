@@ -174,6 +174,8 @@ bool IsCameraLayerRuntimeProperty(std::string_view property_name);
 
 // Defined in WPSceneParserBindings.cpp; the core parser registers layer and effect property
 // bindings after objects and their complete effect chains are materialized.
+void LoadMotionPath(ParseContext& context, const nlohmann::json& object_json);
+void LoadPathDeformation(ParseContext& context, const nlohmann::json& object_json);
 void RegisterSceneScripts(ParseContext& context, const nlohmann::json& json);
 void RegisterSceneScriptsForObject(ParseContext& context, const nlohmann::json& object_json);
 

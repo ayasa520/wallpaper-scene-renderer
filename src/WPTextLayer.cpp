@@ -2057,6 +2057,9 @@ Eigen::Vector3f ResolveTextPlacementLocalOffset(std::string_view     alignment,
 
 Eigen::Vector3f ResolveTextLayerPlacementLocalOffset(const TextLayerRuntimeState& state,
                                                      std::string_view             alignment) {
+    // Text alignment is already applied within the private glyph surface. The
+    // path places that surface in scene units, independent of its pixel width.
+    if (state.render_contract.uses_path_deformation_bridge) return Eigen::Vector3f::Zero();
     return ResolveTextPlacementLocalOffset(alignment, ResolveTextPlacementDisplaySize(state));
 }
 
@@ -3292,10 +3295,8 @@ bool wallpaper::ApplyTextLayerNodePlacement(SceneNode*                   node,
     if (node == nullptr) return false;
 
     const auto alignment = ResolveTextLayerSceneAlignment(state.object);
-    const auto placement_display_size = ResolveTextPlacementDisplaySize(state);
     const Eigen::Vector3f next_translation { origin[0], origin[1], origin[2] };
-    const auto next_alignment_offset =
-        ResolveTextPlacementLocalOffset(alignment, placement_display_size);
+    const auto next_alignment_offset = ResolveTextLayerPlacementLocalOffset(state, alignment);
     const bool changed = !NearlyEqual(node->Translate(), next_translation) ||
                          !NearlyEqual(node->AlignmentOffset(), next_alignment_offset);
 

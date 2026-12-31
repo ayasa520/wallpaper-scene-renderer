@@ -681,29 +681,26 @@ std::shared_ptr<const SceneMotionPath> ParseMotionPath(const nlohmann::json& pat
 }
 
 void RegisterPathBindings(ParseContext& context, const nlohmann::json& json) {
-    // Camera sequence files also use the path key. Only inline control points define
-    // a motion path that other layers can follow.
-    const auto path = json.find("path");
-    const bool defines_path = path != json.end() && path->is_object() && path->contains("points");
-    if (!defines_path && !json.contains("pathsource")) return;
+    if (!json.contains("pathsource") && !json.contains("pathdeformsource")) return;
     int32_t id = 0;
     if (!GET_JSON_NAME_VALUE_NOWARN(json, "id", id)) return;
     auto* object = context.scene->FindSceneObject(id);
     if (!object) return;
-    if (defines_path) {
-        object->SetMotionPath(ParseMotionPath(*path));
-        if (!object->MotionPath()) LOG_ERROR("Invalid motion path on layer %d", id);
-    }
     auto& binding = object->Path();
-    if (!GET_JSON_NAME_VALUE_NOWARN(json, "pathsource", binding.source_id)) return;
-    GET_JSON_NAME_VALUE_NOWARN(json, "pathprogress", binding.progress);
-    GET_JSON_NAME_VALUE_NOWARN(json, "pathfollow", binding.follow);
-    GET_JSON_NAME_VALUE_NOWARN(json, "pathalign", binding.align);
     const auto bind = [&](std::string_view name, WPDynamicValue::Type type) {
         RegisterScenePropertyBinding(context, json, name, type);
         RegisterScenePropertyAnimationBinding(context, json, name, type);
         RegisterSceneScriptBinding(context, json, name, type);
     };
+    if (binding.deformation) {
+        bind("pathdeformprogress", WPDynamicValue::Type::Float);
+        bind("pathdeformwidth", WPDynamicValue::Type::Float);
+        bind("pathdeformlength", WPDynamicValue::Type::Float);
+    }
+    if (!GET_JSON_NAME_VALUE_NOWARN(json, "pathsource", binding.source_id)) return;
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathprogress", binding.progress);
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathfollow", binding.follow);
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathalign", binding.align);
     bind("pathprogress", WPDynamicValue::Type::Float);
     bind("pathfollow", WPDynamicValue::Type::Boolean);
     bind("pathalign", WPDynamicValue::Type::Boolean);
@@ -730,6 +727,45 @@ void RegisterSoundVolumeBindings(ParseContext& context, const nlohmann::json& ob
     RegisterSceneScriptBinding(context, object_json, "volume", WPDynamicValue::Type::Float);
 }
 } // namespace
+
+void LoadMotionPath(ParseContext& context, const nlohmann::json& json) {
+    // Camera sequence files also use the path key. Only inline control points define
+    // a curve that other layers can follow or use for their surface.
+    const auto path = json.find("path");
+    if (path == json.end() || !path->is_object() || !path->contains("points")) return;
+    int32_t id = 0;
+    if (!GET_JSON_NAME_VALUE_NOWARN(json, "id", id)) return;
+    auto* object = context.scene->FindSceneObject(id);
+    if (!object) return;
+    object->SetMotionPath(ParseMotionPath(*path));
+    if (!object->MotionPath()) LOG_ERROR("Invalid motion path on layer %d", id);
+}
+
+void LoadPathDeformation(ParseContext& context, const nlohmann::json& json) {
+    if (!json.contains("pathdeformsource")) return;
+    bool enabled = false;
+    int32_t id = 0, source_id = 0;
+    if (!GET_JSON_NAME_VALUE_NOWARN(json, "pathdeform", enabled) || !enabled ||
+        !GET_JSON_NAME_VALUE_NOWARN(json, "id", id) ||
+        !GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformsource", source_id)) return;
+    auto* object = context.scene->FindSceneObject(id);
+    const auto* source = context.scene->FindSceneObject(source_id);
+    if (!object || (object->Kind() != SceneObjectKind::Image &&
+                    object->Kind() != SceneObjectKind::Text)) return;
+    if (!source || !source->MotionPath() || source == object) {
+        LOG_ERROR("Invalid deformation path %d for layer %d", source_id, id);
+        return;
+    }
+    auto deformation = std::make_unique<ScenePathDeformation>();
+    deformation->source_id = source_id;
+    deformation->path = source->SharedMotionPath();
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformprogress", deformation->progress);
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformwidth", deformation->width);
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformlength", deformation->length);
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformalignstart", deformation->align_start);
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformalignend", deformation->align_end);
+    object->Path().deformation = std::move(deformation);
+}
 
 void RegisterSceneScripts(ParseContext& context, const nlohmann::json& json) {
     if (json.contains("general") && json.at("general").is_object()) {

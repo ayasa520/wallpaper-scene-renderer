@@ -84,14 +84,15 @@ struct TextLayerRenderContract {
     bool has_visible_authored_effects { false };
     bool uses_private_dependency_bridge { false };
     bool uses_shader_color_blend_bridge { false };
+    bool uses_path_deformation_bridge { false };
 
     [[nodiscard]] bool RequiresBridge() const {
         return has_materialized_authored_effects || uses_private_dependency_bridge ||
-               uses_shader_color_blend_bridge;
+               uses_shader_color_blend_bridge || uses_path_deformation_bridge;
     }
     [[nodiscard]] bool UsesEffectPadding() const {
         return has_visible_authored_effects || uses_private_dependency_bridge ||
-               uses_shader_color_blend_bridge;
+               uses_shader_color_blend_bridge || uses_path_deformation_bridge;
     }
 };
 

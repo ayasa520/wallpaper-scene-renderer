@@ -1,4 +1,5 @@
 #include "Scene/SceneMotionPath.h"
+#include "Scene/SceneMesh.h"
 #include "Scene/SceneNode.h"
 #include "SceneParser/WPSceneParserShared.hpp"
 #include "WPPropertyAnimation.hpp"
@@ -41,6 +42,51 @@ void TestCurve() {
           "height along a path tilted the follower");
     check(closed.Transform(0.4f, false).topLeftCorner<3, 3>().isIdentity(),
           "disabled path alignment changed the local basis");
+}
+
+void TestDeformedSurface() {
+    ParseContext context {};
+    context.scene = std::make_shared<Scene>();
+    auto& scene = *context.scene;
+    SceneNode path, image;
+    path.ID() = 1;
+    image.ID() = 2;
+    path.SetTranslate({ 10, 20, 30 });
+    image.SetTranslate({ 0, 1, 0 });
+    scene.SetLayerNode(1, &path);
+    scene.SetLayerNode(2, &image);
+    auto& owner = scene.EnsureSceneObject(2);
+    owner.SetKind(SceneObjectKind::Image);
+    LoadMotionPath(context, nlohmann::json::parse(R"({
+        "id":1,"path":{"points":[{"mode":3,"position":"0 0 0"},
+                                  {"mode":3,"position":"0.5 0 0"}]}
+    })"));
+    LoadPathDeformation(context, nlohmann::json::parse(R"({
+        "id":2,"pathdeform":true,"pathdeformsource":1,"pathdeformwidth":0.15,
+        "pathdeformlength":1,"pathdeformprogress":{"value":0}
+    })"));
+    const auto& binding = owner.Path().deformation;
+    check(binding && binding->path && binding->progress == 0, "missing path surface");
+    const std::array<float, 2> size { 4096, 4096 };
+    SceneMesh mesh;
+    check(binding->path->BuildStrip(mesh, *binding, size), "strip generation failed");
+    check(mesh.Dynamic() && mesh.LogicalIndexCount() == 6, "unexpected strip topology");
+    check(mesh.BoundsMin().isApprox(Eigen::Vector3f(0, -0.075f, 0)) &&
+          mesh.BoundsMax().isApprox(Eigen::Vector3f(0.5f, 0.075f, 0)),
+          "texture dimensions leaked into path-local coordinates");
+    const auto first_u = [&]() {
+        const auto& v = mesh.GetVertexArray(0);
+        const auto offset = v.GetAttrOffsetMap().at(v.Attributes()[1].name).offset;
+        return v.Data()[offset / sizeof(float)];
+    };
+    check(first_u() == 0, "deformation did not start at the texture origin");
+    binding->progress = 1;
+    check(binding->path->BuildStrip(mesh, *binding, size) && first_u() == 0.5f,
+          "scrolling surface did not clip the texture at the path end");
+    WPShaderValueUpdater updater(&scene);
+    const auto model = updater.ResolveModelTransformForProjection(&image, nullptr, false);
+    check(model.col(3).head<3>().isApprox(Eigen::Vector3d(10, 21, 30)),
+          "surface did not inherit the path transform and layer offset exactly once");
 }
 
 void TestCalendarTimeline() {
@@ -149,6 +195,7 @@ void TestPathTimeline() {
             if (event.name === 'end') return value * 0.25;
         }
     )";
+    LoadMotionPath(context, config["objects"][1]);
     RegisterSceneScripts(context, config);
     check(scene.scriptRegistrations.size() == 1 && scene.propertyAnimationRegistrations.size() == 1,
           "missing path timeline or script");
@@ -176,6 +223,7 @@ void TestPathTimeline() {
 
 int main() {
     TestCurve();
+    TestDeformedSurface();
     TestCalendarTimeline();
     TestTimelineMarkers();
     TestPathTimeline();

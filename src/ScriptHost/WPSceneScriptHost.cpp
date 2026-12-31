@@ -241,7 +241,9 @@ std::string DescribeScriptInstance(const WPSceneScriptHost::Opaque* opaque, uint
 std::string NormalizeLocaleToWallpaperLanguage(std::string locale_name);
 
 LayerValueHint LayerValueType(std::string_view property_name) {
-    if (property_name == "pathprogress") return { WPDynamicValue::Type::Float, true };
+    if (property_name == "pathprogress" || property_name == "pathdeformprogress" ||
+        property_name == "pathdeformlength" || property_name == "pathdeformwidth")
+        return { WPDynamicValue::Type::Float, true };
     if (property_name == "pathfollow" || property_name == "pathalign")
         return { WPDynamicValue::Type::Boolean, true };
     if (property_name == "visible") return { WPDynamicValue::Type::Boolean, true };
@@ -4726,6 +4728,11 @@ std::optional<WPDynamicValue> ReadLayerPropertyValue(const WPSceneScriptHost::Op
     if (property_name == "name") return WPDynamicValue(object->Name());
     if (property_name == "visible") return WPDynamicValue(object->LocalVisible());
     if (property_name == "pathprogress") return WPDynamicValue(object->Path().progress);
+    if (const auto& strip = object->Path().deformation) {
+        if (property_name == "pathdeformprogress") return WPDynamicValue(strip->progress);
+        if (property_name == "pathdeformwidth") return WPDynamicValue(strip->width);
+        if (property_name == "pathdeformlength") return WPDynamicValue(strip->length);
+    }
     if (property_name == "pathfollow") return WPDynamicValue(object->Path().follow);
     if (property_name == "pathalign") return WPDynamicValue(object->Path().align);
     if (property_name == "perspective" && object->Kind() == SceneObjectKind::Model) {
@@ -4875,6 +4882,21 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
     auto* node = object->LayerNode();
 
     if (property_name == "pathprogress") return value.tryGet(&object->Path().progress);
+    if (const auto& strip = object->Path().deformation) {
+        float* target = nullptr;
+        if (property_name == "pathdeformprogress") target = &strip->progress;
+        if (property_name == "pathdeformwidth") target = &strip->width;
+        if (property_name == "pathdeformlength") target = &strip->length;
+        if (target) {
+            float updated = 0;
+            if (!value.tryGet(&updated) || !std::isfinite(updated)) return false;
+            if (*target != updated) {
+                *target = updated;
+                if (auto& layer = object->ImageEffectLayer()) layer->SyncResolvedOutputMesh();
+            }
+            return true;
+        }
+    }
     if (property_name == "pathfollow") return value.tryGet(&object->Path().follow);
     if (property_name == "pathalign") return value.tryGet(&object->Path().align);
 
@@ -5009,7 +5031,7 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
                 updated_mesh = UpdateQuadMeshSize(card_mesh, new_size) || updated_mesh;
             });
 
-            if (opaque->scene->HasLayerNodeSlot(layer_id)) {
+            if (!object->Path().deformation && opaque->scene->HasLayerNodeSlot(layer_id)) {
                 RefreshAlignedLayerPivot(
                     opaque->scene->GetLayerNode(layer_id), image_layer->alignment, new_size);
             }
@@ -5041,9 +5063,11 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
                         }
                     }
                     if (camera_name == effect_layer_ref->BridgeCameraName()) {
-                        updated_mesh =
-                            UpdateQuadMeshSize(&effect_layer_ref->FinalMesh(), new_size) ||
-                            updated_mesh;
+                        if (!object->Path().deformation) {
+                            updated_mesh =
+                                UpdateQuadMeshSize(&effect_layer_ref->FinalMesh(), new_size) ||
+                                updated_mesh;
+                        }
                         // Image-layer size edits also run through the resource-only rebuild path,
                         // which means the resolved effect output node keeps rendering until a full
                         // topology rebuild happens. Synchronizing the live output mesh here keeps

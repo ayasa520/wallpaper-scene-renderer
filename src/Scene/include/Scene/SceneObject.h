@@ -10,6 +10,7 @@
 
 #include "Core/NoCopyMove.hpp"
 #include "SceneFrustum.h"
+#include "SceneMotionPath.h"
 #include "SceneTransform.h"
 
 namespace wallpaper
@@ -21,7 +22,6 @@ class SceneImageEffectLayer;
 class SceneImageSource;
 class SceneLight;
 class SceneModelData;
-class SceneMotionPath;
 class ParticleSubSystem;
 struct TextLayerRuntimeState;
 
@@ -117,8 +117,13 @@ public:
         float   progress { 0 };
         bool    follow { false };
         bool    align { false };
+        std::unique_ptr<ScenePathDeformation> deformation;
+        int32_t TransformSource() const {
+            return deformation ? deformation->source_id : (follow ? source_id : 0);
+        }
     };
     const SceneMotionPath* MotionPath() const { return m_motion_path.get(); }
+    const auto& SharedMotionPath() const { return m_motion_path; }
     void SetMotionPath(std::shared_ptr<const SceneMotionPath> path) { m_motion_path = std::move(path); }
     PathBinding&       Path() { return m_path; }
     const PathBinding& Path() const { return m_path; }
