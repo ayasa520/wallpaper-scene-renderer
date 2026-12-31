@@ -43,6 +43,36 @@ void TestCurve() {
           "disabled path alignment changed the local basis");
 }
 
+void TestCalendarTimeline() {
+    const auto source = nlohmann::json::parse(R"json({
+        "animation":{
+            "c0":[{"frame":0,"value":0},{"frame":12,"value":1}],
+            "options":{"mode":"timeofday","length":24,"fps":30,"wraploop":true}
+        }
+    })json");
+    WPPropertyAnimationDefinition timeline;
+    const auto type = WPDynamicValue::Type::Double;
+    check(ParsePropertyAnimationDefinition(source, type, timeline), "calendar timeline parse");
+    WPPropertyAnimationState state;
+    InitializePropertyAnimationState(timeline, state, 0.75);
+    const auto value = [&]() {
+        const auto result = EvaluatePropertyAnimation(timeline, state, WPDynamicValue(0.0), type);
+        double sample = -1.0;
+        check(result && result->tryGet(&sample), "calendar value missing");
+        return sample;
+    };
+    check(state.frame == 18 && value() == 0.5, "clock did not wrap between evening and midnight");
+    AdvancePropertyAnimationState(timeline, state, 120.0, 0.75);
+    check(value() == 0.5 && state.playing, "elapsed play time changed a fixed clock");
+    timeline.events = { { 0, "midnight" }, { 12, "noon" } };
+    std::vector<WPPropertyAnimationTrigger> triggers;
+    AdvancePropertyAnimationState(timeline, state, 0.01, 0.0, &triggers);
+    check(value() == 0 && triggers.size() == 1 && triggers.front().event_index == 0,
+          "crossing midnight ran the daytime markers");
+    AdvancePropertyAnimationState(timeline, state, 0.01, 0.5);
+    check(value() == 1 && state.playing, "noon sample did not follow the clock");
+}
+
 void TestTimelineMarkers() {
     WPPropertyAnimationDefinition timeline;
     timeline.channel_count = 1;
@@ -52,10 +82,10 @@ void TestTimelineMarkers() {
     timeline.mode = WPPropertyAnimationMode::Loop;
     timeline.start_paused = true;
     WPPropertyAnimationState state { .animation_id = 13 };
-    InitializePropertyAnimationState(timeline, state);
+    InitializePropertyAnimationState(timeline, state, 0.0);
     const auto advance = [&](double dt, std::vector<size_t> expected) {
         std::vector<WPPropertyAnimationTrigger> triggers;
-        AdvancePropertyAnimationState(timeline, state, dt, &triggers);
+        AdvancePropertyAnimationState(timeline, state, dt, 0.0, &triggers);
         std::vector<size_t> actual;
         for (const auto& trigger : triggers) {
             check(trigger.animation_id == 13, "event routed to a different timeline");
@@ -73,7 +103,7 @@ void TestTimelineMarkers() {
     advance(0.3, { 2 });
     advance(0.1, {});
     timeline.mode = WPPropertyAnimationMode::Mirror;
-    InitializePropertyAnimationState(timeline, state);
+    InitializePropertyAnimationState(timeline, state, 0.0);
     state.playing = true;
     advance(1.2, { 0, 1, 2, 3 });
     advance(0.2, { 2 });
@@ -146,6 +176,7 @@ void TestPathTimeline() {
 
 int main() {
     TestCurve();
+    TestCalendarTimeline();
     TestTimelineMarkers();
     TestPathTimeline();
 }

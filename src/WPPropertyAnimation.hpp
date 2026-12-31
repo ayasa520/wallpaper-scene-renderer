@@ -49,6 +49,7 @@ enum class WPPropertyAnimationMode
     Single,
     Loop,
     Mirror,
+    TimeOfDay,
 };
 
 struct WPPropertyAnimationDefinition {
@@ -64,6 +65,9 @@ struct WPPropertyAnimationDefinition {
     std::vector<WPPropertyAnimationEvent>      events;
 
     bool valid() const noexcept;
+    bool cyclic() const noexcept {
+        return mode == WPPropertyAnimationMode::Loop || mode == WPPropertyAnimationMode::TimeOfDay;
+    }
 };
 
 struct WPPropertyAnimationState {
@@ -79,10 +83,12 @@ bool ParsePropertyAnimationDefinition(const nlohmann::json&      json,
                                       WPDynamicValue::Type       hint,
                                       WPPropertyAnimationDefinition& out_definition);
 void InitializePropertyAnimationState(const WPPropertyAnimationDefinition& definition,
-                                      WPPropertyAnimationState&            state);
+                                      WPPropertyAnimationState&            state,
+                                      double                               time_of_day);
 bool AdvancePropertyAnimationState(const WPPropertyAnimationDefinition& definition,
                                    WPPropertyAnimationState&            state,
                                    double                               frame_time,
+                                   double                               time_of_day,
                                    std::vector<WPPropertyAnimationTrigger>* triggers = nullptr);
 std::optional<WPDynamicValue> EvaluatePropertyAnimation(const WPPropertyAnimationDefinition& definition,
                                                         const WPPropertyAnimationState&      state,

@@ -218,7 +218,8 @@ JSValue    CreateJSFloat32Array(JSContext* context, const std::vector<float>& va
 bool       UpdateJSFloat32Array(JSContext* context, JSValueConst target,
                                 std::span<const float> values);
 void       UpdateAudioBufferBindings(WPSceneScriptHost::Opaque* opaque);
-void       UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time);
+void       UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time,
+                                    double time_of_day);
 CursorPositionState ComputeCursorPositionState(const WPSceneScriptHost::Opaque* opaque);
 nlohmann::json*     ResolveLocalStorageBucket(WPSceneScriptHost::Opaque* opaque,
                                               LocalStorageLocation       location);
@@ -4730,6 +4731,10 @@ std::optional<WPDynamicValue> ReadLayerPropertyValue(const WPSceneScriptHost::Op
     if (property_name == "perspective" && object->Kind() == SceneObjectKind::Model) {
         return WPDynamicValue(object->ModelPerspective());
     }
+    if (property_name == "color" && !object->RuntimeLights().empty()) {
+        const auto color = object->RuntimeLights().front()->color();
+        return WPDynamicValue(std::array { color.x(), color.y(), color.z() });
+    }
     if (const auto* modulation = object->ModulationState()) {
         // A property's value is retained on the owner; neither an empty effect list nor a private
         // draw's camera changes this read.
@@ -4872,6 +4877,13 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
     if (property_name == "pathprogress") return value.tryGet(&object->Path().progress);
     if (property_name == "pathfollow") return value.tryGet(&object->Path().follow);
     if (property_name == "pathalign") return value.tryGet(&object->Path().align);
+
+    if (property_name == "color" && !object->RuntimeLights().empty()) {
+        std::array<float, 3> color {};
+        if (!value.tryGet(&color)) return false;
+        for (auto* light : object->RuntimeLights()) light->setColor(Eigen::Vector3f(color.data()));
+        return true;
+    }
 
     if (property_name == "perspective" && object->Kind() == SceneObjectKind::Model) {
         bool perspective = false;
@@ -8624,14 +8636,15 @@ void DispatchAnimationEvent(WPSceneScriptHost::Opaque* opaque,
     }
 }
 
-void UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time) {
+void UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time,
+                              double time_of_day) {
     if (opaque == nullptr) return;
 
     std::vector<WPPropertyAnimationTrigger> triggers;
     for (auto& animation : opaque->property_animations) {
         if (animation.registration.animation == nullptr) continue;
         AdvancePropertyAnimationState(
-            *animation.registration.animation, animation.state, frame_time, &triggers);
+            *animation.registration.animation, animation.state, frame_time, time_of_day, &triggers);
         ApplyPropertyAnimationInstance(opaque, animation);
     }
     // Finish advancing all clocks before allowing callbacks to seek, pause or
@@ -9738,7 +9751,10 @@ bool WPSceneScriptHost::RegisterPropertyAnimation(WPSceneScriptRegistration regi
     animation.registration       = std::move(registration);
     animation.animation_id       = m_impl->next_property_animation_id++;
     animation.state.animation_id = animation.animation_id;
-    InitializePropertyAnimationState(*animation.registration.animation, animation.state);
+    const auto& definition = *animation.registration.animation;
+    const double time_of_day = definition.mode == WPPropertyAnimationMode::TimeOfDay
+        ? ComputeTimeOfDay(m_impl->runtime_seconds) : 0.0;
+    InitializePropertyAnimationState(definition, animation.state, time_of_day);
     m_impl->property_animations.push_back(std::move(animation));
     ApplyPropertyAnimationInstance(m_impl, m_impl->property_animations.back());
     return true;
@@ -9791,10 +9807,8 @@ void WPSceneScriptHost::FrameBegin(double frame_time) {
         context, m_impl->engine_base, "frametime", JS_NewFloat64(context, frame_time));
     JS_SetPropertyStr(
         context, m_impl->engine_base, "runtime", JS_NewFloat64(context, m_impl->runtime_seconds));
-    JS_SetPropertyStr(context,
-                      m_impl->engine_base,
-                      "timeOfDay",
-                      JS_NewFloat64(context, ComputeTimeOfDay(m_impl->runtime_seconds)));
+    const double time_of_day = ComputeTimeOfDay(m_impl->runtime_seconds);
+    JS_SetPropertyStr(context, m_impl->engine_base, "timeOfDay", JS_NewFloat64(context, time_of_day));
     if (determinism::FixedEpoch()) {
         // Feed the pinned Date/performance replacements installed by the deterministic prelude.
         JSValue global = JS_GetGlobalObject(context);
@@ -9806,7 +9820,7 @@ void WPSceneScriptHost::FrameBegin(double frame_time) {
     }
     UpdateInputState(m_impl);
     UpdateAudioBufferBindings(m_impl);
-    UpdatePropertyAnimations(m_impl, frame_time);
+    UpdatePropertyAnimations(m_impl, frame_time, time_of_day);
     DispatchVideoTextureCallbacks(*m_impl);
 
     const double             frame_ms = std::max(0.0, frame_time * 1000.0);

@@ -1,4 +1,5 @@
 #include "Scene/Scene.h"
+#include "Scene/SceneLight.hpp"
 #include "Scene/SceneNode.h"
 #include "WPSceneScriptHost.hpp"
 
@@ -88,12 +89,33 @@ int main() {
     properties["enabled"] = { MakeUserPropertyBool(true), {}, true };
     properties["color"].value = ShaderValue(std::array { 1.0f, 0.5f, 0.125f });
 
+    SceneNode light_node;
+    light_node.ID() = 2;
+    scene.SetLayerNode(2, &light_node);
+    scene.EnsureSceneObject(2).SetKind(SceneObjectKind::Light);
+    SceneLight lamp(Eigen::Vector3f::Ones(), 5.0f, 2.0f);
+    scene.AddLayerRuntimeLight(2, &lamp);
+    WPSceneScriptRegistration tint;
+    tint.object_id = 2;
+    tint.property_name = "color";
+    tint.value_type = WPDynamicValue::Type::Float3;
+    check(ParseUserSetting(nlohmann::json { { "value", "1 1 1" } }, tint.setting, tint.value_type),
+          "light color parsing failed");
+    tint.setting.script = R"(
+        export function update() {
+            return new Vec3(thisLayer.color.x * 0.5, 0.25, 0.125);
+        }
+    )";
+
     WPSceneScriptHost host(&scene, 1920, 1080);
     check(host.RegisterPropertyScript(script), "property script registration failed");
+    check(host.RegisterPropertyScript(tint), "light script registration failed");
     host.Initialize();
     host.FrameBegin(1.0 / 60.0);
     check(node.Translate() == Eigen::Vector3f(0.5f, -0.25f, 0.375f),
           "initial property types or callback order changed");
+    check(lamp.colorIntensity().isApprox(Eigen::Vector3f(1.0f, 0.5f, 0.25f)),
+          "light color did not reach the shader payload");
 
     properties["rate"].value = MakeUserPropertyNumber(1.75f);
     properties["choice"].value = std::string("01");
@@ -102,4 +124,6 @@ int main() {
     host.FrameBegin(1.0 / 60.0);
     check(node.Translate() == Eigen::Vector3f(1.75f, 0.0f, 0.375f),
           "live properties, disabled controls or conditional branches changed");
+    check(lamp.color().isApprox(Eigen::Vector3f(0.25f, 0.25f, 0.125f)),
+          "light property did not read back the previous frame's color");
 }

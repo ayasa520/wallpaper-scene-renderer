@@ -143,7 +143,7 @@ double EvaluateChannel(const WPPropertyAnimationDefinition& definition,
     const auto& first = channel.keyframes.front();
     const auto& last  = channel.keyframes.back();
 
-    if (definition.mode == WPPropertyAnimationMode::Loop && definition.wrap_loop) {
+    if (definition.cyclic() && definition.wrap_loop) {
         const double frame_count = std::max(definition.frame_count, 0.0);
 
         if (frame < first.frame) {
@@ -253,6 +253,7 @@ double NormalizeFrame(const WPPropertyAnimationDefinition& definition, double fr
     if (frame_count <= std::numeric_limits<double>::epsilon()) return 0.0;
 
     switch (definition.mode) {
+        case WPPropertyAnimationMode::TimeOfDay:
         case WPPropertyAnimationMode::Loop: {
             double wrapped = std::fmod(frame, frame_count);
             if (wrapped < 0.0) wrapped += frame_count;
@@ -309,7 +310,7 @@ void CollectEvents(const WPPropertyAnimationDefinition& definition,
 
     collect(state.frame, boundary, state.include_start);
     const double final_frame = NormalizeFrame(definition, next_frame);
-    if (definition.mode == WPPropertyAnimationMode::Loop) {
+    if (definition.cyclic()) {
         // A reverse step landing on zero already delivered the end marker of
         // the previous cycle. Starting the following step at zero must not
         // deliver it again. Coalesce wholly skipped cycles so a large scripted
@@ -400,6 +401,8 @@ bool ParsePropertyAnimationDefinition(const nlohmann::json&      json,
                 out_definition.mode = WPPropertyAnimationMode::Loop;
             } else if (mode == "mirror") {
                 out_definition.mode = WPPropertyAnimationMode::Mirror;
+            } else if (mode == "timeofday") {
+                out_definition.mode = WPPropertyAnimationMode::TimeOfDay;
             } else {
                 out_definition.mode = WPPropertyAnimationMode::Single;
             }
@@ -449,19 +452,37 @@ bool ParsePropertyAnimationDefinition(const nlohmann::json&      json,
 }
 
 void InitializePropertyAnimationState(const WPPropertyAnimationDefinition& definition,
-                                      WPPropertyAnimationState&            state) {
-    state.frame   = 0.0;
+                                      WPPropertyAnimationState&            state,
+                                      double                               time_of_day) {
+    const bool calendar = definition.mode == WPPropertyAnimationMode::TimeOfDay;
+    state.frame   = calendar ? time_of_day * definition.frame_count : 0.0;
     state.rate    = 1.0;
     state.playing = !definition.start_paused;
-    state.include_start = true;
+    state.include_start = !calendar;
     state.reflected = false;
 }
 
 bool AdvancePropertyAnimationState(const WPPropertyAnimationDefinition& definition,
                                    WPPropertyAnimationState&            state,
                                    double                               frame_time,
+                                   double                               time_of_day,
                                    std::vector<WPPropertyAnimationTrigger>* triggers) {
     if (!state.playing || !definition.valid()) return false;
+
+    if (definition.mode == WPPropertyAnimationMode::TimeOfDay) {
+        // Sample the same local clock as SceneScript. Seeking across midnight
+        // traverses the short interval so a clock adjustment cannot fire every
+        // marker on the opposite side of the calendar day.
+        const double length = definition.frame_count;
+        const double frame = time_of_day * length;
+        double delta = frame - state.frame;
+        if (delta < -0.5 * length) delta += length;
+        if (delta > 0.5 * length) delta -= length;
+        if (triggers) CollectEvents(definition, state, state.frame + delta, *triggers);
+        state.frame = frame;
+        state.include_start = false;
+        return false;
+    }
 
     const double delta = frame_time * definition.fps * state.rate;
     const double next_frame = state.frame + (state.reflected ? -delta : delta);
