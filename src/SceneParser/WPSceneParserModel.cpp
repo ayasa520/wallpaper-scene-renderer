@@ -453,9 +453,26 @@ public:
     }
 
 private:
+    std::unique_ptr<SceneModelVisibility> CreateModelVisibility() const {
+        // File bounds describe rigid geometry. Generated buffers may be rewritten by
+        // scripts, and a skinned pose can leave its bind-pose box.
+        if (!file_model_ || file_model_->puppet || chunks_.empty()) return {};
+        auto visibility = std::make_unique<SceneModelVisibility>();
+        for (const auto& chunk : chunks_) {
+            const auto& mesh = chunk.geometry;
+            if (!mesh || !mesh->HasBounds() || !mesh->BoundsMin().allFinite() ||
+                !mesh->BoundsMax().allFinite() ||
+                (mesh->BoundsMin().array() > mesh->BoundsMax().array()).any()) return {};
+            const AlignedBox3f box(mesh->BoundsMin(), mesh->BoundsMax());
+            visibility->local_bounds.extend(box.transformed(mesh->GeometryTransform()));
+        }
+        return visibility;
+    }
+
     void MaterializeChunks() {
         auto& owner = context_.scene->EnsureSceneObject(model_obj_.id);
         owner.SetReceivesReflection(false);
+        owner.SetModelVisibility(CreateModelVisibility());
         const auto order = ModelChunkOrder::Build(chunks_, material_loader_, model_obj_);
         AppendChunks(order);
         if (owner.ReceivesReflection()) EnsureModelReflectionTarget(context_);

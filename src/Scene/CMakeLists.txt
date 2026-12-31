@@ -8,6 +8,7 @@ SceneCamera.cpp
 SceneLight.cpp
 SceneDestinationTarget.cpp
 SceneDraw.cpp
+SceneFrustum.cpp
 SceneImageEffectLayer.cpp
 SceneImageSource.cpp
 SceneIndexArray.cpp

@@ -536,8 +536,18 @@ static void AddDrawPassImpl(SceneDraw draw, std::string_view output, i32 imgId, 
     // this pass share one runtime gate. This is especially important for framebuffer self-reads:
     // copying `_rt_default` for an invisible layer would still consume bandwidth and mutate its
     // snapshot target even though the subsequent shader is correctly skipped.
+    const bool check_model_view = is_model_pass && !options.clear_before_draw &&
+        (output_key == SpecTex_Default || output_key == SpecTex_Reflection) &&
+        options.model_space == ShaderModelSpace::Object && options.camera_override.empty() &&
+        !options.suppress_destination_parallax;
     auto pass_execution_gate =
-        [draw, &scene, output_key, inner = std::move(should_execute)]() {
+        [draw, &scene, output_key, inner = std::move(should_execute),
+         check_model_view, reflected = options.reflection_raster]() {
+            if (check_model_view) {
+                const auto* owner = scene.FindSceneObject(draw.LayerId(scene));
+                if (const auto* views = owner ? owner->ModelVisibility() : nullptr;
+                    views && !(reflected ? views->reflection : views->main)) return false;
+            }
             if (inner && !inner()) return false;
             return ShouldExecuteLayerDestination(scene, draw, output_key);
         };

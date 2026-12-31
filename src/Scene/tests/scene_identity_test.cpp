@@ -4,12 +4,15 @@
 // acceptance runs rely on; they are plain assert tests in the style of the daemon tests.
 #include "Scene/Scene.h"
 #include "Scene/SceneDestinationTarget.h"
+#include "Scene/SceneFrustum.h"
 #include "Scene/SceneImageEffectLayer.h"
 #include "Scene/SceneNode.h"
 #include "Scene/SceneObject.h"
 #include "WPTextLayer.hpp"
+#include "Utils/Eigen.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 
@@ -290,7 +293,43 @@ static void TestRenderOrderProxyDerivation() {
     assert(scene.IsRenderOrderProxyNode(routed_child.get()));
 }
 
+static void TestModelFrustum() {
+    using namespace Eigen;
+    const Matrix4d projection = Perspective(std::acos(-1.0) / 2.0, 1.0, 1.0, 10.0);
+    const SceneFrustum view(projection);
+    assert(view.Intersects({ { 0, 0, -5 }, 0.5 }));
+    assert(!view.Intersects({ { 0, 0, 5 }, 0.5 }));
+    assert(!view.Intersects({ { 0, 0, -0.25 }, 0.5 }));
+    assert(!view.Intersects({ { 0, 0, -11 }, 0.5 }));
+    assert(view.Intersects({ { 0, 0, -10.5 }, 0.5 }));
+    for (const double sign : { -1.0, 1.0 }) {
+        assert(!view.Intersects({ { sign * 6, 0, -5 }, 0.5 }));
+        assert(!view.Intersects({ { 0, sign * 6, -5 }, 0.5 }));
+        assert(view.Intersects({ { sign * 5.5, 0, -5 }, 0.5 }));
+    }
+
+    const AlignedBox3f box(Vector3f(-1, -2, -1), Vector3f(1, 2, 1));
+    Affine3d model = Translation3d(20, -1, -5) * Scaling(-3.0, 1.0, 0.5) *
+                     AngleAxisd(0.7, Vector3d::UnitZ());
+    auto sphere = SceneBoundingSphere::FromBox(box, model.matrix());
+    for (int i = 0; i < 8; ++i) {
+        const auto corner = box.corner(static_cast<AlignedBox3f::CornerType>(i));
+        assert((model * corner.cast<double>() - sphere.center).norm() <= sphere.radius + 1e-8);
+    }
+    // A caster can be outside the camera while still influencing a visible shadow.
+    const SceneFrustum light(projection * Affine3d(Translation3d(-20, 0, 0)).matrix());
+    assert(!view.Intersects(sphere));
+    assert(light.Intersects(sphere));
+    model.translation().x() = 0;
+    sphere = SceneBoundingSphere::FromBox(box, model.matrix());
+    assert(view.Intersects(sphere));
+    assert(!light.Intersects(sphere));
+    assert(view.Intersects(SceneBoundingSphere::FromBox(AlignedBox3f(), model.matrix())));
+    assert(SceneFrustum(Matrix4d::Zero()).Intersects(sphere));
+}
+
 int main() {
+    TestModelFrustum();
     TestLayerIdForNode();
     TestIdentityLifecycle();
     TestLayerNodeSlotTriState();

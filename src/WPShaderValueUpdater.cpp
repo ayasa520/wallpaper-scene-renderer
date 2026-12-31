@@ -350,7 +350,33 @@ void WPShaderValueUpdater::PrepareFrame() {
     AdvanceAllPuppets();
 }
 
-void WPShaderValueUpdater::FrameBegin() {}
+void WPShaderValueUpdater::FrameBegin() {
+    if (!m_scene || !m_scene->has3dModels || !m_scene->activeCamera) return;
+    const auto& camera = *m_scene->activeCamera;
+    const SceneFrustum main_view(DestinationViewProjection(camera, false));
+    const SceneFrustum reflected_view(DestinationViewProjection(camera, true));
+    auto resolver = CreateTransformResolver(&m_frameTransforms);
+    for (const auto& [id, owner] : m_scene->sceneObjects) {
+        auto* visibility = owner->ModelVisibility();
+        if (!visibility) continue;
+        visibility->main = visibility->reflection = true;
+        visibility->world = {};
+        auto* root = owner->LayerNode();
+        if (!root) continue;
+        visibility->world = SceneBoundingSphere::FromBox(
+            visibility->local_bounds, resolver.ResolveRawModelTransform(root));
+        // Auxiliary and named cameras can have different framing. Never change authored
+        // visibility here: scripts, children and light views still need the full scene.
+        if (!camera.IsPerspective() || owner->ModelPerspective() ||
+            !ResolveEffectiveDrawCameraName(root).empty()) continue;
+        auto displaced = visibility->world;
+        if (m_parallax.enable) {
+            displaced.center += resolver.ResolveParallaxOffset(root, &camera).cast<double>();
+        }
+        visibility->main = main_view.Intersects(displaced);
+        visibility->reflection = reflected_view.Intersects(displaced);
+    }
+}
 
 void WPShaderValueUpdater::UpdatePointerState() {
     m_pointerPosLast = m_pointerPos;

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "Core/NoCopyMove.hpp"
+#include "SceneFrustum.h"
 #include "SceneTransform.h"
 
 namespace wallpaper
@@ -314,6 +315,12 @@ public:
     bool ModelPerspective() const { return m_model_perspective; }
     void SetModelPerspective(bool perspective) { m_model_perspective = perspective; }
 
+    SceneModelVisibility* ModelVisibility() { return m_model_visibility.get(); }
+    const SceneModelVisibility* ModelVisibility() const { return m_model_visibility.get(); }
+    void SetModelVisibility(std::unique_ptr<SceneModelVisibility> visibility) {
+        m_model_visibility = std::move(visibility);
+    }
+
 private:
     int32_t         m_id { 0 };
     SceneObjectKind m_kind { SceneObjectKind::Empty };
@@ -359,6 +366,7 @@ private:
     SceneImageLayerRuntimeState m_image_runtime_state;
     std::optional<SceneLayerModulationState> m_modulation_state;
     std::shared_ptr<SceneModelData> m_model_data;
+    std::unique_ptr<SceneModelVisibility> m_model_visibility;
     uint64_t m_model_data_revision { 0 };
     bool                          m_model_perspective { false };
 };

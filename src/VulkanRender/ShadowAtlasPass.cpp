@@ -6,7 +6,6 @@
 #include "Interface/IShaderValueUpdater.h"
 #include "PassCommon.hpp"
 #include "Resource.hpp"
-#include "Scene/ShadowAtlas.hpp"
 #include "Scene/SceneMaterial.h"
 #include "Scene/SceneMesh.h"
 #include "SpecTexs.hpp"
@@ -236,14 +235,17 @@ bool ShadowAtlasPass::ensureShadowShaders(uint32_t bone_count) {
 }
 
 bool ShadowAtlasPass::ensurePipeline(const Device& device, RenderingResources& rr,
-                                    const CasterMesh& caster) {
+                                    CasterMesh& caster) {
     if (caster.stride == 0) return false;
     const std::string key = ShadowVertexLayoutKey(caster.stride,
                                                   caster.position_offset,
                                                   caster.bone_count,
                                                   caster.blend_indices_offset,
                                                   caster.blend_weights_offset);
-    if (auto it = m_pipelines.find(key); it != m_pipelines.end() && it->second.handle) return true;
+    if (auto it = m_pipelines.find(key); it != m_pipelines.end() && it->second.handle) {
+        caster.pipeline = &it->second;
+        return true;
+    }
     if (! ensureShadowShaders(caster.bone_count)) return false;
     const auto shader_it = m_shader_spvs.find(caster.bone_count);
     if (shader_it == m_shader_spvs.end()) return false;
@@ -316,7 +318,9 @@ bool ShadowAtlasPass::ensurePipeline(const Device& device, RenderingResources& r
         LOG_ERROR("ShadowAtlas: pipeline create failed %s", key.c_str());
         return false;
     }
-    m_pipelines[key] = std::move(params);
+    // Entries stay at stable addresses across rehashes. The pass releases all casters
+    // before clearing the pipeline map, including when the scene graph is replaced.
+    caster.pipeline = &m_pipelines.insert_or_assign(key, std::move(params)).first->second;
     return true;
 }
 
@@ -452,28 +456,37 @@ void ShadowAtlasPass::collectCasters(Scene& scene, const Device& device, Renderi
 void ShadowAtlasPass::rebuildDrawList() {
     m_draws.clear();
     auto* scene = m_desc.scene;
-    if (scene == nullptr) return;
+    if (scene == nullptr || !scene->shaderValueUpdater) return;
 
-    // Resolve one immutable palette per caster before expanding it across lights and cascades.
-    // Every generated draw then reads the same pose that visible materials received after
-    // PrepareFrame(), while shared puppet runtimes remain owned exclusively by the scene updater.
+    // Resolve geometry and pose once before expanding a caster across lights and cascades.
+    // Light views use raw world transforms, independent of camera parallax and visibility.
     for (auto& caster : m_casters) {
+        caster.model.reset();
         caster.skinning_pose     = {};
         caster.pose_revision     = 0;
         caster.pose_frame_serial = 0;
+        auto* node = caster.node;
+        if (!node || !node->Visible()) continue;
+        caster.model = scene->shaderValueUpdater
+            ->ResolveModelTransformForProjection(node, nullptr, false).cast<float>();
+        if (const auto* mesh = node->Mesh()) {
+            *caster.model *= mesh->GeometryTransform().matrix();
+        }
+        const auto* owner = scene->FindSceneObject(scene->LayerIdForNode(node));
+        const auto* visibility = owner ? owner->ModelVisibility() : nullptr;
+        caster.bounds = visibility ? visibility->world : SceneBoundingSphere {};
         if (caster.bone_count == 0) continue;
 
-        const auto pose = scene->shaderValueUpdater != nullptr
-                              ? scene->shaderValueUpdater->SkinningPose(caster.node)
-                              : std::nullopt;
+        const auto pose = scene->shaderValueUpdater->SkinningPose(node);
         if (!pose.has_value() || pose->matrices.size() != caster.bone_count) {
             if (!caster.pose_error_reported) {
                 LOG_ERROR("ShadowAtlas: skinning pose mismatch node='%s' expected=%u actual=%zu",
-                          caster.node != nullptr ? caster.node->Name().c_str() : "<null>",
+                          node->Name().c_str(),
                           caster.bone_count,
                           pose.has_value() ? pose->matrices.size() : 0);
                 caster.pose_error_reported = true;
             }
+            caster.model.reset();
             continue;
         }
 
@@ -483,82 +496,48 @@ void ShadowAtlasPass::rebuildDrawList() {
         caster.pose_frame_serial   = pose->frame_serial;
     }
 
+    auto emit_view = [&](const ShadowFaceViewport& viewport, const Eigen::Matrix4f& clip) {
+        const SceneFrustum frustum(clip.cast<double>());
+        for (uint32_t ci = 0; ci < m_casters.size(); ++ci) {
+            const auto& caster = m_casters[ci];
+            if (!caster.model || !frustum.Intersects(caster.bounds)) continue;
+            m_draws.push_back(DrawItem {
+                .caster_index = ci,
+                .viewport = viewport,
+                .mvp = clip * *caster.model,
+            });
+        }
+    };
+
     const DirectionalShadowView cascade_view = scene->ShadowCascadeView();
-
-    for (auto& light_ptr : scene->lights) {
-        if (! light_ptr) continue;
+    for (const auto& light_ptr : scene->lights) {
+        if (!light_ptr) continue;
         SceneLight& light = *light_ptr;
-        const Eigen::Vector3f origin = light.WorldOrigin();
-
-        auto emit_tile = [&](const SceneLight::ShadowAtlasSlot& atlas, const Eigen::Matrix4f& mvp_light,
-                             bool point_faces) {
-            if (! atlas.packed) return;
-            for (uint32_t ci = 0; ci < m_casters.size(); ++ci) {
-                const auto& caster = m_casters[ci];
-                auto*       node   = caster.node;
-                if (node == nullptr || ! node->Visible()) continue;
-                if (caster.bone_count > 0 && caster.skinning_pose.empty()) continue;
-                // Shadow geometry shares the visible draw's raw object/attachment matrix;
-                // camera parallax belongs only to the visible destination, not the light view.
-                Eigen::Matrix4f model = scene->shaderValueUpdater
-                    ->ResolveModelTransformForProjection(node, nullptr, false).cast<float>();
-                if (auto* mesh = node->Mesh(); mesh != nullptr) {
-                    model = model * mesh->GeometryTransform().matrix();
-                }
-                if (point_faces) {
-                    const Eigen::Matrix4f proj = ShadowPointProjection(
-                        light.ShadowNearPlane(), light.ShadowFarPlane(),
-                        ShadowPointFovDegrees(atlas.quality), true);
-                    for (int face = 0; face < 6; ++face) {
-                        const auto vp = ShadowPointFaceViewport(atlas.x, atlas.y, atlas.size, face);
-                        DrawItem item;
-                        item.caster_index = ci;
-                        item.vp_x         = vp.x;
-                        item.vp_y         = vp.y;
-                        item.vp_w         = vp.width;
-                        item.vp_h         = vp.height;
-                        item.scissor_x    = vp.scissor_x;
-                        item.scissor_y    = vp.scissor_y;
-                        item.scissor_w    = vp.scissor_w;
-                        item.scissor_h    = vp.scissor_h;
-                        item.mvp          = proj * ShadowPointView(face, origin) * model;
-                        m_draws.push_back(item);
-                    }
-                } else {
-                    const auto vp = ShadowSpotViewport(atlas.x, atlas.y, atlas.size);
-                    DrawItem item;
-                    item.caster_index = ci;
-                    item.vp_x         = vp.x;
-                    item.vp_y         = vp.y;
-                    item.vp_w         = vp.width;
-                    item.vp_h         = vp.height;
-                    item.scissor_x    = vp.scissor_x;
-                    item.scissor_y    = vp.scissor_y;
-                    item.scissor_w    = vp.scissor_w;
-                    item.scissor_h    = vp.scissor_h;
-                    item.mvp          = mvp_light * model;
-                    m_draws.push_back(item);
-                }
-            }
-        };
-
         if (light.type() == SceneLightType::Directional) {
             for (int cascade = 0; cascade < 3; ++cascade) {
                 const auto& atlas = light.cascadeAtlasSlot(cascade);
-                emit_tile(atlas,
+                if (!atlas.packed) continue;
+                emit_view(ShadowSpotViewport(atlas.x, atlas.y, atlas.size),
                           light.ShadowCascadeWorldToLightClip(
-                              cascade, cascade_view, atlas.size, true),
-                          false);
+                              cascade, cascade_view, atlas.size, true));
             }
             continue;
         }
 
         const auto& atlas = light.shadowAtlasSlot();
-        if (! atlas.packed) continue;
+        if (!atlas.packed) continue;
         if (atlas.point) {
-            emit_tile(atlas, Eigen::Matrix4f::Identity(), true);
+            const auto origin = light.WorldOrigin();
+            const auto projection = ShadowPointProjection(
+                light.ShadowNearPlane(), light.ShadowFarPlane(),
+                ShadowPointFovDegrees(atlas.quality), true);
+            for (int face = 0; face < 6; ++face) {
+                emit_view(ShadowPointFaceViewport(atlas.x, atlas.y, atlas.size, face),
+                          projection * ShadowPointView(face, origin));
+            }
         } else {
-            emit_tile(atlas, light.ShadowWorldToLightClip(), false);
+            emit_view(ShadowSpotViewport(atlas.x, atlas.y, atlas.size),
+                      light.ShadowWorldToLightClip());
         }
     }
 }
@@ -581,7 +560,7 @@ void ShadowAtlasPass::prepare(Scene& scene, const Device& device, RenderingResou
     m_desc.vk_target = opt.value();
     if (! ensureClearPass(device)) return;
     collectCasters(scene, device, rr);
-    for (const auto& caster : m_casters) {
+    for (auto& caster : m_casters) {
         if (! ensurePipeline(device, rr, caster)) return;
     }
     if (! ensureFramebuffer(device)) return;
@@ -610,7 +589,7 @@ void ShadowAtlasPass::refreshResources(Scene& scene, const Device& device, Rende
     // rebuild, preserving shared buffers for surviving payloads and preparing any new
     // vertex layouts. The renderer has completed the preceding submission before refresh.
     collectCasters(scene, device, rr);
-    for (const auto& caster : m_casters) {
+    for (auto& caster : m_casters) {
         if (! ensurePipeline(device, rr, caster)) {
             setPrepared(false);
             return;
@@ -702,15 +681,8 @@ void ShadowAtlasPass::execute(const Device& device, RenderingResources& rr) {
             vertex_offset = 0;
         }
         if (gpu == VK_NULL_HANDLE) continue;
-        if (! ensurePipeline(device, rr, caster)) continue;
-        const auto pipeline_key = ShadowVertexLayoutKey(caster.stride,
-                                                        caster.position_offset,
-                                                        caster.bone_count,
-                                                        caster.blend_indices_offset,
-                                                        caster.blend_weights_offset);
-        auto pipe_it = m_pipelines.find(pipeline_key);
-        if (pipe_it == m_pipelines.end() || ! pipe_it->second.handle) continue;
-        auto& pipeline = pipe_it->second;
+        if (!caster.pipeline || !caster.pipeline->handle) continue;
+        auto& pipeline = *caster.pipeline;
         if (bound != &pipeline) {
             rr.command.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline.handle);
             bound = &pipeline;
@@ -718,16 +690,17 @@ void ShadowAtlasPass::execute(const Device& device, RenderingResources& rr) {
 
         const int32_t max_w = static_cast<int32_t>(extent.width);
         const int32_t max_h = static_cast<int32_t>(extent.height);
-        const int32_t sx    = std::clamp(draw.scissor_x, 0, std::max(max_w - 1, 0));
-        const int32_t sy    = std::clamp(draw.scissor_y, 0, std::max(max_h - 1, 0));
-        const int32_t sw    = std::clamp(draw.scissor_w, 1, std::max(max_w - sx, 1));
-        const int32_t sh    = std::clamp(draw.scissor_h, 1, std::max(max_h - sy, 1));
+        const auto& vp      = draw.viewport;
+        const int32_t sx    = std::clamp(vp.scissor_x, 0, std::max(max_w - 1, 0));
+        const int32_t sy    = std::clamp(vp.scissor_y, 0, std::max(max_h - 1, 0));
+        const int32_t sw    = std::clamp(vp.scissor_w, 1, std::max(max_w - sx, 1));
+        const int32_t sh    = std::clamp(vp.scissor_h, 1, std::max(max_h - sy, 1));
 
         VkViewport viewport {
-            .x        = draw.vp_x,
-            .y        = draw.vp_y,
-            .width    = draw.vp_w,
-            .height   = draw.vp_h,
+            .x        = vp.x,
+            .y        = vp.y,
+            .width    = vp.width,
+            .height   = vp.height,
             .minDepth = 0.0f,
             .maxDepth = 1.0f,
         };

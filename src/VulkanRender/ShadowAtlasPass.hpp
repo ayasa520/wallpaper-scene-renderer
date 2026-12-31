@@ -5,6 +5,8 @@
 #include "VulkanPass.hpp"
 
 #include "Scene/Scene.h"
+#include "Scene/SceneFrustum.h"
+#include "Scene/ShadowAtlas.hpp"
 #include "Vulkan/Device.hpp"
 #include "Vulkan/GraphicsPipeline.hpp"
 #include "Vulkan/ImmutableMeshStore.hpp"
@@ -16,6 +18,7 @@
 #include <Eigen/Geometry>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -52,6 +55,9 @@ public:
 private:
     struct CasterMesh {
         SceneNode*                        node { nullptr };
+        PipelineParameters*               pipeline { nullptr };
+        std::optional<Eigen::Matrix4f>    model;
+        SceneBoundingSphere               bounds;
         std::shared_ptr<ImmutableMeshGpu> mesh;
         StagingBufferRef                   vertex_buffer;
         StagingBufferRef                   index_buffer;
@@ -76,20 +82,13 @@ private:
         uint32_t caster_index { 0 };
         VkDeviceSize ubo_offset { 0 };
         VkDeviceSize ubo_size { 0 };
-        float    vp_x { 0.0f };
-        float    vp_y { 0.0f };
-        float    vp_w { 0.0f };
-        float    vp_h { 0.0f };
-        int32_t  scissor_x { 0 };
-        int32_t  scissor_y { 0 };
-        int32_t  scissor_w { 1 };
-        int32_t  scissor_h { 1 };
+        ShadowFaceViewport viewport;
         Eigen::Matrix4f mvp { Eigen::Matrix4f::Identity() };
     };
 
     bool ensureClearPass(const Device&);
     bool ensureShadowShaders(uint32_t bone_count);
-    bool ensurePipeline(const Device&, RenderingResources&, const CasterMesh&);
+    bool ensurePipeline(const Device&, RenderingResources&, CasterMesh&);
     bool ensureFramebuffer(const Device&);
     void collectCasters(Scene&, const Device&, RenderingResources&);
     void releaseCasters();
