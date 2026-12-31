@@ -80,14 +80,12 @@ std::mutex& VulkanInitMutex() {
     return mutex;
 }
 
-std::string MakeResidencyInstanceKey(
-    const VulkanPass& pass, std::unordered_map<std::string, std::size_t>& occurrence_counts) {
-    const auto base_key = pass.residencyKey();
-    if (base_key.empty()) return {};
-
-    const auto instance = occurrence_counts[base_key]++;
-    return base_key + "|instance=" + std::to_string(instance);
-}
+// A destination may invoke the same pass more than once. Match the nth invocation
+// to the nth old pass even when an earlier invocation cannot keep its pipeline.
+struct ResidentPassGroup {
+    std::vector<std::shared_ptr<VulkanPass>> passes;
+    size_t next { 0 };
+};
 
 void DestroyPassOnce(VulkanPass* pass, const Device& device, RenderingResources& resources,
                      std::unordered_set<VulkanPass*>& destroyed) {
@@ -1542,17 +1540,16 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
     m_passes.clear();
     m_passes.resize(nodes.size());
 
-    std::unordered_map<std::string, std::shared_ptr<rg::Pass>> reusable_passes;
-    std::unordered_map<std::string, std::size_t> old_key_counts;
+    std::unordered_map<std::string, ResidentPassGroup> reusable_passes;
+    reusable_passes.reserve(m_compiled_pass_refs.size());
     for (const auto& old_pass_ref : m_compiled_pass_refs) {
         auto old_pass = std::dynamic_pointer_cast<VulkanPass>(old_pass_ref);
         if (!old_pass) continue;
-        const auto key = MakeResidencyInstanceKey(*old_pass, old_key_counts);
-        if (!key.empty()) reusable_passes.emplace(key, old_pass_ref);
+        auto key = old_pass->residencyKey();
+        if (!key.empty()) reusable_passes[std::move(key)].passes.push_back(std::move(old_pass));
     }
 
-    std::unordered_map<std::string, std::size_t> new_key_counts;
-    std::unordered_set<VulkanPass*> reused_passes;
+    std::vector<bool> reused(nodes.size(), false);
     std::vector<std::shared_ptr<rg::Pass>> next_compiled_pass_refs;
     next_compiled_pass_refs.reserve(nodes.size());
     std::size_t reused_count = 0;
@@ -1565,28 +1562,24 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
         auto*      vpass = dynamic_cast<VulkanPass*>(pass_ref.get());
         assert(vpass != nullptr);
 
-        const auto key = MakeResidencyInstanceKey(*vpass, new_key_counts);
-        if (!key.empty()) {
-            if (auto reusable_it = reusable_passes.find(key);
-                reusable_it != reusable_passes.end()) {
-                auto reusable_vpass = std::dynamic_pointer_cast<VulkanPass>(reusable_it->second);
-                if (reusable_vpass && reusable_vpass->canReuseForResidency(*vpass)) {
-                    // Structural graph changes can preserve passes whose residency identity is
-                    // unchanged. The handoff updates graph-local gates and texture declarations;
-                    // only removed passes are retired below.
-                    reusable_vpass->absorbResidencyGraphState(*vpass);
-                    pass_ref = reusable_it->second;
-                    vpass = reusable_vpass.get();
+        auto it = reusable_passes.find(vpass->residencyKey());
+        if (it != reusable_passes.end()) {
+            auto& group = it->second;
+            if (group.next < group.passes.size()) {
+                auto& candidate = group.passes[group.next++];
+                if (candidate->canReuseForResidency(*vpass)) {
+                    // Transfer the retained pass to the new graph, leaving only stale
+                    // invocations in the group for retirement after matching finishes.
+                    candidate->absorbResidencyGraphState(*vpass);
+                    vpass = candidate.get();
+                    pass_ref = std::move(candidate);
                     rg.replacePass(node_id, pass_ref);
-                    reused_passes.insert(vpass);
-                    reused_count++;
-                    reusable_passes.erase(reusable_it);
+                    reused[index] = true;
+                    ++reused_count;
                 }
             }
         }
-        if (reused_passes.count(vpass) == 0) {
-            new_count++;
-        }
+        if (!reused[index]) ++new_count;
 
         // Release ownership is compiled from the current render graph topology, not from pass
         // construction. Clear stale metadata before assigning this graph's final-reader keys so
@@ -1600,14 +1593,13 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
     }
 
     std::unordered_set<VulkanPass*> destroyed_passes;
-    std::size_t retired_count = 0;
-    for (const auto& [_, stale_pass_ref] : reusable_passes) {
-        auto stale_pass = std::dynamic_pointer_cast<VulkanPass>(stale_pass_ref);
-        if (!stale_pass) continue;
-        const auto before_destroy_count = destroyed_passes.size();
-        DestroyPassOnce(stale_pass.get(), *m_device, m_rendering_resources, destroyed_passes);
-        if (destroyed_passes.size() != before_destroy_count) retired_count++;
+    for (const auto& [_, group] : reusable_passes) {
+        for (const auto& stale_pass : group.passes) {
+            if (stale_pass)
+                DestroyPassOnce(stale_pass.get(), *m_device, m_rendering_resources, destroyed_passes);
+        }
     }
+    const auto retired_count = destroyed_passes.size();
     m_compiled_pass_refs = std::move(next_compiled_pass_refs);
     // Drop the temporary references to retired pass objects before checking allocation owners.
     // Reused passes are already retained by the new graph and keep their image references.
@@ -1650,7 +1642,7 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
         // reused graph passes. It must bind the current scene result image while preserving its
         // fullscreen pipeline and mesh, even when every graph-owned pass is newly constructed.
         if (p != nullptr && p->prepared() &&
-            (reused_passes.count(p) != 0 || p == m_finpass.get())) {
+            (p == m_finpass.get() || (pass_index < reused.size() && reused[pass_index]))) {
             p->refreshResources(scene, *m_device, m_rendering_resources);
             reused_refreshed_count++;
         }

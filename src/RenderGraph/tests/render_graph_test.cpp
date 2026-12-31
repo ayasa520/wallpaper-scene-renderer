@@ -41,4 +41,30 @@ int main() {
     const auto partial = graph.getLastReadTexs(std::array { writer->ID(), b->ID() });
     assert(partial[0].empty() && partial[1] == std::vector { first });
     assert(graph.getLastReadTexs({}).empty());
+
+    // Nested virtual writers participate in dependency traversal but contribute
+    // no submitted pass. Replacing a retained pass preserves its graph identity.
+    RenderGraph nested;
+    TexNode* input = nullptr;
+    auto* reader = nested.addPass<VirtualPass>("reader", PassNode::Type::Copy,
+        [&](RenderGraphBuilder& builder, auto&) {
+            input = builder.createTexNode(color);
+            builder.markVirtualWrite(input);
+            builder.read(input);
+        });
+    assert(nested.topologicalOrder() == std::vector { reader->ID() });
+    assert(nested.getPassNode(reader->ID()) == reader);
+    assert(nested.getTexNode(reader->ID()) == nullptr);
+    assert(nested.getTexNode(input->ID()) == input);
+    assert(nested.getPass(input->ID()) == nullptr);
+    auto original = nested.getPassShared(reader->ID());
+    auto replacement = std::make_shared<VirtualPass>(VirtualPass::Desc {});
+    assert(!nested.replacePass(input->ID(), replacement));
+    assert(!nested.replacePass(reader->ID(), {}));
+    assert(nested.replacePass(reader->ID(), replacement));
+    assert(original && original != replacement);
+    assert(nested.getPass(reader->ID()) == replacement.get());
+    assert(nested.afterBuild(reader->ID(), [&](RenderGraphBuilder& builder, Pass& pass) {
+        return &builder.workPassNode() == reader && &pass == replacement.get();
+    }));
 }

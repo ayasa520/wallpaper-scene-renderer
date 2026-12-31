@@ -1,20 +1,10 @@
 #include "DependencyGraph.hpp"
 #include <algorithm>
-#include <functional>
 #include <fstream>
 #include <cassert>
 #include "Utils/Logging.h"
 
 using namespace wallpaper::rg;
-
-std::vector<NodeID> DependencyGraph::GetNodeOut(NodeID i) const {
-    const auto&         nexts = m_nodeNext[i];
-    std::vector<NodeID> result(nexts.size());
-    std::transform(nexts.begin(), nexts.end(), result.begin(), [](NodeID i) {
-        return i;
-    });
-    return result;
-}
 
 std::vector<NodeID> DependencyGraph::GetNodeIn(NodeID i) const {
     std::vector<NodeID> result;
@@ -35,35 +25,17 @@ NodeID DependencyGraph::AddNode(std::unique_ptr<Node>&& node) {
 }
 void DependencyGraph::Connect(NodeID n1, NodeID n2) { m_nodeNext[n1].insert(n2); }
 
-typedef std::function<std::vector<NodeID>(NodeID)> NextNodeOp;
-typedef std::function<void(NodeID)>                DfsCallbackOp;
-static void Dfs(NodeID id, std::vector<bool>& rec, const NextNodeOp& next,
-                const DfsCallbackOp& dcOp, const DfsCallbackOp& reverseOp) {
-    if (rec[id]) return;
-    rec[id] = true;
-    if (dcOp) dcOp(id);
-    for (const auto& el : next(id)) Dfs(el, rec, next, dcOp, reverseOp);
-    if (reverseOp) reverseOp(id);
-}
-
 std::vector<NodeID> DependencyGraph::TopologicalOrder() const {
-    using namespace std::placeholders;
     std::vector<NodeID> result;
     result.reserve(m_nodes.size());
-    std::vector<bool> dfsrec(m_nodes.size(), false);
-    for (usize i = 0; i < dfsrec.size(); i++) {
-        if (dfsrec[i]) continue;
-        Dfs(
-            i,
-            dfsrec,
-            [this](NodeID i) {
-                return GetNodeOut(i);
-            },
-            DfsCallbackOp(),
-            [&](NodeID i) {
-                result.push_back(i);
-            });
-    }
+    std::vector<bool> visited(m_nodes.size(), false);
+    const auto visit = [&](auto& self, NodeID id) -> void {
+        if (visited[id]) return;
+        visited[id] = true;
+        for (const NodeID next : m_nodeNext[id]) self(self, next);
+        result.push_back(id);
+    };
+    for (NodeID i = 0; i < m_nodes.size(); ++i) visit(visit, i);
     std::reverse(result.begin(), result.end());
     return result;
 }
