@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <optional>
 
 using namespace wallpaper;
 
@@ -1394,7 +1395,8 @@ bool ReadFloatPayload(fs::MemBinaryStream& f, uint32_t byte_size, uint32_t decla
 bool ParseAnimationBoneCurves(fs::MemBinaryStream& f,
                               std::vector<WPPuppet::BoneFrameCurve>& curves,
                               uint32_t bone_count, uint32_t declared_end,
-                              std::string_view label, std::string_view path) {
+                              std::string_view label, std::string_view path,
+                              std::optional<uint64_t> samples) {
     if (!CanReadMdla(f, 1, declared_end)) return false;
     const uint8_t has_curves = f.ReadUint8();
     if (has_curves == 0) return true;
@@ -1413,6 +1415,12 @@ bool ParseAnimationBoneCurves(fs::MemBinaryStream& f,
         if (reserved != 0) {
             LOG_ERROR("MDLA %.*s bone %u reserved field is %u: %.*s",
                       static_cast<int>(label.size()), label.data(), bone_index, reserved,
+                      static_cast<int>(path.size()), path.data());
+            return false;
+        }
+        if (samples && byte_size != *samples * sizeof(float)) {
+            LOG_ERROR("MDLA %.*s bone %u has invalid byte size %u: %.*s",
+                      static_cast<int>(label.size()), label.data(), bone_index, byte_size,
                       static_cast<int>(path.size()), path.data());
             return false;
         }
@@ -1437,6 +1445,7 @@ bool ParseAnimationTransMainTrack(fs::MemBinaryStream& f, std::vector<float>& va
     return ReadFloatPayload(f, byte_size, declared_end, values, "translation", path);
 }
 
+constexpr int32_t  kCountedTracksVersion = 7;
 constexpr uint32_t kAnimationRange       = 1u << 0;
 constexpr uint32_t kAnimationWrapSample  = 1u << 2;
 constexpr uint32_t kAnimationHoldSample  = 1u << 3;
@@ -1450,7 +1459,9 @@ bool ReadAnimationTracksV7(fs::MemBinaryStream& f, WPPuppet::Animation& animatio
     if (!CanReadMdla(f, 4, declared_end)) return false;
     const uint32_t count = f.ReadUint32();
     if (count == 0) return true;
-    if (count > 16) return false;
+    const uint64_t track_size = 2 * sizeof(uint32_t) + sample_count * sizeof(float);
+    const auto available = static_cast<uint64_t>(MdlaReadEnd(f, declared_end) - f.Tell());
+    if (count > available / track_size) return false;
     auto& trans = animation.trans.emplace();
     for (uint32_t i = 0; i < count; ++i) {
         if (!CanReadMdla(f, 8, declared_end)) return false;
@@ -1486,56 +1497,71 @@ bool ReadAnimationRange(fs::MemBinaryStream& f, uint32_t declared_end, const WPP
     return true;
 }
 
-bool ParseAnimationRecord(fs::MemBinaryStream& f, WPPuppet::Animation& animation,
-                          const WPMdl& mdl, uint32_t declared_end) {
-    const int32_t mdla_version = mdl.mdla;
-    const std::string_view path = mdl.source_path;
-    const idx end = MdlaReadEnd(f, declared_end);
-    if (!CanReadMdla(f, 8, declared_end)) return false;
-    animation.id = f.ReadInt32();
-    animation.unk_after_id = f.ReadUint32();
-    if (animation.id <= 0 || animation.unk_after_id != 0) {
-        LOG_ERROR("MDLA animation header is invalid id=%d reserved=%u: %.*s",
-                  animation.id, animation.unk_after_id,
-                  static_cast<int>(path.size()), path.data());
+bool ReadLegacyAnimationTracks(fs::MemBinaryStream& f, WPPuppet::Animation& animation,
+                                uint32_t declared_end, std::string_view path) {
+    if (!CanReadMdla(f, sizeof(uint32_t), declared_end)) return false;
+    const uint32_t flag = f.ReadUint32();
+    if (flag == 0) {
+        // Older exporters can omit the translation block or append additional
+        // size-prefixed tracks separated by a zero word.
+        if (!NextIsAnimTransMain(f, animation.length, declared_end)) return true;
+        auto& trans = animation.trans.emplace();
+        if (!ParseAnimationTransMainTrack(f, trans.main_track, animation.length,
+                                          declared_end, path)) return false;
+        while (NextAfterZeroIsAnimTransMain(f, animation.length, declared_end)) {
+            f.ReadUint32();
+            if (!ParseAnimationTransMainTrack(f, trans.tail_tracks.emplace_back(),
+                                              animation.length, declared_end, path)) return false;
+        }
+        return true;
+    }
+    if (flag != 1) {
+        LOG_ERROR("MDLA animation %d translation flag is %u: %.*s",
+                  animation.id, flag, static_cast<int>(path.size()), path.data());
         return false;
     }
 
-    std::string mode;
-    if (!ReadBoundedString(f, animation.name, end) ||
-        (mdla_version < 7 && animation.name.empty() && !ReadBoundedString(f, animation.name, end)) ||
-        !ReadBoundedString(f, mode, end) || !CanReadMdla(f, 16, declared_end)) return false;
-    const auto play_mode = ToPlayMode(mode);
-    if (!play_mode) return false;
-    animation.mode = *play_mode;
-    animation.fps = f.ReadFloat();
-    animation.length = f.ReadInt32();
-    const uint32_t flags = f.ReadUint32();
-    const bool range = (flags & kAnimationRange) != 0;
-    const bool baked = (flags & kAnimationBakedTracks) != 0;
-    const bool wrap = (flags & kAnimationWrapSample) != 0;
-    const bool hold = (flags & kAnimationHoldSample) != 0;
-    if (!std::isfinite(animation.fps) || animation.fps <= 0.0 || animation.length < 0 ||
-        (mdla_version < 7 && (flags != 0 || animation.length == 0)) ||
-        (flags & kAnimationExtraData) || (wrap && hold) ||
-        ((wrap || hold) && animation.length == 0)) {
-        LOG_ERROR("MDLA animation metadata is invalid id=%d name='%s' fps=%.3f length=%d "
-                  "flags=%u: %.*s",
-                  animation.id, animation.name.c_str(), animation.fps, animation.length, flags,
-                  static_cast<int>(path.size()), path.data());
-        return false;
-    }
+    // With an extra track, both payloads carry a trailing reserved word.
+    auto& trans = animation.trans.emplace();
+    if (!CanReadMdla(f, sizeof(uint32_t), declared_end)) return false;
+    const uint32_t extra_size = f.ReadUint32();
+    const auto read_track = [&](uint32_t size, auto& track, std::string_view label) {
+        if (!ReadFloatPayload(f, size, declared_end, track, label, path)) return false;
+        return extra_size == 0 || (CanReadMdla(f, sizeof(uint32_t), declared_end) &&
+                                   f.ReadUint32() == 0);
+    };
+    if (extra_size && !read_track(extra_size, trans.extra_track, "translation-extra")) return false;
+    return CanReadMdla(f, sizeof(uint32_t), declared_end) &&
+           read_track(f.ReadUint32(), trans.main_track, "translation-main");
+}
+
+bool SetAnimationSampling(WPPuppet::Animation& animation, uint32_t flags, bool counted) {
+    if (!std::isfinite(animation.fps) || animation.fps <= 0.0 || animation.length < 0) return false;
+    if (!counted) return flags == 0 && animation.length > 0;
+    if (flags & kAnimationExtraData) return false;
+
     using TerminalSample = WPPuppet::Animation::TerminalSample;
-    if (wrap) animation.terminal_sample = TerminalSample::First;
-    if (hold) animation.terminal_sample = TerminalSample::Last;
-    const uint64_t sample_count = static_cast<uint64_t>(animation.length) + (wrap || hold ? 0 : 1);
+    switch (flags & (kAnimationWrapSample | kAnimationHoldSample)) {
+    case 0: return true;
+    case kAnimationWrapSample: animation.terminal_sample = TerminalSample::First; break;
+    case kAnimationHoldSample: animation.terminal_sample = TerminalSample::Last; break;
+    default: return false;
+    }
+    return animation.length > 0;
+}
 
+bool ReadAnimationBoneFrames(fs::MemBinaryStream& f, WPPuppet::Animation& animation,
+                             const WPMdl& mdl, uint32_t declared_end, bool shared,
+                             uint64_t sample_count) {
+    const std::string_view path = mdl.source_path;
+    const bool counted = mdl.mdla == kCountedTracksVersion;
+    if (!CanReadMdla(f, sizeof(uint32_t), declared_end)) return false;
     const uint32_t bone_count = f.ReadUint32();
-    const size_t expected_bones = range && !baked ? 0 : mdl.puppet->bones.size();
-    if ((mdla_version == 7 && bone_count != expected_bones) ||
+    const size_t expected_bones = shared ? 0 : mdl.puppet->bones.size();
+    if ((counted && bone_count != expected_bones) ||
         !CanReadMdla(f, static_cast<uint64_t>(bone_count) * 8, declared_end)) {
-        LOG_ERROR("MDLA animation %d has invalid bone count %u: %s",
-                  animation.id, bone_count, mdl.source_path.c_str());
+        LOG_ERROR("MDLA animation %d has invalid bone count %u: %.*s",
+                  animation.id, bone_count, static_cast<int>(path.size()), path.data());
         return false;
     }
     animation.bframes_array.resize(bone_count);
@@ -1544,7 +1570,7 @@ bool ParseAnimationRecord(fs::MemBinaryStream& f, WPPuppet::Animation& animation
         const uint32_t track_flags = f.ReadUint32();
         const uint32_t byte_size = f.ReadUint32();
         if (byte_size % kBoneFrameBytes != 0 ||
-            (mdla_version == 7 && byte_size != sample_count * kBoneFrameBytes) ||
+            (counted && byte_size != sample_count * kBoneFrameBytes) ||
             !CanReadMdla(f, byte_size, declared_end)) {
             LOG_ERROR("MDLA animation %d bone %u track is invalid flags=%u bytes=%u: %.*s",
                       animation.id, bone_index, track_flags, byte_size,
@@ -1567,135 +1593,130 @@ bool ParseAnimationRecord(fs::MemBinaryStream& f, WPPuppet::Animation& animation
             for (auto& value : frame.scale) value = f.ReadFloat();
         }
     }
+    return true;
+}
 
-    if (mdla_version == 7) {
-        if (!ReadAnimationTracksV7(f, animation, sample_count, declared_end, path)) return false;
-    } else if (mdla_version >= 3) {
+bool ReadAnimationMorphCurves(fs::MemBinaryStream& f, WPPuppet::Animation& animation,
+                              const WPMdl& mdl, uint32_t declared_end, uint64_t sample_count) {
+    if (!CanReadMdla(f, 1, declared_end)) return false;
+    const uint8_t has_morph = f.ReadUint8();
+    if (!has_morph) return true;
+    if (has_morph != 1) return false;
+    const std::string_view path = mdl.source_path;
+    const size_t chunk_count = std::max<size_t>(1, mdl.static_chunks.size());
+    // This section follows geometry order, including chunks without enabled curves.
+    // It has no chunk-count field: consuming one would misalign every later animation.
+    animation.morph_chunks.resize(chunk_count);
+    for (auto& chunk : animation.morph_chunks) {
         if (!CanReadMdla(f, 4, declared_end)) return false;
-        const uint32_t trans_flag = f.ReadUint32();
-        if (trans_flag == 1) {
-            auto& trans = animation.trans.emplace();
-            if (!CanReadMdla(f, 4, declared_end)) return false;
-            const uint32_t extra_size = f.ReadUint32();
-            if (extra_size > 0) {
-                if (!ReadFloatPayload(f, extra_size, declared_end, trans.extra_track,
-                                      "translation-extra", path) ||
-                    !CanReadMdla(f, 4, declared_end)) {
-                    return false;
-                }
-                const uint32_t extra_reserved = f.ReadUint32();
-                if (extra_reserved != 0) return false;
-            }
-            if (!CanReadMdla(f, 4, declared_end)) return false;
-            const uint32_t main_size = f.ReadUint32();
-            if (!ReadFloatPayload(f, main_size, declared_end, trans.main_track,
-                                  "translation-main", path)) {
-                return false;
-            }
-            if (extra_size > 0) {
-                if (!CanReadMdla(f, 4, declared_end) || f.ReadUint32() != 0) return false;
-            }
-        } else if (trans_flag == 0) {
-            if (NextIsAnimTransMain(f, animation.length, declared_end)) {
-                auto& trans = animation.trans.emplace();
-                if (!ParseAnimationTransMainTrack(f, trans.main_track, animation.length,
-                                                  declared_end, path)) {
-                    return false;
-                }
-                while (NextAfterZeroIsAnimTransMain(f, animation.length, declared_end)) {
-                    if (f.ReadUint32() != 0) return false;
-                    auto& tail = trans.tail_tracks.emplace_back();
-                    if (!ParseAnimationTransMainTrack(f, tail, animation.length,
-                                                      declared_end, path)) {
-                        return false;
-                    }
-                }
-            }
-        } else {
-            LOG_ERROR("MDLA animation %d translation flag is %u: %.*s",
-                      animation.id, trans_flag, static_cast<int>(path.size()), path.data());
-            return false;
-        }
-    }
-    if (mdla_version >= 3) {
-        if (!ParseAnimationBoneCurves(f, animation.opacity_curves, bone_count, declared_end,
-                                      "opacity-curves", path)) {
-            return false;
-        }
-        // Opacity and transforms share the same interval, including its endpoint policy.
-        for (uint32_t bone_index = 0; bone_index < animation.opacity_curves.size(); ++bone_index) {
-            const auto samples = animation.opacity_curves[bone_index].values.size();
-            if (samples != sample_count) {
-                LOG_ERROR("MDLA animation %d bone %u opacity track has %zu samples for length %d: %.*s",
-                          animation.id, bone_index, samples, animation.length,
+        chunk.flags = f.ReadUint32();
+        if ((chunk.flags & 1u) == 0) continue;
+        if (!CanReadMdla(f, 6, declared_end)) return false;
+        chunk.parameter = f.ReadFloat();
+        const uint16_t curve_count = f.ReadUint16();
+        const uint64_t curve_size = sizeof(uint16_t) + sizeof(uint32_t) + sample_count * sizeof(float);
+        if (!CanReadMdla(f, curve_count * curve_size, declared_end)) return false;
+        chunk.curves.resize(curve_count);
+        for (auto& curve : chunk.curves) {
+            if (!CanReadMdla(f, 6, declared_end)) return false;
+            curve.target_index = f.ReadUint16();
+            const uint32_t byte_size = f.ReadUint32();
+            if (byte_size != sample_count * sizeof(float) ||
+                !ReadFloatPayload(f, byte_size, declared_end, curve.values,
+                                  "morph-curve", path)) {
+                LOG_ERROR("MDLA animation %d has invalid morph curve target=%u bytes=%u: %.*s",
+                          animation.id, curve.target_index, byte_size,
                           static_cast<int>(path.size()), path.data());
                 return false;
             }
         }
     }
+    return true;
+}
 
-    if (mdla_version >= 4) {
-        if (!CanReadMdla(f, 1, declared_end)) return false;
-        const uint8_t has_morph = f.ReadUint8();
-        if (has_morph > 1) return false;
-        if (has_morph == 1) {
-            // This section follows geometry order, including chunks without enabled curves.
-            // It has no chunk-count field: consuming one would misalign every later animation.
-            animation.morph_chunks.resize(mdl.static_chunks.empty() ? 1 : mdl.static_chunks.size());
-            for (auto& chunk : animation.morph_chunks) {
-                if (!CanReadMdla(f, 4, declared_end)) return false;
-                chunk.flags = f.ReadUint32();
-                if ((chunk.flags & 1u) == 0) continue;
-                if (!CanReadMdla(f, 6, declared_end)) return false;
-                chunk.parameter = f.ReadFloat();
-                const uint16_t curve_count = f.ReadUint16();
-                chunk.curves.resize(curve_count);
-                for (auto& curve : chunk.curves) {
-                    if (!CanReadMdla(f, 6, declared_end)) return false;
-                    curve.target_index = f.ReadUint16();
-                    const uint32_t byte_size = f.ReadUint32();
-                    if (byte_size != sample_count * sizeof(float) ||
-                        !ReadFloatPayload(f, byte_size, declared_end, curve.values,
-                                          "morph-curve", path)) {
-                        LOG_ERROR("MDLA animation %d has invalid morph curve target=%u bytes=%u: %.*s",
-                                  animation.id, curve.target_index, byte_size,
-                                  static_cast<int>(path.size()), path.data());
-                        return false;
-                    }
-                }
-            }
-        }
+bool ReadAnimationBounds(fs::MemBinaryStream& f, WPPuppet::Animation& animation,
+                         uint32_t declared_end, std::string_view path) {
+    if (!CanReadMdla(f, 6 * sizeof(float), declared_end)) return false;
+    PuppetBounds3D parsed_bounds;
+    parsed_bounds.valid = true;
+    for (auto& value : parsed_bounds.min) value = f.ReadFloat();
+    for (auto& value : parsed_bounds.max) value = f.ReadFloat();
+    if (!parsed_bounds.IsFiniteAndOrdered()) {
+        LOG_ERROR("MDLA animation %d name='%s' has invalid authored AABB "
+                  "[%.3f %.3f %.3f]-[%.3f %.3f %.3f]: %.*s",
+                  animation.id, animation.name.c_str(),
+                  parsed_bounds.min.x(), parsed_bounds.min.y(), parsed_bounds.min.z(),
+                  parsed_bounds.max.x(), parsed_bounds.max.y(), parsed_bounds.max.z(),
+                  static_cast<int>(path.size()), path.data());
+    } else {
+        animation.authored_pose_bounds = parsed_bounds;
+        animation.authored_bounds_source = WPPuppet::AuthoredBoundsSource::MdlaAabb;
+    }
+    return true;
+}
+
+bool ParseAnimationRecord(fs::MemBinaryStream& f, WPPuppet::Animation& animation,
+                          const WPMdl& mdl, uint32_t declared_end) {
+    const bool counted = mdl.mdla == kCountedTracksVersion;
+    const std::string_view path = mdl.source_path;
+    const idx end = MdlaReadEnd(f, declared_end);
+    if (!CanReadMdla(f, 8, declared_end)) return false;
+    animation.id = f.ReadInt32();
+    animation.unk_after_id = f.ReadUint32();
+    if (animation.id <= 0 || animation.unk_after_id != 0) {
+        LOG_ERROR("MDLA animation header is invalid id=%d reserved=%u: %.*s",
+                  animation.id, animation.unk_after_id,
+                  static_cast<int>(path.size()), path.data());
+        return false;
     }
 
-    if (mdla_version >= 5) {
-        if (!CanReadMdla(f, 6 * sizeof(float), declared_end)) return false;
-        PuppetBounds3D parsed_bounds;
-        parsed_bounds.valid = true;
-        for (auto& value : parsed_bounds.min) value = f.ReadFloat();
-        for (auto& value : parsed_bounds.max) value = f.ReadFloat();
-        if (!parsed_bounds.IsFiniteAndOrdered()) {
-            LOG_ERROR("MDLA animation %d name='%s' has invalid authored AABB "
-                      "[%.3f %.3f %.3f]-[%.3f %.3f %.3f]: %.*s",
-                      animation.id, animation.name.c_str(),
-                      parsed_bounds.min.x(), parsed_bounds.min.y(), parsed_bounds.min.z(),
-                      parsed_bounds.max.x(), parsed_bounds.max.y(), parsed_bounds.max.z(),
-                      static_cast<int>(path.size()), path.data());
-        } else {
-            animation.authored_pose_bounds = parsed_bounds;
-            animation.authored_bounds_source = WPPuppet::AuthoredBoundsSource::MdlaAabb;
-        }
+    std::string mode;
+    if (!ReadBoundedString(f, animation.name, end)) return false;
+    if (!counted && animation.name.empty() && !ReadBoundedString(f, animation.name, end))
+        return false;
+    if (!ReadBoundedString(f, mode, end) ||
+        !CanReadMdla(f, sizeof(float) + 2 * sizeof(uint32_t), declared_end)) return false;
+    const auto play_mode = ToPlayMode(mode);
+    if (!play_mode) return false;
+    animation.mode = *play_mode;
+    animation.fps = f.ReadFloat();
+    animation.length = f.ReadInt32();
+    const uint32_t flags = f.ReadUint32();
+    const bool range = (flags & kAnimationRange) != 0;
+    const bool baked = (flags & kAnimationBakedTracks) != 0;
+    if (!SetAnimationSampling(animation, flags, counted)) {
+        LOG_ERROR("MDLA animation metadata is invalid id=%d name='%s' fps=%.3f length=%d "
+                  "flags=%u: %.*s",
+                  animation.id, animation.name.c_str(), animation.fps, animation.length, flags,
+                  static_cast<int>(path.size()), path.data());
+        return false;
     }
 
-    if (mdla_version == 7 || (mdla_version == 6 && NextIsAnimBoneCurves(f, declared_end))) {
+    const bool authored_end =
+        animation.terminal_sample == WPPuppet::Animation::TerminalSample::Authored;
+    const uint64_t sample_count = static_cast<uint64_t>(animation.length) + authored_end;
+    if (!ReadAnimationBoneFrames(f, animation, mdl, declared_end, range && !baked,
+                                 sample_count)) return false;
+
+    const auto bone_count = static_cast<uint32_t>(animation.bframes_array.size());
+    if (mdl.mdla >= 3) {
+        const bool tracks_ok = counted
+            ? ReadAnimationTracksV7(f, animation, sample_count, declared_end, path)
+            : ReadLegacyAnimationTracks(f, animation, declared_end, path);
+        if (!tracks_ok ||
+            !ParseAnimationBoneCurves(f, animation.opacity_curves, bone_count, declared_end,
+                                      "opacity-curves", path, sample_count)) return false;
+    }
+    if (mdl.mdla >= 4 &&
+        !ReadAnimationMorphCurves(f, animation, mdl, declared_end, sample_count)) return false;
+    if (mdl.mdla >= 5 && !ReadAnimationBounds(f, animation, declared_end, path)) return false;
+
+    // Version 6 has an optional scalar block without a fixed sample count.
+    if (counted || (mdl.mdla == 6 && NextIsAnimBoneCurves(f, declared_end))) {
         if (!ParseAnimationBoneCurves(f, animation.scalar_curves, bone_count, declared_end,
-                                      "scalar-curves", path)) {
+                                      "scalar-curves", path,
+                                      counted ? std::optional(sample_count) : std::nullopt))
             return false;
-        }
-        if (mdla_version == 7) {
-            for (const auto& curve : animation.scalar_curves) {
-                if (curve.values.size() != sample_count) return false;
-            }
-        }
     }
 
     if (range && !ReadAnimationRange(f, declared_end, *mdl.puppet, animation, baked)) {
@@ -1713,7 +1734,7 @@ bool ParseAnimationRecord(fs::MemBinaryStream& f, WPPuppet::Animation& animation
         if (!ReadBoundedString(f, event.event_json, end)) return false;
     }
 
-    if (mdla_version == 7) {
+    if (counted) {
         // The extension count is present even on the last clip. Extended tracks can
         // remap sample indices and cannot be played as ordinary dense tracks.
         if (!CanReadMdla(f, 4, declared_end) || f.ReadUint32() != 0) {
@@ -1844,7 +1865,8 @@ bool ReadModelChunkGroups(fs::IBinaryStream& f, size_t chunk_count) {
         }
     }
     // These flags introduce additional model tables before the section tags.
-    return (flags & 0xcu) == 0;
+    constexpr uint32_t kAdditionalModelTables = (1u << 2) | (1u << 3);
+    return (flags & kAdditionalModelTables) == 0;
 }
 
 bool ReadPuppetSkeletonAndAnimations(fs::MemBinaryStream& f, std::string_view path,
@@ -2005,7 +2027,7 @@ bool ReadPuppetSkeletonAndAnimations(fs::MemBinaryStream& f, std::string_view pa
         const auto [ptr, error] = std::from_chars(section_version.data(), version_end, mdl.mdla);
         if (error != std::errc() || ptr != version_end) return false;
         if (mdl.mdla != 0) {
-            if (mdl.mdla < 1 || mdl.mdla > 7) {
+            if (mdl.mdla < 1 || mdl.mdla > kCountedTracksVersion) {
                 LOG_ERROR("unsupported MDLA version %d: %s", mdl.mdla, str_path.c_str());
                 return false;
             }
@@ -2030,7 +2052,7 @@ bool ReadPuppetSkeletonAndAnimations(fs::MemBinaryStream& f, std::string_view pa
                 }
                 anims.push_back(std::move(animation));
             }
-            if (mdl.mdla == 7) {
+            if (mdl.mdla == kCountedTracksVersion) {
                 // Three model-wide tables follow the clips. Only their empty form can
                 // be consumed without additional animation bindings.
                 if (!CanReadMdla(f, 12, declared_end) || f.ReadUint32() != 0 ||

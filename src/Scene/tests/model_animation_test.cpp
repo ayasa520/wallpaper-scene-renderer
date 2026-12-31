@@ -81,8 +81,8 @@ struct ModelFile : fs::Fs {
         });
     }
 
-    void clip(uint32_t id, uint32_t length, uint32_t flags, std::initializer_list<float> keys,
-              uint32_t first = 0, uint16_t source = 0) {
+    void clipHeader(uint32_t id, uint32_t length, uint32_t flags,
+                    std::initializer_list<float> keys) {
         word(id);
         word(0);
         string("clip");
@@ -100,13 +100,18 @@ struct ModelFile : fs::Fs {
                 for (int i = 0; i < 3; ++i) number(1);
             }
         }
-        word(keys.size() ? 2 : 0);
-        if (keys.size()) {
-            for (int i = 0; i < 2; ++i) {
-                word(i);
-                word(keys.size() * sizeof(float));
-                for (float value : keys) number(value);
-            }
+    }
+
+    size_t clip(uint32_t id, uint32_t length, uint32_t flags, std::initializer_list<float> keys,
+                uint32_t first = 0, uint16_t source = 0, uint32_t tracks = 2) {
+        clipHeader(id, length, flags, keys);
+        const auto track_count_offset = bytes.size();
+        const uint32_t count = keys.size() ? tracks : 0;
+        word(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            word(i);
+            word(keys.size() * sizeof(float));
+            for (float value : keys) number(value);
         }
         zeros(2 + 6 * sizeof(float) + 1);
         if (flags & 1) {
@@ -120,6 +125,7 @@ struct ModelFile : fs::Fs {
         number(0.5f);
         string("{}");
         word(0);
+        return track_count_offset;
     }
 };
 
@@ -149,7 +155,7 @@ int main() {
             input.clip(11, 0, 1, {}, 1);
             input.clip(12, 1, 1, {}, 1);
             input.clip(13, 2, 0x401, { 3, 5, 9 });
-            input.clip(14, 2, 8, { 1, 7 });
+            input.clip(14, 2, 8, { 1, 7 }, 0, 0, 17);
             input.zeros(12);
         });
         input.word(0, 1);
@@ -161,6 +167,9 @@ int main() {
         const auto& trans = model.puppet->anims.front().trans;
         check(trans && trans->main_track.size() == 2 && trans->tail_tracks.size() == 1,
               "misread the counted tracks");
+        const auto& many = model.puppet->anims.back().trans;
+        check(many && many->tail_tracks.size() == 16 && many->tail_tracks.back().back() == 7,
+              "discarded valid tracks within the section");
         check(position(model, 10, 0.75) == 4, "last interval did not wrap to first key");
         check(position(model, 10, -0.25) == 4, "reverse playback missed the wrapping interval");
         check(position(model, 11, 9) == 6, "fixed pose did not use the referenced frame");
@@ -172,6 +181,27 @@ int main() {
     input.bytes.clear();
     input.mesh(false);
     const auto start = input.bytes.size();
+    for (bool extra : { false, true }) {
+        input.bytes.resize(start);
+        input.section("MDLA0003", [&] {
+            input.word(1);
+            input.clipHeader(1, 1, 0, { 1, 2 });
+            input.word(extra);
+            for (float value : { 3.f, 5.f }) {
+                input.word(2 * sizeof(float));
+                input.number(value);
+                input.number(value);
+                if (extra || value == 3.f) input.word(0);
+            }
+            input.word(0, 1);
+            input.word(0);
+        });
+        check(parse(), "failed to read legacy translation tracks");
+        const auto& trans = model.puppet->anims.front().trans;
+        check(trans && trans->main_track.front() == (extra ? 5 : 3), "wrong legacy main track");
+        check(extra ? trans->extra_track.front() == 3 : trans->tail_tracks.front().front() == 5,
+              "lost a legacy translation track");
+    }
     auto reject = [&](auto write, const char* message) {
         input.bytes.resize(start);
         input.section("MDLA0007", [&] {
@@ -184,6 +214,11 @@ int main() {
     reject([&] { input.clip(1, 0, 1, {}); }, "accepted a self-referencing range");
     reject([&] { input.clip(1, 2, 4, { 3 }); }, "accepted a short track");
     reject([&] { input.clip(1, 2, 12, { 3, 5 }); }, "accepted conflicting endpoints");
+    reject([&] {
+        const auto offset = input.clip(1, 1, 0, { 2, 3 });
+        for (size_t i = 0; i < sizeof(uint32_t); ++i) input.bytes[offset + i] = 255;
+    }, "accepted a track count larger than the animation section");
+    reject([&] { input.clip(1, 0, 8, { 1 }); }, "accepted an empty hold interval");
     input.bytes.resize(start);
     input.string("MDLA00x7");
     check(!parse(), "accepted a malformed animation tag");
