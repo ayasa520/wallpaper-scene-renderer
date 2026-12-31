@@ -13,7 +13,10 @@ using namespace wallpaper;
 
 static bool ResizeEffectChain(int32_t reader_layer) {
     Scene scene;
-    scene.pendingDestinationChanges[1] = { { "seed", "blur" }, { "wide", "filtered" } };
+    scene.RetainLayerDestinationTargets(1, { "wide", "filtered" });
+    scene.QueueDestinationChange(1, { "seed", "blur" });
+    scene.RetainLayerDestinationTargets(2, { "seed", "blur" });
+    scene.QueueDestinationChange(2, { "wide", "filtered" });
     rg::RenderGraph graph;
     rg::TexNode* seed;
     rg::TexNode* blur;
@@ -42,7 +45,18 @@ static bool ResizeEffectChain(int32_t reader_layer) {
             desc.textures = { "blur" };
             desc.output = "screen";
         });
+    // The second layer exchanges its two slots with the first. A former
+    // owner that samples the other layer still prevents the exchange.
+    rg::TexNode* wide;
+    const auto second = graph.addPass<vulkan::TextPass>("second", Type::Text,
+        [&](auto& builder, auto& desc) {
+            wide = builder.createTexNode({ "wide", "wide", Tex::Temp }, true);
+            builder.write(wide);
+            desc.layer_id = 2;
+            desc.output = wide->key();
+        });
     auto* text = static_cast<vulkan::TextPass*>(graph.getPass(writer->ID()));
+    auto* other = static_cast<vulkan::TextPass*>(graph.getPass(second->ID()));
     auto* shader = static_cast<vulkan::CustomShaderPass*>(graph.getPass(effect->ID()));
     auto* publish = static_cast<vulkan::CustomShaderPass*>(graph.getPass(reader->ID()));
     shader->addReleaseTexs(std::array<std::string_view, 1> { "seed" });
@@ -53,7 +67,10 @@ static bool ResizeEffectChain(int32_t reader_layer) {
     const bool moved = RetargetLayerDestinations(scene, graph);
     const auto source = moved ? "wide" : "seed";
     const auto result = moved ? "filtered" : "blur";
+    const auto peer = moved ? "seed" : "wide";
     return moved == (reader_layer == 1) && text->referencesRenderTarget(source) &&
+           seed->key() == source && blur->key() == result && wide->key() == peer &&
+           other->referencesRenderTarget(peer) &&
            shader->referencesImportedTexture(source) && shader->referencesImportedTexture("mask") &&
            shader->referencesRenderTarget(result) && shader->releaseTexs().front() == source &&
            publish->referencesImportedTexture(result) && publish->releaseTexs().front() == result &&

@@ -10,10 +10,13 @@ bool VulkanPass::canReuseForResidency(const VulkanPass& next_pass) const {
     return !key.empty() && key == next_pass.residencyKey();
 }
 
-void VulkanPass::LayerBindings::rename(const std::string& from, const std::string& to) const {
-    if (output == from) output = to;
-    std::ranges::replace(inputs, from, to);
-    std::ranges::replace(releases, from, to);
+void VulkanPass::LayerBindings::rename(const StringMap<std::string>& names) const {
+    const auto rebind = [&](std::string& key) {
+        if (auto it = names.find(key); it != names.end()) key = it->second;
+    };
+    rebind(output);
+    std::ranges::for_each(inputs, rebind);
+    std::ranges::for_each(releases, rebind);
 }
 
 void VulkanPass::releaseFinalReadTexs(const Device& device) const {

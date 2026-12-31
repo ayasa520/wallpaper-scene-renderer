@@ -42,8 +42,8 @@ public:
     Pass*     getPass(NodeID) const;
     std::shared_ptr<Pass> getPassShared(NodeID) const;
     bool                  replacePass(NodeID, std::shared_ptr<Pass>);
-    bool renameTexture(const std::string& from, const std::string& to,
-                       const std::function<bool(Pass&)>& accept);
+    bool renameTextures(const StringMap<std::string>& names,
+                        const std::function<bool(Pass&, const std::string&)>& accept);
 
     // Feedback index changes belong to submitted frames. Graph construction and pipeline
     // warm-up may run repeatedly without drawing, so they only describe these state commits.

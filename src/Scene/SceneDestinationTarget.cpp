@@ -216,20 +216,42 @@ void Scene::QueueDestinationChange(int32_t layer_id, const std::array<std::strin
     if (renderGraphTopologyDirty) return;
     const auto& current = m_layer_destination_targets.at(layer_id);
     for (size_t i = 0; i < current.size(); ++i) {
-        if (previous[i] == current[i]) continue;
-        // Splitting or joining a shared image changes ordering between owners.
-        // Only an exclusive replacement can preserve the old dependency edges.
-        if (!renderTargets.at(previous[i]).destination_released ||
-            m_destination_target_references.at(current[i]) != 1) {
-            MarkRenderGraphTopologyDirty();
-            return;
-        }
-        MarkRenderTargetResourcesDirty(current[i]);
+        if (previous[i] != current[i]) MarkRenderTargetResourcesDirty(current[i]);
     }
     // Multiple script writes before recording share one compiled starting point.
     auto [it, inserted] = pendingDestinationChanges.try_emplace(layer_id);
     if (inserted) it->second.previous = previous;
     it->second.current = current;
+}
+
+std::optional<StringMap<std::string>> Scene::DestinationRenames() const {
+    // Layers can exchange sizes, or several owners of one image can resize it
+    // together. Each original group must move to exactly one distinct target.
+    StringMap<std::string> names;
+    std::unordered_map<std::string_view, size_t> incoming;
+    for (const auto& [_, change] : pendingDestinationChanges) {
+        for (size_t i = 0; i < change.current.size(); ++i) {
+            const auto& from = change.previous[i];
+            const auto& to = change.current[i];
+            if (from == to) continue;
+            const auto [entry, new_group] = names.try_emplace(from, to);
+            if (entry->second != to) return std::nullopt;
+            auto& count = incoming[to];
+            if (new_group && count != 0) return std::nullopt;
+            ++count;
+        }
+    }
+
+    // Compare with the final scene after all callbacks. An owner outside the
+    // exchange retaining either name would split or merge a group.
+    for (const auto& [from, to] : names) {
+        const auto refs = m_destination_target_references.find(to);
+        if (refs == m_destination_target_references.end() || refs->second != incoming.at(to))
+            return std::nullopt;
+        if (m_destination_target_references.contains(from) && !incoming.contains(from))
+            return std::nullopt;
+    }
+    return names;
 }
 
 void Scene::ReleaseLayerDestinationTargets(int32_t layer_id) {

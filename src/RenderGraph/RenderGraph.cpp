@@ -35,30 +35,36 @@ bool RenderGraph::replacePass(NodeID id, std::shared_ptr<Pass> pass) {
     return true;
 }
 
-bool RenderGraph::renameTexture(const std::string& from, const std::string& to,
-                                const std::function<bool(Pass&)>& accept) {
-    auto entry = m_key_texnode.find(from);
-    if (entry == m_key_texnode.end() || from == to) return true;
-    if (m_key_texnode.contains(to)) return false;
-
-    // Keep every version and its final reader in place. A pass with a different
-    // binding contract vetoes the move before any graph keys are changed.
-    const auto check = [&](PassNode* node) {
-        return !node || node->type() == PassNode::Type::Virtual || accept(*node->m_pass);
-    };
-    for (auto* tex = entry->second; tex; tex = tex->preVer()) {
-        if (!check(tex->writer())) return false;
-        for (const auto id : m_dg.GetNodeOut(tex->ID())) {
-            if (!check(getPassNode(id))) return false;
+bool RenderGraph::renameTextures(const StringMap<std::string>& names,
+                                 const std::function<bool(Pass&, const std::string&)>& accept) {
+    // Validate every version and reader before editing the graph. An occupied
+    // name is available only when its own writer is moving in this batch.
+    StringMap<TexNode*> moved;
+    for (const auto& [from, to] : names) {
+        if (m_key_texnode.contains(to) && !names.contains(to)) return false;
+        const auto entry = m_key_texnode.find(from);
+        if (entry == m_key_texnode.end()) continue;
+        if (!moved.try_emplace(to, entry->second).second) return false;
+        const auto check = [&](PassNode* node) {
+            return !node || node->type() == PassNode::Type::Virtual || accept(*node->m_pass, from);
+        };
+        for (auto* tex = entry->second; tex; tex = tex->preVer()) {
+            if (!check(tex->writer())) return false;
+            for (const auto id : m_dg.GetNodeOut(tex->ID())) {
+                if (!check(getPassNode(id))) return false;
+            }
         }
     }
-    for (auto* tex = entry->second; tex; tex = tex->preVer()) {
-        if (tex->name() == from) tex->setName(to);
-        tex->setKey(to);
+
+    // Detach all old keys first so a cycle of renames never loses a writer.
+    for (const auto& [from, _] : names) m_key_texnode.erase(from);
+    for (const auto& [to, latest] : moved) {
+        for (auto* tex = latest; tex; tex = tex->preVer()) {
+            if (tex->name() == tex->key()) tex->setName(to);
+            tex->setKey(to);
+        }
     }
-    auto handle = m_key_texnode.extract(entry);
-    handle.key() = to;
-    m_key_texnode.insert(std::move(handle));
+    m_key_texnode.merge(moved);
     return true;
 }
 

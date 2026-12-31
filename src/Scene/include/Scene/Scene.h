@@ -156,6 +156,8 @@ public:
     void RetainLayerDestinationTargets(int32_t layer_id, std::array<std::string, 2> targets);
     void ReleaseLayerDestinationTargets(int32_t layer_id);
     void QueueDestinationChange(int32_t layer_id, const std::array<std::string, 2>& previous);
+    // A missing result means the set of layers sharing a destination changed.
+    std::optional<StringMap<std::string>> DestinationRenames() const;
 
     // Resolve any draw handle to its owning authored layer id. The node id is the single
     // back-reference: layer handles carry their authored id from parse, drawing-phase nodes

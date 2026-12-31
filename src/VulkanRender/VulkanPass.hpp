@@ -1,4 +1,5 @@
 #pragma once
+#include "Core/MapSet.hpp"
 #include "RenderGraph/Pass.hpp"
 #include <cstdint>
 #include <optional>
@@ -62,15 +63,15 @@ public:
     virtual bool referencesImportedTexture(std::string_view) const { return false; }
     virtual bool referencesTextLayer(int32_t) const { return false; }
 
-    // Only ordinary layer draws can move an exclusive destination without
-    // recompiling. Copies, feedback and other specialized passes opt out.
+    // Only ordinary layer draws can move a destination without recompiling.
+    // Copies, feedback and other specialized passes opt out.
     struct LayerBindings {
         int32_t layer_id;
         std::string& output;
         std::span<std::string> inputs;
         std::span<std::string> releases;
 
-        void rename(const std::string& from, const std::string& to) const;
+        void rename(const StringMap<std::string>& names) const;
     };
     virtual std::optional<LayerBindings> layerBindings() { return std::nullopt; }
 

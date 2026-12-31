@@ -251,12 +251,12 @@ static void TestPrivateTextResize(TextLayerRenderContract contract) {
     scene.ClearRenderGraphDirty();
     text->layout.logical_size[0] = 104;
     UpdateAllTextLayerBridgeBackings(scene);
-    assert(scene.renderGraphTopologyDirty);
+    assert(!scene.DestinationRenames());
     assert(!scene.renderTargets.at(shared[1]).destination_released);
-    assert(!scene.HasTargetedResourceRefresh() && scene.NeedsRenderTargetRefresh("unrelated"));
     scene.ClearRenderGraphDirty();
     scene.DestroySceneObject(11);
     assert(scene.renderGraphTopologyDirty);
+    assert(!scene.HasTargetedResourceRefresh() && scene.NeedsRenderTargetRefresh("unrelated"));
 }
 
 static void TestEffectTextResize() {
@@ -284,6 +284,8 @@ static void TestEffectTextResize() {
         assert(scene.HasTargetedResourceRefresh());
         const auto& change = scene.pendingDestinationChanges.at(21);
         assert(change.previous == names && change.current[0] == text->bridge.pingpong_a);
+        const auto renames = scene.DestinationRenames();
+        assert(renames && renames->at(names[0]) == change.current[0]);
         assert(scene.NeedsRenderTargetRefresh(change.current[0]));
     }
     scene.ClearRenderGraphDirty();
@@ -293,7 +295,43 @@ static void TestEffectTextResize() {
     ResolveSceneDestinationRenderTargets(scene, 22, 0, false, target);
     text->layout.logical_size[0] = 80;
     UpdateAllTextLayerBridgeBackings(scene);
-    assert(scene.renderGraphTopologyDirty);
+    assert(!scene.DestinationRenames());
+}
+
+static void TestSharedTextResize() {
+    Scene scene;
+    const auto allocate = [&](int id, int width) {
+        return ResolveSceneDestinationRenderTargets(scene, id, 0, false,
+            { .width = width, .height = 24, .mapWidth = width, .mapHeight = 24 });
+    };
+    const auto small = allocate(1, 80);
+    const auto large = allocate(2, 96);
+    allocate(3, 80);
+    allocate(4, 96);
+    scene.ClearRenderGraphDirty();
+
+    // Two pairs of labels exchange sizes. Only their final state preserves
+    // the sharing relation of every original writer and reader.
+    for (int id : { 1, 2, 3, 4 }) {
+        const bool was_small = id == 1 || id == 3;
+        allocate(id, was_small ? 96 : 80);
+        scene.QueueDestinationChange(id, was_small ? small : large);
+        if (id != 4) assert(!scene.DestinationRenames());
+    }
+    const auto renames = scene.DestinationRenames();
+    assert(renames && renames->size() == 4);
+    for (size_t slot = 0; slot < small.size(); ++slot) {
+        assert(renames->at(small[slot]) == large[slot]);
+        assert(renames->at(large[slot]) == small[slot]);
+    }
+
+    // A split remains incompatible even when neither label keeps the old name.
+    scene.ClearRenderGraphDirty();
+    allocate(1, 88);
+    scene.QueueDestinationChange(1, large);
+    allocate(3, 92);
+    scene.QueueDestinationChange(3, large);
+    assert(!scene.DestinationRenames());
 }
 
 static void TestLayerVisibility() {
@@ -401,6 +439,7 @@ int main() {
     TestPrivateTextResize({ .uses_shader_color_blend_bridge = true });
     TestPrivateTextResize({ .uses_path_deformation_bridge = true });
     TestEffectTextResize();
+    TestSharedTextResize();
     TestEffectColorUpscale();
     TestLayerVisibility();
     TestRenderOrderProxyDerivation();

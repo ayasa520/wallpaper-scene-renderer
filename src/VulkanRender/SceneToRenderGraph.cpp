@@ -1489,32 +1489,27 @@ static std::unique_ptr<rg::RenderGraph> SceneToRenderGraphImpl(Scene& scene) {
 }
 
 bool wallpaper::RetargetLayerDestinations(const Scene& scene, rg::RenderGraph& graph) {
-    struct Move {
-        vulkan::VulkanPass::LayerBindings bindings;
-        const std::string& from;
-        const std::string& to;
+    if (scene.pendingDestinationChanges.empty()) return true;
+    const auto names = scene.DestinationRenames();
+    if (!names) return false;
+
+    // A copy, feedback pass or foreign sampler vetoes the whole exchange. Each
+    // pass may occur on several edges, but its bindings must move exactly once.
+    std::unordered_map<rg::Pass*, vulkan::VulkanPass::LayerBindings> affected;
+    const auto accept = [&](rg::Pass& candidate, const std::string& from) {
+        auto* pass = dynamic_cast<vulkan::VulkanPass*>(&candidate);
+        if (!pass) return false;
+        const auto bindings = pass->layerBindings();
+        if (!bindings) return false;
+        const auto owner = scene.pendingDestinationChanges.find(bindings->layer_id);
+        if (owner == scene.pendingDestinationChanges.end()) return false;
+        const auto& slots = owner->second.previous;
+        if (std::ranges::find(slots, from) == slots.end()) return false;
+        affected.try_emplace(pass, *bindings);
+        return true;
     };
-    std::vector<Move> moves;
-    for (const auto& [owner, change] : scene.pendingDestinationChanges) {
-        for (size_t i = 0; i < change.current.size(); ++i) {
-            const auto& from = change.previous[i];
-            const auto& to = change.current[i];
-            if (from == to) continue;
-            // All readers and writers must belong to this layer. A foreign sampler,
-            // copy or name collision needs a fresh dependency graph. Delay pass edits
-            // until the whole batch succeeds so a fallback can reuse the old passes.
-            const auto accept = [&](rg::Pass& candidate) {
-                auto* pass = dynamic_cast<vulkan::VulkanPass*>(&candidate);
-                if (!pass) return false;
-                const auto bindings = pass->layerBindings();
-                if (!bindings || bindings->layer_id != owner) return false;
-                moves.push_back({ *bindings, from, to });
-                return true;
-            };
-            if (!graph.renameTexture(from, to, accept)) return false;
-        }
-    }
-    for (const auto& move : moves) move.bindings.rename(move.from, move.to);
+    if (!graph.renameTextures(*names, accept)) return false;
+    for (const auto& [_, bindings] : affected) bindings.rename(*names);
     return true;
 }
 

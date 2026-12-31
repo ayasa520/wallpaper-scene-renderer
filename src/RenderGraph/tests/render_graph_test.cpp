@@ -106,16 +106,18 @@ int main() {
     // A rename may move all generations together, but must never merge distinct
     // lifetimes, skip a vetoed reader or change the scheduled order.
     const auto order = graph.topologicalOrder();
-    const auto accept = [](Pass&) { return true; };
-    assert(!graph.renameTexture("color", "other", accept));
-    assert(!graph.renameTexture("color", "resized", [&](Pass& pass) {
+    const auto accept = [](Pass&, const auto&) { return true; };
+    assert(!graph.renameTextures({ { "color", "other" } }, accept));
+    assert(!graph.renameTextures({ { "color", "resized" }, { "other", "resized" } }, accept));
+    const wallpaper::StringMap<std::string> swap { { "color", "other" }, { "other", "color" } };
+    assert(!graph.renameTextures(swap, [&](Pass& pass, const auto&) {
         return &pass != graph.getPass(a->ID());
     }));
-    assert(first->key() == "color" && second->key() == "color");
-    assert(graph.renameTexture("color", "resized", accept));
-    assert(first->key() == "resized" && second->key() == "resized");
+    assert(first->key() == "color" && second->key() == "color" && unused->key() == "other");
+    assert(graph.renameTextures(swap, accept));
+    assert(first->key() == "other" && second->key() == "other" && unused->key() == "color");
     assert(first->nextVer() == second && graph.topologicalOrder() == order);
-    assert(graph.renameTexture("resized", "color", accept));
+    assert(graph.renameTextures(swap, accept));
     assert(first->name() == "color" && second->name() == "color");
 
     // Nested virtual writers participate in dependency traversal but contribute
