@@ -86,6 +86,9 @@ void test_sprite_facing() {
     check(axes_match(view(z, x), -y, x, z), "sprite ignored camera roll");
     check(view(y + z, y - z, true).col(2).isApprox((z - y).normalized()),
           "reflected sprite did not face its own camera");
+    updater.InitUniforms(&node, [](std::string_view name) { return name == G_ORIENTATION_UP; });
+    check(view(z, x).col(1).isApprox(x), "shader using only the up axis lost camera roll");
+    bind(ParticleFacing::CameraUp);
     node.SetScale({ 2, 1, 3 });
     const Vec normal = (x + y + z).normalized();
     const Basis local = view(normal, y);

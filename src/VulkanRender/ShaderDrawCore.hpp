@@ -83,6 +83,7 @@ struct ShaderDrawState {
     bool                       alpha_to_coverage { false };
 
     bool                          dyn_vertex { false };
+    bool                          skip_empty_particles { false };
     bool                          force_dyn_upload { false };
     uint64_t                      uploaded_mesh_revision { 0 };
     std::shared_ptr<ImmutableMeshGpu> immutable_mesh;
@@ -113,6 +114,8 @@ struct ShaderDrawData : ShaderDrawRequest, ShaderDrawState {};
 struct ShaderDrawRenderState {
     VkPipelineColorBlendAttachmentState color_blend {};
     VkAttachmentLoadOp                  color_load_op { VK_ATTACHMENT_LOAD_OP_DONT_CARE };
+
+    bool canSkipEmptyParticles(const ShaderDrawData&) const;
 };
 
 ShaderDrawRenderState BuildShaderDrawRenderState(const SceneMaterial&, ShaderDrawData&);

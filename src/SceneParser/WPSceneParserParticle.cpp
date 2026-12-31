@@ -131,27 +131,22 @@ ParticleOrientationBasis ResolveParticleOrientationBasis(const wpscene::Particle
 
 WPShaderInfo ParticleShaderInfo(const ParseContext& context, const ParticleRendererSpec& spec,
                                 const wpscene::ParticleRender& renderer, WPShaderValueData& data) {
-    const auto basis = ResolveParticleOrientationBasis(renderer);
+    WPShaderInfo shader;
+    shader.baseConstSvs = context.global_base_uniforms;
+    shader.combos["ORIENTATION"] = std::to_string(static_cast<int>(renderer.orientation));
+    // Screen sprites in a perspective scene receive their orientation from
+    // the frame updater. It also supplies the live eye for every renderer.
     if (spec.kind == ParticleRendererKind::Sprite && !context.scene->cameraOrthographic &&
         renderer.orientation == wpscene::ParticleRender::Orientation::Screen) {
         data.particle_facing = renderer.use_camera_up
             ? ParticleFacing::CameraUp : ParticleFacing::EmitterUp;
+        return shader;
     }
 
-    WPShaderInfo shader;
-    auto& values = shader.baseConstSvs;
-    values = context.global_base_uniforms;
-    values[G_ORIENTATION_UP] = basis.up;
-    values[G_ORIENTATION_RIGHT] = basis.right;
-    values[G_ORIENTATION_FORWARD] = basis.forward;
-    values["g_ViewUp"] = std::array { 0.0f, 1.0f, 0.0f };
-    values["g_ViewRight"] = std::array { 1.0f, 0.0f, 0.0f };
-    values["g_EyePosition"] = std::array {
-        static_cast<float>(context.ortho_w) / 2.0f,
-        static_cast<float>(context.ortho_h) / 2.0f,
-        1000.0f,
-    };
-    shader.combos["ORIENTATION"] = std::to_string(static_cast<int>(renderer.orientation));
+    const auto basis = ResolveParticleOrientationBasis(renderer);
+    shader.baseConstSvs[G_ORIENTATION_UP] = basis.up;
+    shader.baseConstSvs[G_ORIENTATION_RIGHT] = basis.right;
+    shader.baseConstSvs[G_ORIENTATION_FORWARD] = basis.forward;
     return shader;
 }
 

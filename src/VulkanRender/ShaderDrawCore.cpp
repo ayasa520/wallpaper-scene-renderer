@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <tuple>
 
 using namespace wallpaper::vulkan;
 
@@ -94,48 +95,15 @@ VkPrimitiveTopology ToTopology(const wallpaper::SceneMesh& mesh) {
 } // namespace
 
 ShaderDrawCore::ShaderDrawCore(const ShaderDrawRequest& desc)
-    : m_draw_identity(desc.draw.Valid() ? desc.draw.RenderIdentity() : 0) {
-    // The render graph builder already classifies hidden offscreen dependencies and gives passes
-    // a live scene pointer for diagnostics. Preserve that prepared intent here; dropping these
-    // fields forced text/effect passes back through generic visibility and null-scene behavior.
-    m_desc.scene               = desc.scene;
-    m_desc.draw                = desc.draw;
-    m_desc.layer_id            = desc.layer_id;
-    m_desc.execute_when_hidden = desc.execute_when_hidden;
-    m_desc.should_execute      = desc.should_execute;
-    m_desc.textures            = desc.textures;
-    m_desc.output              = desc.output;
-    m_desc.resolved_scene_color = desc.resolved_scene_color;
-    m_desc.alpha_write_policy  = desc.alpha_write_policy;
-    m_desc.blend_override      = desc.blend_override;
-    m_desc.depth_test_override = desc.depth_test_override;
-    m_desc.depth_write_override = desc.depth_write_override;
-    m_desc.destination_alpha_override = desc.destination_alpha_override;
-    m_desc.premultiplied_source_blend = desc.premultiplied_source_blend;
-    m_desc.clear_before_draw   = desc.clear_before_draw;
-    m_desc.camera_override     = desc.camera_override;
-    m_desc.use_active_camera_for_uniforms = desc.use_active_camera_for_uniforms;
-    m_desc.use_active_camera_for_parallax = desc.use_active_camera_for_parallax;
-    m_desc.suppress_destination_parallax = desc.suppress_destination_parallax;
-    m_desc.model_space = desc.model_space;
-    m_desc.reflection_pass = desc.reflection_pass;
-    m_desc.reflection_raster = desc.reflection_raster;
-    m_desc.reflection_snapshot = desc.reflection_snapshot;
-    m_desc.effect_snapshot_camera = desc.effect_snapshot_camera;
-    m_desc.sprites_map         = desc.sprites_map;
-    m_desc.model_pass          = desc.model_pass;
-    m_desc.shared_depth        = desc.shared_depth;
-    m_desc.depth_test          = desc.depth_test;
-    m_desc.depth_write         = desc.depth_write;
-    m_desc.clear_depth         = desc.clear_depth;
-    m_desc.depth_clear         = desc.depth_clear;
-    if (desc.draw.Valid() && desc.draw.Mesh() != nullptr &&
-        desc.draw.Mesh()->Material() != nullptr) {
-        m_material_blend = desc.draw.Mesh()->Material()->blenmode;
-        m_material_cull = desc.draw.Mesh()->Material()->cullMode;
-        m_material_alpha_writing = desc.draw.Mesh()->Material()->alphaWriting;
+    : m_desc { desc, {} },
+      m_draw_identity(desc.draw.Valid() ? desc.draw.RenderIdentity() : 0) {
+    const auto* mesh = desc.draw.Valid() ? desc.draw.Mesh() : nullptr;
+    if (const auto* material = mesh ? mesh->Material() : nullptr) {
+        m_material_blend = material->blenmode;
+        m_material_cull = material->cullMode;
+        m_material_alpha_writing = material->alphaWriting;
     }
-};
+}
 
 std::string ShaderDrawCore::residencyKey(std::string_view pass_kind) const {
     return std::string(pass_kind) + "|layer=" + std::to_string(m_desc.layer_id) +
@@ -163,91 +131,49 @@ static int IntendedShaderDrawSampleCount(const ShaderDrawData& desc) {
 }
 
 bool ShaderDrawCore::canReuseForResidency(const ShaderDrawCore& next) const {
-    // A prepared pass may be reused only when its immutable GPU contract is the same. Runtime
-    // visibility gates and descriptor texture keys can be refreshed in place, but changing model
-    // depth state, material blending/culling or the owning SceneNode requires a new pipeline.
-    const int this_samples = static_cast<int>(m_desc.sample_count);
-    const int next_samples = IntendedShaderDrawSampleCount(next.m_desc);
-    return m_desc.layer_id == next.m_desc.layer_id &&
-           m_draw_identity == next.m_draw_identity &&
-           m_desc.output == next.m_desc.output &&
-           m_desc.resolved_scene_color == next.m_desc.resolved_scene_color &&
-           m_desc.execute_when_hidden == next.m_desc.execute_when_hidden &&
-           m_desc.model_pass == next.m_desc.model_pass &&
-           m_desc.shared_depth == next.m_desc.shared_depth &&
-           m_desc.depth_test == next.m_desc.depth_test &&
-           m_desc.depth_write == next.m_desc.depth_write &&
-           m_desc.clear_depth == next.m_desc.clear_depth &&
-           m_desc.depth_clear == next.m_desc.depth_clear &&
-           // Alpha policy changes the prepared pipeline's color write mask, blend operation, and
-           // factors. Reusing a pass across that boundary would keep stale composition coverage.
-           m_desc.alpha_write_policy == next.m_desc.alpha_write_policy &&
-           m_desc.destination_alpha_override == next.m_desc.destination_alpha_override &&
-           // Final destination state and MAX coverage do not consume the material enum. A live
-           // edit still refreshes graph descriptions, but these invocations keep their pipeline.
-           (m_desc.destination_alpha_override || m_desc.alpha_write_policy == AlphaWritePolicy::Max ||
-            m_material_alpha_writing == next.m_material_alpha_writing) &&
-           m_desc.blend_override == next.m_desc.blend_override &&
-           // Compare the captured effective value. A changed raw material blend requires a
-           // new pipeline unless both invocations still select the same owner-final override.
-           m_desc.blend_override.value_or(m_material_blend) ==
-               next.m_desc.blend_override.value_or(next.m_material_blend) &&
-           m_material_cull == next.m_material_cull &&
-           m_desc.premultiplied_source_blend ==
-               next.m_desc.premultiplied_source_blend &&
-           m_desc.clear_before_draw == next.m_desc.clear_before_draw &&
-           // The uniform update lambda captures the pass camera route. Treat it as part of the
-           // prepared uniform contract so a source-space composition route cannot reuse a screen-space
-           // publisher after a topology rebuild.
-           m_desc.camera_override == next.m_desc.camera_override &&
-           m_desc.use_active_camera_for_uniforms ==
-               next.m_desc.use_active_camera_for_uniforms &&
-           m_desc.use_active_camera_for_parallax ==
-               next.m_desc.use_active_camera_for_parallax &&
-           m_desc.suppress_destination_parallax ==
-               next.m_desc.suppress_destination_parallax &&
-           m_desc.model_space == next.m_desc.model_space &&
-           m_desc.reflection_pass == next.m_desc.reflection_pass &&
-           m_desc.reflection_raster == next.m_desc.reflection_raster &&
-           m_desc.reflection_snapshot == next.m_desc.reflection_snapshot &&
-           m_desc.effect_snapshot_camera == next.m_desc.effect_snapshot_camera &&
-           this_samples == next_samples &&
-           ! m_desc.resolve_msaa &&
-           m_desc.textures.size() == next.m_desc.textures.size();
+    // The graph may change texture keys and runtime gates in place. Attachment
+    // ownership, pipeline state and the camera captured by the uniform callback
+    // must still agree with the prepared pass.
+    const auto destination = [](const ShaderDrawRequest& d) {
+        return std::tie(d.layer_id, d.output, d.resolved_scene_color, d.execute_when_hidden,
+                        d.clear_before_draw);
+    };
+    const auto depth = [](const ShaderDrawRequest& d) {
+        return std::tie(d.model_pass, d.shared_depth, d.depth_test, d.depth_write,
+                        d.clear_depth, d.depth_clear);
+    };
+    const auto view = [](const ShaderDrawRequest& d) {
+        return std::tie(d.camera_override, d.use_active_camera_for_uniforms,
+                        d.use_active_camera_for_parallax, d.suppress_destination_parallax,
+                        d.model_space, d.reflection_pass, d.reflection_raster,
+                        d.reflection_snapshot, d.effect_snapshot_camera);
+    };
+    const auto raster = [](const ShaderDrawCore& pass) {
+        const auto& d = pass.m_desc;
+        // Final destination and MAX coverage replace the material's alpha rule.
+        // Compare captured effective values even when both draws share a material.
+        const bool uses_alpha = !d.destination_alpha_override &&
+                                d.alpha_write_policy != AlphaWritePolicy::Max;
+        return std::tuple { d.alpha_write_policy, d.destination_alpha_override,
+                            uses_alpha ? pass.m_material_alpha_writing : SceneAlphaWriting::Default,
+                            d.blend_override, d.blend_override.value_or(pass.m_material_blend),
+                            pass.m_material_cull, d.premultiplied_source_blend };
+    };
+    return m_draw_identity == next.m_draw_identity && !m_desc.resolve_msaa &&
+           m_desc.textures.size() == next.m_desc.textures.size() &&
+           static_cast<int>(m_desc.sample_count) == IntendedShaderDrawSampleCount(next.m_desc) &&
+           destination(m_desc) == destination(next.m_desc) && depth(m_desc) == depth(next.m_desc) &&
+           view(m_desc) == view(next.m_desc) && raster(*this) == raster(next);
 }
 
 void ShaderDrawCore::absorbResidencyGraphState(const ShaderDrawCore& next) {
-    // Render-graph diffing keeps this pass's expensive Vulkan objects alive while replacing only
-    // the declarative state that can change as layers move between hidden and visible residency.
-    // Texture handles are rebound by refreshResources()/prepare(), and the runtime gate must follow
-    // the newly built graph so effect bypass/final-composite branches stay correct.
-    m_desc.scene          = next.m_desc.scene;
-    m_desc.draw           = next.m_desc.draw;
-    m_draw_identity       = next.m_draw_identity;
-    m_material_blend      = next.m_material_blend;
-    m_material_cull       = next.m_material_cull;
+    // Assign the complete request in place. Prepared callbacks keep references
+    // to the texture and sprite containers, and the Vulkan state stays resident.
+    static_cast<ShaderDrawRequest&>(m_desc) = next.m_desc;
+    m_draw_identity = next.m_draw_identity;
+    m_material_blend = next.m_material_blend;
+    m_material_cull = next.m_material_cull;
     m_material_alpha_writing = next.m_material_alpha_writing;
-    m_desc.layer_id       = next.m_desc.layer_id;
-    m_desc.should_execute = next.m_desc.should_execute;
-    m_desc.textures       = next.m_desc.textures;
-    m_desc.output         = next.m_desc.output;
-    m_desc.alpha_write_policy = next.m_desc.alpha_write_policy;
-    m_desc.destination_alpha_override = next.m_desc.destination_alpha_override;
-    m_desc.blend_override = next.m_desc.blend_override;
-    m_desc.depth_test_override = next.m_desc.depth_test_override;
-    m_desc.depth_write_override = next.m_desc.depth_write_override;
-    m_desc.premultiplied_source_blend = next.m_desc.premultiplied_source_blend;
-    m_desc.clear_before_draw = next.m_desc.clear_before_draw;
-    m_desc.camera_override = next.m_desc.camera_override;
-    m_desc.use_active_camera_for_uniforms = next.m_desc.use_active_camera_for_uniforms;
-    m_desc.use_active_camera_for_parallax = next.m_desc.use_active_camera_for_parallax;
-    m_desc.suppress_destination_parallax = next.m_desc.suppress_destination_parallax;
-    m_desc.model_space = next.m_desc.model_space;
-    m_desc.reflection_pass = next.m_desc.reflection_pass;
-    m_desc.reflection_raster = next.m_desc.reflection_raster;
-    m_desc.reflection_snapshot = next.m_desc.reflection_snapshot;
-    m_desc.effect_snapshot_camera = next.m_desc.effect_snapshot_camera;
-    m_desc.sprites_map    = next.m_desc.sprites_map;
 }
 
 bool ShaderDrawCore::referencesRenderTarget(std::string_view render_target) const {
@@ -657,6 +583,16 @@ void ApplyExplicitClearPolicy(const wallpaper::vulkan::ShaderDrawData& desc,
              desc.draw.Valid() ? desc.draw.Name().c_str() : "",
              material.name.c_str(),
              desc.output.c_str());
+}
+
+bool ShaderDrawRenderState::canSkipEmptyParticles(const ShaderDrawData& draw) const {
+    // Only a draw into the existing scene attachments can be a no-op. Even
+    // with no coverage, a clear, resolve or private target can publish pixels.
+    if (!draw.dyn_vertex || !draw.shared_depth || draw.clear_depth || draw.resolve_msaa ||
+        color_load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
+        return false;
+    const auto* owner = draw.scene ? draw.scene->FindSceneObject(draw.layer_id) : nullptr;
+    return owner && owner->Kind() == SceneObjectKind::Particle;
 }
 
 ShaderDrawRenderState wallpaper::vulkan::BuildShaderDrawRenderState(
@@ -1320,6 +1256,8 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
         }
     }
     const auto render_state = BuildShaderDrawRenderState(*mesh.Material(), m_desc);
+    m_desc.skip_empty_particles = !m_extension && mesh.VertexCount() == 1 &&
+        render_state.canSkipEmptyParticles(m_desc);
     if (const char* trace_layer = wallpaper::diagnostics::Options().transform_layer;
         trace_layer != nullptr && std::to_string(m_desc.layer_id) == trace_layer) {
         const auto& blend = render_state.color_blend;
@@ -1963,12 +1901,18 @@ void ShaderDrawCore::updateBeforeUpload() {
         return;
     }
 
-    // recordUpload() flushes the mapped staging allocation, records the staging-to-GPU copies, and
-    // clears its dirty ranges before any pass executes. Writing uniforms from execute() therefore
-    // made every animated material value arrive one submitted frame late: on a media switch the new
-    // current texture was visible while the blend pass still read the previous animation endpoint.
-    // Update both the pass UBO and dynamic geometry here, in render-graph order, so the buffer copy
-    // and the draw recorded for this submit describe one coherent frame.
+    // Particle generation resets the live vertex prefix on every step, even
+    // when indexed quads retain storage from an earlier burst. A detached
+    // sprite clock still needs its tick while the emitter is empty.
+    if (m_desc.skip_empty_particles && m_desc.draw.Mesh()->GetVertexArray(0).DataSize() == 0) {
+        m_desc.draw_count = 0;
+        if (m_desc.update_op && !m_desc.sprites_map.empty()) m_desc.update_op();
+        return;
+    }
+
+    // recordUpload() flushes the staging allocation before execute(). Update both
+    // uniforms and geometry now so a media switch samples the current animation
+    // endpoint in the same frame as the newly bound texture.
     if (m_desc.update_op) m_desc.update_op();
     if (m_desc.update_dynamic_mesh_op) m_desc.update_dynamic_mesh_op();
 }
@@ -2097,6 +2041,11 @@ void ShaderDrawCore::execute(const Device& device, RenderingResources& rr) {
         // The render graph has still reached this pass's ordering point even when authored
         // visibility turns the shader into a no-op for the frame. Releasing final-read keys here
         // prevents temporary render targets from staying pinned only because no draw was recorded.
+        return;
+    }
+
+    if (m_desc.skip_empty_particles && !m_desc.draw_count) {
+        trace_result("empty-particles");
         return;
     }
 

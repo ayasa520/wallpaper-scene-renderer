@@ -119,7 +119,8 @@ public:
         bool    align { false };
         std::unique_ptr<ScenePathDeformation> deformation;
         int32_t TransformSource() const {
-            return deformation ? deformation->source_id : (follow ? source_id : 0);
+            if (deformation) return deformation->source_id;
+            return follow ? source_id : 0;
         }
     };
     const SceneMotionPath* MotionPath() const { return m_motion_path.get(); }

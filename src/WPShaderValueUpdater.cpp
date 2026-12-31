@@ -619,9 +619,11 @@ void WPShaderValueUpdater::InitUniforms(const SceneDraw& draw, const ExistsUnifo
     info.has_VIEWUP           = follows_scene_camera && existsOp(G_VIEWUP);
     info.has_VIEWRIGHT        = follows_scene_camera && existsOp(G_VIEWRIGHT);
     info.has_VIEWFORWARD      = follows_scene_camera && existsOp(G_VIEWFORWARD);
-    if (follows_scene_camera && existsOp(G_ORIENTATION_RIGHT)) {
-        if (const auto* data = GetNodeData(draw.DataKey()))
-            info.particle_facing = data->particle_facing;
+    constexpr std::array orientation { G_ORIENTATION_RIGHT, G_ORIENTATION_UP, G_ORIENTATION_FORWARD };
+    if (const auto* data = GetNodeData(draw.DataKey());
+        data && data->particle_facing != ParticleFacing::Static &&
+        std::ranges::any_of(orientation, std::cref(existsOp))) {
+        info.particle_facing = data->particle_facing;
     }
     for (size_t index = 0; index < kAudioSpectrumResolutions.size(); index++) {
         info.has_audio_spectrum_left[index] = existsOp(kAudioSpectrumLeftUniforms[index]);
