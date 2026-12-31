@@ -49,6 +49,7 @@ void CopyPass::refreshResources(Scene& scene, const Device& device, RenderingRes
     // Effect targets may have ordinary asset names. Resolve both through the
     // target table and only record copies once the two allocations are live.
     const auto bind = [&](const std::string& name, ImageParameters& slot) {
+        if (slot.allocation_owner && !scene.NeedsRenderTargetRefresh(name)) return true;
         const auto target = scene.renderTargets.find(name);
         if (target == scene.renderTargets.end()) {
             LOG_ERROR("CopyPass: missing render target '%s'", name.c_str());

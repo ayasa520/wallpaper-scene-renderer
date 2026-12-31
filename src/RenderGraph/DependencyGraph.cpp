@@ -6,16 +6,6 @@
 
 using namespace wallpaper::rg;
 
-std::vector<NodeID> DependencyGraph::GetNodeIn(NodeID i) const {
-    std::vector<NodeID> result;
-    for (NodeID in = 0; in < NodeNum(); in++) {
-        for (NodeID j : m_nodeNext[in]) {
-            if (i == j) result.push_back(in);
-        }
-    }
-    return result;
-}
-
 NodeID DependencyGraph::AddNode(std::unique_ptr<Node>&& node) {
     m_nodes.emplace_back(std::move(node));
     m_nodeNext.push_back({});

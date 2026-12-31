@@ -255,6 +255,7 @@ bool ShaderDrawCore::referencesRenderTarget(std::string_view render_target) cons
     // one of their descriptor inputs samples it. This lets a resized text bridge update the exact
     // effect chain that consumes it instead of refreshing every other shader in the wallpaper.
     if (m_desc.output == render_target) return true;
+    if (ColorAttachmentName(m_desc.output, m_desc.sample_count) == render_target) return true;
     return referencesImportedTexture(render_target);
 }
 
@@ -929,7 +930,7 @@ void BindImageColor(wallpaper::Scene& scene, const Device& device, const ShaderD
 }
 
 bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& device,
-                                     ShaderDrawData& desc, bool selective = false) {
+                                     ShaderDrawData& desc, bool rebind_output = true) {
     desc.vk_textures.resize(desc.vk_tex_binding.size());
     desc.input_barriers.clear();
     desc.input_stages = 0;
@@ -948,13 +949,9 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
             // on the `_rt_` prefix would send valid runtime targets through the material-file
             // parser.
             auto& rt = render_target_it->second;
-            // A final reader releases the transient lookup name, while the
-            // compiled pass keeps its original allocation. Looking the name up
-            // again in isolation could bind the other side of a ping-pong chain.
-            // Keep unrelated bindings and rebuild barriers from the actual images.
             const auto& previous = desc.vk_textures[i];
-            const bool keep = selective && !scene.dirtyRenderTargetKeys.contains(tex_name) &&
-                !previous.slots.empty() && previous.getActive().allocation_owner;
+            const bool keep = !previous.slots.empty() && previous.getActive().allocation_owner &&
+                              !scene.NeedsRenderTargetRefresh(tex_name);
             auto opt = keep ? std::optional { previous.getActive() }
                             : device.tex_cache().Query(
                                   tex_name, wallpaper::vulkan::ToTexKey(rt), !rt.allowReuse);
@@ -1064,6 +1061,7 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
         slots.push_back(std::move(*pixel));
     }
 
+    if (!rebind_output) return true;
     auto&      tex_name  = desc.output;
     const auto output_it = scene.renderTargets.find(tex_name);
     if (output_it == scene.renderTargets.end()) {
@@ -1076,8 +1074,6 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
         return false;
     }
     auto& rt = output_it->second;
-    if (selective && !scene.dirtyRenderTargetKeys.contains(tex_name) &&
-        desc.vk_output.allocation_owner) return true;
     desc.sample_count      = VK_SAMPLE_COUNT_1_BIT;
     desc.resolve_msaa      = false;
     desc.vk_resolve        = {};
@@ -1862,16 +1858,17 @@ bool ShaderDrawCore::refreshResources(Scene& scene, const Device& device,
         previous_output_extent.width != static_cast<uint32_t>(desired_output_key.width) * density ||
         previous_output_extent.height != static_cast<uint32_t>(desired_output_key.height) * density;
     const int intended_samples = IntendedShaderDrawSampleCount(m_desc);
-    if (output_extent_changed || intended_samples != static_cast<int>(previous_samples)) {
+    const bool output_changed =
+        output_extent_changed || intended_samples != static_cast<int>(previous_samples);
+    if (output_changed) {
         // Drop the framebuffer before TextureCache replaces `_rt_FullFrameBufferMultiSampled`.
         // Keeping a live framebuffer across that resize leaves a destroyed MSAA image attached
         // and the next submit waits on the frame fence forever.
         dropOutputFramebuffers();
     }
-    const bool selective = !scene.renderGraphTopologyDirty && !scene.renderGraphAllResourcesDirty &&
-        !scene.dirtyRenderTargetKeys.empty() && !output_extent_changed &&
-        intended_samples == static_cast<int>(previous_samples);
-    if (! RefreshCustomShaderPassTextures(scene, device, m_desc, selective)) {
+    const bool rebind_output = output_changed || !m_desc.vk_output.allocation_owner ||
+        scene.NeedsRenderTargetRefresh(ColorAttachmentName(m_desc.output, previous_samples));
+    if (!RefreshCustomShaderPassTextures(scene, device, m_desc, rebind_output)) {
         LOG_ERROR("CustomShaderPassRefresh: texture refresh failed node='%s' output='%s'",
                   m_desc.draw.Valid() ? m_desc.draw.Name().c_str() : "<null>",
                   m_desc.output.c_str());

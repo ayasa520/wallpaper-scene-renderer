@@ -39,7 +39,6 @@ public:
                                     ExternalFrameMemoryPreference memory_preference);
 
     void clearLastRenderGraph(bool clear_scene_caches = false);
-    void clearRenderGraphResources();
     void compileRenderGraph(Scene&, rg::RenderGraph&, bool refresh_resources_only = false);
     void warmupRenderGraphPipelines(Scene&, rg::RenderGraph&);
     void refreshImportedTextures(Scene&);

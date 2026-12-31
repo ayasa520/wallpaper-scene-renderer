@@ -3539,7 +3539,7 @@ static bool CanUseTextCompositionScratch(const wpscene::WPTextObject& text,
     // overwrites it, and the second samples it while publishing to the enclosing destination.
     // A shared intermediate would instead pick up the last layout's extent, even when that
     // layout belongs to a hidden horizontal variant of a tall vertical label.
-    if (contract.uses_private_dependency_bridge || contract.uses_shader_color_blend_bridge ||
+    if (contract.UsesPrivateDestination() ||
         text.nointerpolation || !text.clampuvs || text.effects.size() != 1) return false;
     const auto& effect = text.effects.front();
     if (effect.fbos.size() != 1 || effect.passes.size() != 2 || effect.materials.size() != 2 ||
@@ -3650,9 +3650,7 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
             scene,
             text_obj.id,
             text_obj.parent,
-            render_contract.uses_private_dependency_bridge ||
-                render_contract.uses_path_deformation_bridge ||
-                render_contract.uses_shader_color_blend_bridge,
+            render_contract.UsesPrivateDestination(),
             text_pingpong_target);
         primitive->bridge.pingpong_a = bridge_destination_names[0];
         primitive->bridge.pingpong_b = bridge_destination_names[1];
@@ -3927,14 +3925,7 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
         // Text uses the same final-pass selection as images. A normal effect publishes the
         // shaped card with its object transform; framebuffer color blending retains the separate
         // blend stage, and dependency sources remain sampleable by their consuming layers.
-        if (scene.IsLayerOffscreenDependencySource(text_obj.id)) {
-            imgEffectLayer->SetFinalOutputCapability(FinalOutputCapability::PrivateDependency);
-        } else if (render_contract.uses_shader_color_blend_bridge ||
-                   render_contract.uses_path_deformation_bridge) {
-            imgEffectLayer->SetFinalOutputCapability(FinalOutputCapability::PrivateThenPublish);
-        } else {
-            imgEffectLayer->SetFinalOutputCapability(FinalOutputCapability::SceneAuthoredWriter);
-        }
+        imgEffectLayer->SetFinalOutputCapability(render_contract.OutputCapability());
         if (render_contract.uses_path_deformation_bridge) imgEffectLayer->SyncResolvedOutputMesh();
         LOG_INFO("SceneTextEffectOutputCapability: layer=%d name='%s' capability=%.*s "
                  "dependency=%s",

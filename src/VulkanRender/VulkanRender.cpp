@@ -147,7 +147,6 @@ struct VulkanRender::Impl {
     void DestroyRenderingResource(RenderingResources&);
 
     void clearLastRenderGraph(bool clear_scene_caches);
-    void clearRenderGraphResources();
     void releasePendingSceneResources(Scene&);
     void compileRenderGraph(Scene&, rg::RenderGraph&, bool refresh_resources_only);
     void warmupRenderGraphPipelines(Scene&, rg::RenderGraph&);
@@ -243,7 +242,6 @@ bool VulkanRender::reconfigureOffscreenExport(
 void VulkanRender::clearLastRenderGraph(bool clear_scene_caches) {
     pImpl->clearLastRenderGraph(clear_scene_caches);
 };
-void VulkanRender::clearRenderGraphResources() { pImpl->clearRenderGraphResources(); };
 void VulkanRender::compileRenderGraph(Scene& scene, rg::RenderGraph& rg, bool refresh_resources_only) {
     pImpl->compileRenderGraph(scene, rg, refresh_resources_only);
 };
@@ -1428,14 +1426,6 @@ void VulkanRender::Impl::releasePendingSceneResources(Scene& scene) {
     scene.pendingRenderTargetReleaseKeys.clear();
 }
 
-void VulkanRender::Impl::clearRenderGraphResources() {
-    // Resource-only rebuilds are hot resource refreshes, not a miniature full rebuild. Particle
-    // effects already update every frame without clearing global caches; effect-backed text must
-    // follow the same rule. TextureCache::Query now detects per-key TextureKey changes and
-    // reallocates only the resized render target, so clearing the entire cache here would recreate
-    // unrelated offscreen images and reintroduce the minute-rollover hitch.
-}
-
 void VulkanRender::Impl::dropCompiledPassFramebuffers() {
     for (auto& pass_ref : m_compiled_pass_refs) {
         if (auto* pass = dynamic_cast<VulkanPass*>(pass_ref.get())) {
@@ -1472,58 +1462,24 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
         if (!scene.pendingRenderTargetRetirementKeys.empty()) releasePendingSceneResources(scene);
         setRenderTargetSize(scene);
 
-        const auto dirty_render_targets = scene.dirtyRenderTargetKeys;
-        const auto dirty_imported_textures = scene.dirtyImportedTextureResourceKeys;
-        const auto dirty_text_layers = scene.dirtyTextLayerIds;
-        // Resource refreshes can be targeted by output dependency, imported descriptor input, or
-        // direct text-layer ownership. Treating one empty set as "refresh everything" would turn
-        // every media or clock update back into a full pass walk.
-        const bool has_targeted_dirty_resources =
-            !dirty_render_targets.empty() || !dirty_imported_textures.empty() ||
-            !dirty_text_layers.empty();
-        const bool refresh_all =
-            scene.renderGraphAllResourcesDirty || !has_targeted_dirty_resources;
-        std::size_t refreshed_passes = 0;
-        std::size_t prepared_passes = 0;
+        const bool refresh_all = !scene.HasTargetedResourceRefresh();
+        for (auto* pass : m_passes) {
+            if (!pass) continue;
+            const bool refresh_pass = refresh_all ||
+                pass->referencesAnyRenderTarget(scene.dirtyRenderTargetKeys) ||
+                pass->referencesAnyTextLayer(scene.dirtyTextLayerIds);
+            if (!refresh_pass &&
+                !pass->referencesAnyImportedTexture(scene.dirtyImportedTextureResourceKeys))
+                continue;
 
-        for (size_t pass_index = 0; pass_index < m_passes.size(); ++pass_index) {
-            auto* p = m_passes[pass_index];
-            if (p == nullptr) continue;
-
-            const bool broader_resource_refresh =
-                refresh_all || p->referencesAnyRenderTarget(dirty_render_targets) ||
-                p->referencesAnyTextLayer(dirty_text_layers);
-            const bool imported_binding_refresh =
-                p->referencesAnyImportedTexture(dirty_imported_textures);
-            const bool affected = broader_resource_refresh || imported_binding_refresh;
-            if (!affected) continue;
-
-            if (p->prepared()) {
-                if (broader_resource_refresh) {
-                    // Text bridge updates are now target-scoped like particle resources: refresh
-                    // only passes that touch resized targets. The broad hook may recreate output
-                    // resources, so it is reserved for changes that actually affect those outputs.
-                    p->refreshResources(scene, *m_device, m_rendering_resources);
-                } else {
-                    // Imported media replacement changes sampled image descriptors only. Rebinding
-                    // through the broad hook also re-queries effect ping-pong outputs, which can
-                    // disturb an otherwise resident transition chain and make its overlay vanish.
-                    p->refreshImportedTextureBindings(scene, *m_device);
-                }
-                refreshed_passes++;
+            // Imported-only updates leave transient output bindings and framebuffers alone.
+            // A pass that cannot refresh its current pipeline requests preparation instead.
+            if (pass->prepared()) {
+                if (refresh_pass) pass->refreshResources(scene, *m_device, m_rendering_resources);
+                else pass->refreshImportedTextureBindings(scene, *m_device);
             }
-            if (!p->prepared()) {
-                p->prepare(scene, *m_device, m_rendering_resources);
-                prepared_passes++;
-            }
+            if (!pass->prepared()) pass->prepare(scene, *m_device, m_rendering_resources);
         }
-
-        // Resource-only refreshes are intentionally silent in production; the counters stay local
-        // so the branch preserves targeted text-bridge behavior without making minute rollovers
-        // spend time formatting render-graph diagnostics.
-        (void)refresh_all;
-        (void)refreshed_passes;
-        (void)prepared_passes;
         m_device->tex_cache().RetireUnusedRenderTargets();
         // Mature renderers do not submit a separate upload command and idle the whole device while
         // rebuilding resource bindings. The next draw command records all dirty vertex, dynamic,

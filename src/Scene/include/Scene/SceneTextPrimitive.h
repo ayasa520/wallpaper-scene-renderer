@@ -10,6 +10,7 @@
 #include "Image.hpp"
 #include "SceneDraw.h"
 #include "SceneMesh.h"
+#include "Type.hpp"
 #include "wpscene/WPTextObject.h"
 
 namespace wallpaper
@@ -86,13 +87,20 @@ struct TextLayerRenderContract {
     bool uses_shader_color_blend_bridge { false };
     bool uses_path_deformation_bridge { false };
 
+    [[nodiscard]] FinalOutputCapability OutputCapability() const {
+        if (uses_private_dependency_bridge) return FinalOutputCapability::PrivateDependency;
+        if (uses_shader_color_blend_bridge || uses_path_deformation_bridge)
+            return FinalOutputCapability::PrivateThenPublish;
+        return FinalOutputCapability::SceneAuthoredWriter;
+    }
+    [[nodiscard]] bool UsesPrivateDestination() const {
+        return OutputCapability() != FinalOutputCapability::SceneAuthoredWriter;
+    }
     [[nodiscard]] bool RequiresBridge() const {
-        return has_materialized_authored_effects || uses_private_dependency_bridge ||
-               uses_shader_color_blend_bridge || uses_path_deformation_bridge;
+        return has_materialized_authored_effects || UsesPrivateDestination();
     }
     [[nodiscard]] bool UsesEffectPadding() const {
-        return has_visible_authored_effects || uses_private_dependency_bridge ||
-               uses_shader_color_blend_bridge || uses_path_deformation_bridge;
+        return has_visible_authored_effects || UsesPrivateDestination();
     }
 };
 

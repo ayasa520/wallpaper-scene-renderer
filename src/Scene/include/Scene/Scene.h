@@ -607,6 +607,20 @@ public:
           elapsingTime += t;
     }
 
+    bool HasTargetedResourceRefresh() const {
+        return renderGraphResourcesDirty && !renderGraphTopologyDirty &&
+               !renderGraphAllResourcesDirty &&
+               (!dirtyRenderTargetKeys.empty() || !dirtyImportedTextureResourceKeys.empty() ||
+                !dirtyTextLayerIds.empty());
+    }
+
+    // Render targets can be transient. After the last reader releases a name,
+    // a new lookup may return another image from the same effect chain. During
+    // a partial refresh keep every unaffected binding on its compiled image.
+    bool NeedsRenderTargetRefresh(const std::string& key) const {
+        return !HasTargetedResourceRefresh() || dirtyRenderTargetKeys.contains(key);
+    }
+
     void MarkRenderGraphResourcesDirty() {
         // Global resource refreshes are still available for broad image-layer edits whose affected
         // render-target set is not known locally. Clearing the selective target set here makes the

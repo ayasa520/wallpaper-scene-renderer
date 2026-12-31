@@ -199,37 +199,61 @@ static void TestEffectColorUpscale() {
     assert(!scene.renderTargets.at(publication).allowReuse);
 }
 
-static void TestPrivateTextResize() {
+static void TestPrivateTextResize(TextLayerRenderContract contract) {
     Scene scene;
     auto& owner = scene.EnsureSceneObject(11);
     owner.SetKind(SceneObjectKind::Text);
     const SceneRenderTarget target { .width = 100, .height = 50, .mapWidth = 100, .mapHeight = 50 };
-    const auto names = ResolveSceneDestinationRenderTargets(scene, 11, 0, true, target);
+    assert(contract.UsesPrivateDestination());
+    const auto names = ResolveSceneDestinationRenderTargets(
+        scene, 11, 0, contract.UsesPrivateDestination(), target);
     auto layer = std::make_shared<SceneImageEffectLayer>(owner, 100, 50, names[0], names[1]);
-    layer->SetFinalOutputCapability(FinalOutputCapability::PrivateDependency);
+    layer->SetFinalOutputCapability(contract.OutputCapability());
     owner.SetImageEffectLayer(layer);
     auto text = std::make_shared<SceneTextPrimitive>();
+    text->render_contract = contract;
     text->bridge.pingpong_a = names[0];
     text->bridge.pingpong_b = names[1];
     text->bridge.bridge_backing_extent = { 100, 50 };
     text->layout.logical_size = { 102, 50 };
-    scene.SetTextLayerState(11, { .primitive = text,
-                                  .render_contract = { .uses_private_dependency_bridge = true } });
+    scene.SetTextLayerState(11, { .primitive = text, .render_contract = contract });
     scene.ClearRenderGraphDirty();
     UpdateAllTextLayerBridgeBackings(scene);
     assert(scene.renderGraphResourcesDirty && !scene.renderGraphTopologyDirty);
     assert(!scene.renderGraphAllResourcesDirty && scene.dirtyRenderTargetKeys.contains(names[0]));
+    assert(scene.HasTargetedResourceRefresh() && scene.NeedsRenderTargetRefresh(names[0]));
+    assert(!scene.NeedsRenderTargetRefresh("unrelated"));
     assert(text->bridge.pingpong_a == names[0] && text->bridge.pingpong_b != names[1]);
     assert(scene.renderTargets.at(names[0]).width == 102);
     assert(scene.pendingRenderTargetReleaseKeys.contains(names[0]));
     assert(scene.pendingRenderTargetRetirementKeys.contains(names[1]));
 
+    // A second layout in the same update can reclaim a retired scratch name.
+    // The private publication stays distinct from any shared, equal-sized card.
+    const auto shared = ResolveSceneDestinationRenderTargets(scene, 12, 0, false, target);
+    auto effect = std::make_shared<SceneImageEffect>();
+    effect->SetLocalVisible(false);
+    layer->AddEffect(effect);
+    text->layout.logical_size[0] = 100;
+    UpdateAllTextLayerBridgeBackings(scene);
+    assert(!scene.renderGraphTopologyDirty);
+    assert(text->bridge.pingpong_b == shared[1] && text->bridge.pingpong_a != shared[0]);
+    assert(scene.renderTargets.at(names[0]).width == 100);
+    assert(!scene.renderTargets.at(names[0]).allowReuse);
+
+    // A setup callback recreates the private assignment even for unchanged bounds.
+    scene.ClearRenderGraphDirty();
+    assert(SyncTextLayerEffectVisibility(scene, 11));
+    assert(!scene.renderGraphTopologyDirty && scene.dirtyRenderTargetKeys.contains(names[0]));
+
     // Once an effect can address the second slot, its new name must reach the graph.
-    layer->AddEffect(std::make_shared<SceneImageEffect>());
+    effect->SetLocalVisible(true);
     scene.ClearRenderGraphDirty();
     text->layout.logical_size[0] = 104;
     UpdateAllTextLayerBridgeBackings(scene);
     assert(scene.renderGraphTopologyDirty);
+    assert(!scene.renderTargets.at(shared[1]).destination_released);
+    assert(!scene.HasTargetedResourceRefresh() && scene.NeedsRenderTargetRefresh("unrelated"));
     scene.ClearRenderGraphDirty();
     scene.DestroySceneObject(11);
     assert(scene.renderGraphTopologyDirty);
@@ -336,7 +360,9 @@ int main() {
     TestRuntimeResourceLists();
     TestCameraLayerState();
     TestEffectBridgeOwnership();
-    TestPrivateTextResize();
+    TestPrivateTextResize({ .uses_private_dependency_bridge = true });
+    TestPrivateTextResize({ .uses_shader_color_blend_bridge = true });
+    TestPrivateTextResize({ .uses_path_deformation_bridge = true });
     TestEffectColorUpscale();
     TestLayerVisibility();
     TestRenderOrderProxyDerivation();

@@ -463,22 +463,7 @@ private:
         std::chrono::steady_clock::time_point started_at;
         if constexpr (diagnostics::Enabled) started_at = std::chrono::steady_clock::now();
         const bool requires_topology_rebuild = m_rg == nullptr || m_scene->renderGraphTopologyDirty;
-        if (m_rg) {
-            if (requires_topology_rebuild) {
-                // Effect visibility changes the destination sequence and its final writer. Like
-                // dynamic object edits and render-feature changes, it diffs the new graph against
-                // the resident graph so unaffected prepared passes retain their Vulkan state.
-            } else {
-                // Minute-level effect text updates only resize existing offscreen resources.
-                // Reusing the compiled graph topology while recreating pass-owned GPU resources
-                // avoids the old "full graph rebuild" hitch where every static mesh buffer in the
-                // scene was torn down even though the pass list itself had not changed.
-                m_render->clearRenderGraphResources();
-            }
-        }
-        if (requires_topology_rebuild) {
-            m_rg = sceneToRenderGraph(*m_scene);
-        }
+        if (requires_topology_rebuild) m_rg = sceneToRenderGraph(*m_scene);
         // Custom shader uniforms are written during pass preparation and uploaded before the first
         // draw after a graph rebuild. Keep the framebuffer-relative camera dimensions current
         // before preparing passes, otherwise the first uploaded UBO can still contain the project's
