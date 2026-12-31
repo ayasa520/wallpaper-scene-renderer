@@ -7201,7 +7201,7 @@ JSValue NativeSetPropertyAnimationProperty(JSContext* context, JSValueConst, int
 
     if (property_name == "rate") {
         double rate = 1.0;
-        if (JS_ToFloat64(context, &rate, argv[2]) != 0) return JS_FALSE;
+        if (JS_ToFloat64(context, &rate, argv[2]) != 0 || !std::isfinite(rate)) return JS_FALSE;
         animation->state.rate = rate;
         return JS_TRUE;
     }
@@ -7225,12 +7225,13 @@ JSValue NativePropertyAnimationCall(JSContext* context, JSValueConst, int argc,
 
     const auto frame_count = std::max(animation->registration.animation->frame_count, 0.0);
     if (command == "play") {
-        // Single-shot WE timelines are commonly triggered from cursorClick handlers. Once such an
-        // animation has reached its terminal frame, a later play() call should start a new pulse
-        // instead of resuming from the already-finished boundary and stopping again immediately.
-        if (animation->registration.animation->mode == WPPropertyAnimationMode::Single &&
-            animation->state.frame >= frame_count) {
-            animation->state.frame = 0.0;
+        // The terminal boundary depends on playback direction. Reversing a
+        // completed pulse must resume from the pose that is already visible.
+        const bool reverse = animation->state.rate < 0.0;
+        const bool finished = reverse ? animation->state.frame <= 0.0
+                                      : animation->state.frame >= frame_count;
+        if (animation->registration.animation->mode == WPPropertyAnimationMode::Single && finished) {
+            animation->state.frame = reverse ? frame_count : 0.0;
             animation->state.include_start = true;
             ApplyPropertyAnimationInstance(opaque, *animation);
         }
@@ -7261,7 +7262,9 @@ JSValue NativePropertyAnimationCall(JSContext* context, JSValueConst, int argc,
         if (JS_ToFloat64(context, &frame, argv[2]) == 0 && std::isfinite(frame)) {
             animation->state.frame = std::clamp(frame, 0.0, frame_count);
             animation->state.include_start = false;
-            animation->state.reflected = false;
+            animation->state.reflected =
+                animation->registration.animation->mode == WPPropertyAnimationMode::Mirror &&
+                frame_count > 0.0 && animation->state.frame == frame_count;
             ApplyPropertyAnimationInstance(opaque, *animation);
         }
         return JS_UNDEFINED;
@@ -8617,47 +8620,52 @@ void DispatchAnimationEvent(WPSceneScriptHost::Opaque* opaque,
     const auto* animation = FindPropertyAnimation(opaque, trigger.animation_id);
     if (!animation) return;
     const auto& registration = animation->registration;
-    const auto& marker = registration.animation->events[trigger.event_index];
-    auto* context = opaque->runtime.context;
-    for (const auto& entry : opaque->instances) {
-        auto& instance = *entry;
-        if (!instance.initialized || instance.registration.property_name != registration.property_name ||
-            !SameRegistrationTarget(instance.registration, registration)) continue;
-        JSValue callback = JS_GetPropertyStr(context, instance.exports, "animationEvent");
-        if (!JS_IsFunction(context, callback)) {
-            JS_FreeValue(context, callback);
-            return;
-        }
-        const auto instance_id = instance.instance_id;
-        const auto current = ReadRegistrationValue(opaque, registration).value_or(instance.current_value);
-        const auto value = ToScriptFacingRegistrationValue(registration, current).toScriptValue();
-        JSValue event = JS_NewObject(context);
-        JS_SetPropertyStr(context, event, "name",
-                          JS_NewStringLen(context, marker.name.data(), marker.name.size()));
-        JS_SetPropertyStr(context, event, "frame", JS_NewFloat64(context, marker.frame));
-        JSValue args[] { event, value ? ScriptValueToJS(context, *value) : JS_UNDEFINED };
-        const auto previous = opaque->current_running_instance;
-        opaque->current_running_instance = instance_id;
-        JSValue result = JS_Call(context, callback, JS_UNDEFINED, 2, args);
-        opaque->current_running_instance = previous;
-        JS_FreeValue(context, args[0]);
-        JS_FreeValue(context, args[1]);
-        JS_FreeValue(context, callback);
+    if (!registration.animation || trigger.event_index >= registration.animation->events.size())
+        return;
 
-        // The event may remove its own layer or create new timelines. Resolve the
-        // instance again before writing a callback result into the live property.
-        if (JS_IsException(result)) {
-            LogQuickJSException(context, "animationEvent");
-        } else if (auto* live = FindInstance(opaque, instance_id); live && !JS_IsUndefined(result)) {
-            if (const auto updated = ReadRegistrationResult(
-                    context, live->registration, result, current.type())) {
-                const auto runtime = FromScriptFacingRegistrationValue(live->registration, *updated);
-                ApplyRegistrationValue(opaque, live->registration, runtime);
-            }
-        }
-        JS_FreeValue(context, result);
+    const auto found = std::ranges::find_if(opaque->instances, [&](const auto& instance) {
+        return instance->initialized &&
+               instance->registration.property_name == registration.property_name &&
+               SameRegistrationTarget(instance->registration, registration);
+    });
+    if (found == opaque->instances.end()) return;
+    auto& instance = **found;
+    auto* context = opaque->runtime.context;
+    JSValue callback = JS_GetPropertyStr(context, instance.exports, "animationEvent");
+    if (!JS_IsFunction(context, callback)) {
+        JS_FreeValue(context, callback);
         return;
     }
+
+    const auto instance_id = instance.instance_id;
+    const auto current = ReadRegistrationValue(opaque, registration).value_or(instance.current_value);
+    const auto value = ToScriptFacingRegistrationValue(registration, current).toScriptValue();
+    const auto& marker = registration.animation->events[trigger.event_index];
+    JSValue event = JS_NewObject(context);
+    JS_SetPropertyStr(context, event, "name",
+                      JS_NewStringLen(context, marker.name.data(), marker.name.size()));
+    JS_SetPropertyStr(context, event, "frame", JS_NewFloat64(context, marker.frame));
+    JSValue args[] { event, value ? ScriptValueToJS(context, *value) : JS_UNDEFINED };
+    const auto previous = opaque->current_running_instance;
+    opaque->current_running_instance = instance_id;
+    JSValue result = JS_Call(context, callback, JS_UNDEFINED, 2, args);
+    opaque->current_running_instance = previous;
+    JS_FreeValue(context, args[0]);
+    JS_FreeValue(context, args[1]);
+    JS_FreeValue(context, callback);
+
+    // The event can remove its own layer or create new timelines. None of the
+    // earlier references to the instance or registration are valid across JS_Call.
+    if (JS_IsException(result)) {
+        LogQuickJSException(context, "animationEvent");
+    } else if (auto* live = FindInstance(opaque, instance_id); live && !JS_IsUndefined(result)) {
+        if (const auto updated = ReadRegistrationResult(
+                context, live->registration, result, current.type())) {
+            const auto runtime = FromScriptFacingRegistrationValue(live->registration, *updated);
+            ApplyRegistrationValue(opaque, live->registration, runtime);
+        }
+    }
+    JS_FreeValue(context, result);
 }
 
 void UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time,

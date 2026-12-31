@@ -155,6 +155,29 @@ void TestTimelineMarkers() {
     advance(0.2, { 2 });
     advance(0.8, { 1, 0, 1 });
     check(state.frame == 2 && !state.reflected, "mirror did not resume forward motion");
+    advance(0.8, { 2, 3 });
+    check(state.frame == 10 && state.reflected, "mirror missed the exact upper endpoint");
+    advance(1.0, { 2, 1, 0 });
+    check(state.frame == 0 && !state.reflected, "mirror missed the exact lower endpoint");
+    state.rate = -1.0;
+    advance(0.3, { 1 });
+    check(state.frame == 3 && state.reflected, "reverse playback at zero did not reflect");
+    advance(0.7, { 2, 3 });
+    state.rate = 1.0;
+    advance(0.3, { 2 });
+    check(state.frame == 7 && state.reflected, "rate change duplicated the turn marker");
+    advance(3.0, { 1, 0, 1, 2, 3, 2, 1, 0, 1 });
+    check(state.frame == 3 && !state.reflected, "skipped turns lost the final direction");
+
+    timeline.mode = WPPropertyAnimationMode::Single;
+    InitializePropertyAnimationState(timeline, state, 0.0);
+    state.playing = true;
+    advance(1.0, { 0, 1, 2, 3 });
+    check(!state.playing && state.frame == 10, "single playback stopped one tick late");
+    state.playing = true;
+    state.rate = -1.0;
+    advance(1.0, { 2, 1, 0 });
+    check(!state.playing && state.frame == 0, "reverse playback stopped one tick late");
 }
 
 void TestPathTimeline() {
@@ -180,7 +203,7 @@ void TestPathTimeline() {
             {"id":2, "name":"follower", "pathsource":1, "pathalign":true, "pathfollow":true,
              "pathprogress":{"value":0, "animation":{
                 "c0":[{"frame":0,"value":0},{"frame":10,"value":1}],
-                "options":{"fps":10,"length":10,"mode":"single","events":[
+                "options":{"name":"Run","fps":10,"length":10,"mode":"single","events":[
                     {"name":"middle","frame":5},{"name":"begin","frame":0},
                     {"name":"end","frame":10}]}}}},
             {"id":1, "name":"path", "path":{"points":[
@@ -192,7 +215,13 @@ void TestPathTimeline() {
         export function animationEvent(event, value) {
             if (event.name === 'begin') thisLayer.origin = new Vec3(1, 0, 0);
             if (event.name === 'middle') thisLayer.origin = new Vec3(thisLayer.origin.x, 0, 2);
-            if (event.name === 'end') return value * 0.25;
+            if (event.name === 'end') {
+                const clock = thisLayer.getAnimation('Run');
+                if (clock.isPlaying()) return -1;
+                clock.rate = -1;
+                clock.play();
+                return value * 0.25;
+            }
         }
     )";
     LoadMotionPath(context, config["objects"][1]);
@@ -215,6 +244,8 @@ void TestPathTimeline() {
     check(follower.Translate() == Eigen::Vector3f(1, 0, 2), "path modified the authored transform");
     host.FrameBegin(0.5);
     check(scene.FindSceneObject(2)->Path().progress == 0.25f, "terminal event result was ignored");
+    host.FrameBegin(0.25);
+    check(scene.FindSceneObject(2)->Path().progress == 0.75f, "reversing reset the terminal pose");
     scene.SetLayerParentBinding(1, 2, "");
     check(position(follower).isApprox(Eigen::Vector3d(1, 0, 2)),
           "cyclic path binding changed the local transform");
