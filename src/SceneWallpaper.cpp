@@ -449,17 +449,19 @@ private:
     }
 
     void RefreshRenderGraphIfNeeded() {
-        if (! m_scene || ! m_scene->renderGraphDirty) return;
+        if (!m_scene) return;
+
+        // Scripts and camera zoom can change the projected density without a graph
+        // edit. Resolve any changed source dimensions first, then test the final
+        // placement for this frame before taking the clean-graph fast path.
+        if (m_scene->renderGraphDirty) m_scene->RefreshImageSourceTextures();
+        if (m_scene->renderGraphDirty || m_scene->imageUpscale || m_scene->videoUpscale)
+            UpdateImageColorUpscaling(*m_scene);
+        if (!m_scene->renderGraphDirty) return;
 
         // Timing is diagnostic work too; removing the log alone would retain clock reads.
         std::chrono::steady_clock::time_point started_at;
         if constexpr (diagnostics::Enabled) started_at = std::chrono::steady_clock::now();
-        // Imported allocations are already current at this frame boundary. Refresh source
-        // metadata and then its named-source readers before deciding whether descriptors alone
-        // suffice: a same-key dimension change can require new destination slots and projection.
-        // No GPU work is submitted between these CPU updates and the graph's resource handoff.
-        m_scene->RefreshImageSourceTextures();
-        PrepareImageEffectUpscaling(*m_scene);
         const bool requires_topology_rebuild = m_rg == nullptr || m_scene->renderGraphTopologyDirty;
         if (m_rg) {
             if (requires_topology_rebuild) {
@@ -717,12 +719,9 @@ private:
     MHANDLER_CMD(SET_FILLMODE) {
         int32_t value;
         if (msg->findInt32("value", &value)) {
-            const bool changed = m_fillmode != static_cast<FillMode>(value);
             m_fillmode = static_cast<FillMode>(value);
             if (m_scene && renderInited()) {
                 m_render->UpdateCameraFillMode(*m_scene, m_fillmode);
-                if (changed && (m_scene->videoUpscale || m_scene->imageUpscale))
-                    m_scene->MarkRenderGraphResourcesDirty();
             }
         }
     }
@@ -870,7 +869,7 @@ private:
                 // Destination slots are part of graph identity. Resolve the
                 // actual camera crop before selecting them for the first draw.
                 m_render->UpdateCameraFillMode(*m_scene, m_fillmode);
-                PrepareImageEffectUpscaling(*m_scene);
+                UpdateImageColorUpscaling(*m_scene);
             }
 
             if (m_rg) {

@@ -30,6 +30,7 @@ public:
     VideoTextureCache(const Device&, std::string_view render_node);
     ~VideoTextureCache();
 
+    std::optional<ImageSlotsRef> FindTex(std::string_view key) const;
     ImageSlotsRef Acquire(const std::string& key,
                           const SceneTexture&,
                           IImageParser*,

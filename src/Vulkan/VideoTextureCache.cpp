@@ -410,6 +410,12 @@ struct VideoTextureCache::Entry {
     GstElement* appsink_elem { nullptr };
     GstBus* bus { nullptr };
 
+    ImageSlotsRef imageSlots() const {
+        ImageSlotsRef ref;
+        ref.slots.emplace_back(image);
+        return ref;
+    }
+
     void stopPipeline() {
         if (pipeline) gst_element_set_state(pipeline, GST_STATE_NULL);
         gst_clear_object(&bus);
@@ -874,6 +880,14 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
     return false;
 }
 
+std::optional<ImageSlotsRef> VideoTextureCache::FindTex(std::string_view key) const {
+    // A magnification change needs the original upload view, without applying
+    // the acquisition-time playback policy to an already running decoder.
+    const auto* entry = find(key);
+    if (!entry) return std::nullopt;
+    return entry->imageSlots();
+}
+
 ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
                                          const SceneTexture& texture,
                                          IImageParser* parser,
@@ -883,9 +897,7 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
             stopPlayback(*entry);
         else
             setPaused(*entry, initial_state == VideoTexturePlaybackState::Paused);
-        ImageSlotsRef ref;
-        ref.slots.push_back(ImageParameters(entry->image));
-        return ref;
+        return entry->imageSlots();
     }
 
     auto source = parser ? parser->OpenVideo(key) : VideoPayload {};
@@ -953,9 +965,7 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
 
     m_unavailable.erase(key);
     m_entries.emplace_back(std::move(entry));
-    ImageSlotsRef ref;
-    ref.slots.push_back(ImageParameters(m_entries.back()->image));
-    return ref;
+    return m_entries.back()->imageSlots();
 }
 
 void VideoTextureCache::ApplyPlaybackStates(

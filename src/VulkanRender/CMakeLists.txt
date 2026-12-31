@@ -46,4 +46,8 @@ if(BUILD_TESTING)
     target_link_libraries(composition_target_test PRIVATE wpVulkanRender wpVulkan wpScene wescene-renderer)
     target_include_directories(composition_target_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME composition_target COMMAND composition_target_test)
+
+    add_executable(image_upscale_test tests/image_upscale_test.cpp)
+    target_link_libraries(image_upscale_test PRIVATE wpVulkanRender wpScene wescene-renderer)
+    add_test(NAME image_upscale COMMAND image_upscale_test)
 endif()

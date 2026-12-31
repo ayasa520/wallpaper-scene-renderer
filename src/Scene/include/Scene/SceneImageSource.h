@@ -53,6 +53,13 @@ public:
     const SceneMaterial& Material() const { return *m_material; }
     const SceneMesh& SourceMesh() const { return *m_source_mesh; }
     const Metadata& TextureMetadata() const { return m_metadata; }
+    // Two placements can use one texture at different scales. Remember the
+    // requested density per placement, independently of GPU allocation success.
+    bool UpdateColorMagnification(bool enlarge) {
+        if (m_color_magnified == enlarge) return false;
+        m_color_magnified = enlarge;
+        return true;
+    }
     void SelectPrivateDraw(bool enabled);
     void CompleteInitialTexture(Scene& scene);
     void Refresh(Scene& scene);
@@ -72,5 +79,6 @@ private:
     Metadata m_metadata;
     ImageCardMapping m_mapping;
     bool m_private_draw { false };
+    bool m_color_magnified { false };
 };
 } // namespace wallpaper
