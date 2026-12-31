@@ -10,6 +10,7 @@ namespace rg
 class RenderGraph;
 }
 
+void UpdateImageColorUpscaling(Scene&);
 std::unique_ptr<rg::RenderGraph> sceneToRenderGraph(Scene&);
 std::unique_ptr<rg::RenderGraph> sceneToPipelineWarmupRenderGraph(Scene&);
 } // namespace wallpaper

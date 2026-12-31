@@ -28,7 +28,14 @@ CudaVulkanBuffer::~CudaVulkanBuffer() {
 
 std::unique_ptr<CudaVulkanBuffer> CudaVulkanBuffer::Create(
     const CudaFrame& frame, VkDeviceSize size, VkDevice device,
-    const VkPhysicalDeviceMemoryProperties& properties, const CudaBufferApi& api) {
+    const VkPhysicalDeviceMemoryProperties& properties, const CudaBufferApi& api,
+    VkResult* out_status) {
+    // A renderer can release optional effect images and retry a failed
+    // transfer allocation. Preserve the allocator's result for its caller.
+    auto fail = [out_status](VkResult status) -> std::unique_ptr<CudaVulkanBuffer> {
+        if (out_status) *out_status = status;
+        return {};
+    };
     auto result = std::make_unique<CudaVulkanBuffer>();
     result->size = size;
     result->device_ = device;
@@ -50,7 +57,7 @@ std::unique_ptr<CudaVulkanBuffer> CudaVulkanBuffer::Create(
     VkResult status = api.create_buffer(device, &info, nullptr, &result->buffer);
     if (status != VK_SUCCESS) {
         g_warning("Cannot create CUDA transfer buffer (VkResult %d)", status);
-        return {};
+        return fail(status);
     }
 
     const VkBufferMemoryRequirementsInfo2 query {
@@ -60,7 +67,7 @@ std::unique_ptr<CudaVulkanBuffer> CudaVulkanBuffer::Create(
     VkMemoryRequirements2 requirements { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
     api.get_requirements(device, &query, &requirements);
     const auto& req = requirements.memoryRequirements;
-    if (!req.memoryTypeBits) return {};
+    if (!req.memoryTypeBits) return fail(VK_ERROR_FEATURE_NOT_PRESENT);
     // Prefer device-local storage for both the kernel and the copy.
     // Unified memory devices may expose only one compatible type.
     uint32_t type = static_cast<uint32_t>(std::countr_zero(req.memoryTypeBits));
@@ -86,7 +93,7 @@ std::unique_ptr<CudaVulkanBuffer> CudaVulkanBuffer::Create(
         status = api.bind_memory(device, result->buffer, result->memory_, 0);
     if (status != VK_SUCCESS) {
         g_warning("Cannot back CUDA transfer buffer (VkResult %d)", status);
-        return {};
+        return fail(status);
     }
 
     const VkMemoryGetFdInfoKHR fd_info {
@@ -98,7 +105,7 @@ std::unique_ptr<CudaVulkanBuffer> CudaVulkanBuffer::Create(
     status = api.get_memory_fd(device, &fd_info, &fd);
     if (status != VK_SUCCESS) {
         g_warning("Cannot export CUDA transfer buffer (VkResult %d)", status);
-        return {};
+        return fail(status);
     }
 
     // CudaFrame already made its decoder context current. CUDA takes
@@ -111,7 +118,7 @@ std::unique_ptr<CudaVulkanBuffer> CudaVulkanBuffer::Create(
     if (cu != CUDA_SUCCESS) {
         close(fd);
         g_warning("Cannot import Vulkan transfer memory into CUDA: %s", CudaErrorName(cu));
-        return {};
+        return fail(VK_ERROR_INITIALIZATION_FAILED);
     }
     result->context = static_cast<GstCudaContext*>(gst_object_ref(frame.context));
     CUDA_EXTERNAL_MEMORY_BUFFER_DESC view {};
@@ -119,8 +126,9 @@ std::unique_ptr<CudaVulkanBuffer> CudaVulkanBuffer::Create(
     cu = CuExternalMemoryGetMappedBuffer(&result->address, result->mapping_, &view);
     if (cu != CUDA_SUCCESS) {
         g_warning("Cannot map Vulkan transfer memory into CUDA: %s", CudaErrorName(cu));
-        return {};
+        return fail(VK_ERROR_INITIALIZATION_FAILED);
     }
+    if (out_status) *out_status = VK_SUCCESS;
     return result;
 }
 

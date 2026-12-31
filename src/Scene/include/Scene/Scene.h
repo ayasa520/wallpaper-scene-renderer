@@ -553,6 +553,8 @@ public:
         uint64_t epoch { 1 };
     };
     TextureResolutionSettings textureResolution;
+    int videoUpscale { 0 };
+    int imageUpscale { 0 };
 
     void ApplyTextureResolution(int quality, uint32_t output_width, uint32_t output_height);
     void ApplyTextureResolutionForCurrentOutput();

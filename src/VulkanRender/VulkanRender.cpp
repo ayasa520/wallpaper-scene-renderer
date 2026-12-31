@@ -757,6 +757,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
     rr.immutable_meshes.recordUploads(rr.command);
     m_device->tex_cache().RecordUploads(rr.command);
     m_device->video_tex_cache().RecordUploads(rr.command);
+    m_device->tex_cache().RecordUpscales(rr.command, 0, 0);
     for (auto* p : m_passes) {
         if (p->prepared()) {
             p->execute(*m_device, rr);
@@ -898,6 +899,10 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
     rr.immutable_meshes.recordUploads(rr.command);
     m_device->tex_cache().RecordUploads(rr.command);
     m_device->video_tex_cache().RecordUploads(rr.command);
+    inprogress_handle->upscale =
+        m_device->tex_cache().RecordUpscales(rr.command, scene.videoUpscale, scene.imageUpscale);
+    inprogress_handle->upscale.reduced_image_resolution =
+        scene.imageUpscale && scene.textureResolution.drop_mip0;
     if (trace_frame) LOG_INFO("OffscreenFirstFrameTrace: stage=uploads-complete");
 
     m_gpu_profiler.afterUploads(rr.command);

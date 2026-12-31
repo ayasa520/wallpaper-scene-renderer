@@ -2,6 +2,11 @@
 #include "DrawDescriptors.hpp"
 #include "Scene/Scene.h"
 #include "Scene/SceneShader.h"
+#include "Scene/SceneImageSource.h"
+#include "Scene/SceneImageEffectLayer.h"
+#include "SceneToRenderGraph.hpp"
+#include "Video/Upscale.hpp"
+#include "Scene/SceneCamera.h"
 #include "Scene/SceneTextPrimitive.h"
 
 #include "SpecTexs.hpp"
@@ -800,6 +805,129 @@ VkDeviceSize GrowDynamicSuballocationSize(VkDeviceSize current_size,
     return next_size;
 }
 
+namespace
+{
+struct ImageColorUpscale {
+    int mode;
+    bool video;
+    VkExtent2D content;
+    double width, height;
+};
+
+// Graph preparation and the eventual sampled-image binding must make the
+// same magnification decision. The upload extent is authoritative once known.
+std::optional<ImageColorUpscale> ResolveImageColorUpscale(
+    const wallpaper::Scene& scene, const wallpaper::SceneObject& owner,
+    const wallpaper::SceneMaterial& material, const std::string& key, VkExtent2D extent = {}) {
+    using namespace wallpaper;
+    // Restrict replacement to a known image material's primary color.
+    // A secondary mask, arbitrary effect or model may rely on textureSize,
+    // pixel-indexed lookups or channels with non-color semantics.
+    if (!scene.cameraOrthographic || !owner.ImageSource() ||
+        owner.ImageSource()->TextureName() != key || !material.customShader.shader ||
+        !material.customShader.shader->supportsColorUpscale) return {};
+    const auto source = scene.textures.find(key);
+    if (source == scene.textures.end() || key.starts_with("util/")) return {};
+    const auto& texture = source->second;
+    const int mode = texture.isVideo ? scene.videoUpscale : scene.imageUpscale;
+    if (!mode || texture.isSprite || texture.sample.magFilter != TextureFilter::LINEAR) return {};
+    if (!extent.width && texture.gpuWidth > 0 && texture.gpuHeight > 0) {
+        extent = { static_cast<uint32_t>(texture.gpuWidth),
+                   static_cast<uint32_t>(texture.gpuHeight) };
+    }
+    if (!extent.width || !extent.height) {
+        const auto w = texture.mipmap_larger ? texture.width : texture.mapWidth;
+        const auto h = texture.mipmap_larger ? texture.height : texture.mapHeight;
+        if (w <= 0 || h <= 0) return {};
+        extent = { static_cast<uint32_t>(w), static_cast<uint32_t>(h) };
+    }
+    VkExtent2D content = extent;
+    if (texture.mipmap_larger) {
+        // The card crops a top-left rectangle out of a padded allocation.
+        // Use the visible pixels for the magnification test and convolution,
+        // keeping the allocation aspect ratio for the material's existing UVs.
+        if (texture.isVideo || texture.mapWidth <= 0 || texture.mapHeight <= 0 ||
+            texture.mapWidth > texture.width || texture.mapHeight > texture.height ||
+            static_cast<uint32_t>(texture.width) != extent.width ||
+            static_cast<uint32_t>(texture.height) != extent.height) return {};
+        content = { static_cast<uint32_t>(texture.mapWidth),
+                    static_cast<uint32_t>(texture.mapHeight) };
+    }
+    if (!texture.isVideo) {
+        if (scene.textureResolution.drop_mip0) return {};
+        if (texture.format != TextureFormat::RGBA8 && texture.format != TextureFormat::RGB8 &&
+            texture.format != TextureFormat::BC1 && texture.format != TextureFormat::BC2 &&
+            texture.format != TextureFormat::BC3) return {};
+    }
+
+    const auto* layer = owner.ImageRuntimeState();
+    const auto cam = scene.cameras.find("global");
+    if (!layer || !owner.LayerNode() || cam == scene.cameras.end() || !cam->second ||
+        cam->second->Width() <= 0 || cam->second->Height() <= 0) return {};
+
+    // Use the same authored parent chain as the draw. A child may be routed
+    // through a root-level draw node or rendered into a private effect camera.
+    // Its final placement on the canvas determines the required color density.
+    const auto model = scene.shaderValueUpdater->ResolveModelTransformForProjection(
+        owner.LayerNode(), nullptr, false);
+    // Orthographic projection is affine. Measure the two card edges in output
+    // pixels, ignoring translations (including parallax). An axis-aligned
+    // bounding box would make a simple in-plane rotation look like a zoom.
+    // Use the visible canvas extents, including zoom, before raster rounding.
+    Eigen::Matrix2d axes = cam->second->GetViewMatrix().topLeftCorner<2, 3>() *
+                           model.topLeftCorner<3, 2>();
+    axes.row(0) *= scene.physicalOutputExtent[0] / cam->second->Width();
+    axes.row(1) *= scene.physicalOutputExtent[1] / cam->second->Height();
+    const double width = layer->size[0] * axes.col(0).norm();
+    const double height = layer->size[1] * axes.col(1).norm();
+    return ImageColorUpscale { mode, texture.isVideo, content, width, height };
+}
+} // namespace
+
+void wallpaper::UpdateImageColorUpscaling(Scene& scene) {
+    const bool refresh = scene.renderGraphDirty;
+    for (const auto& [_, owner] : scene.sceneObjects) {
+        const auto& source = owner->ImageSource();
+        if (!source) continue;
+        const auto& material = source->Material();
+        bool enlarge = false;
+        if ((scene.imageUpscale || scene.videoUpscale) && !material.textures.empty() &&
+            owner->LayerNode() && owner->LayerNode()->Visible()) {
+            const auto plan = ResolveImageColorUpscale(scene, *owner, material, material.Texture(0));
+            enlarge = plan && video::Upscale::Needed(plan->content.width, plan->content.height,
+                                                      plan->width, plan->height);
+        }
+        // Direct draws only need to rebind the sampled color. Effect layers
+        // also own destination slots and can change graph identity. Revisit
+        // those slots on an existing graph edit even at unchanged density.
+        const bool changed = source->UpdateColorMagnification(enlarge);
+        if (changed && !material.textures.empty())
+            scene.MarkImportedTextureResourcesDirty(material.Texture(0));
+        if (const auto& layer = owner->ImageEffectLayer(); layer && (refresh || changed))
+            layer->SetColorUpscale(scene, enlarge);
+    }
+}
+
+void BindImageColor(wallpaper::Scene& scene, const Device& device, const ShaderDrawData& desc,
+                    const std::string& key, ImageSlotsRef& images) {
+    if ((!scene.videoUpscale && !scene.imageUpscale) || images.slots.size() != 1 ||
+        !desc.draw.Valid() || !desc.draw.Visible(scene) || desc.model_pass || desc.reflection_pass)
+        return;
+    const auto* owner = scene.FindSceneObject(desc.layer_id);
+    const auto* mesh = desc.draw.Mesh();
+    const auto* material = mesh ? mesh->Material() : nullptr;
+    const auto extent = images.slots.front().extent;
+    if (!owner || !material || extent.depth != 1) return;
+    if (const auto plan = ResolveImageColorUpscale(scene, *owner, *material, key,
+                                                  { extent.width, extent.height })) {
+        const bool enlarged = device.tex_cache().BindUpscale(
+            key, images.slots.front(), plan->mode, plan->video, plan->content,
+            plan->width, plan->height);
+        if (const auto& layer = owner->ImageEffectLayer())
+            layer->ResolveColorUpscale(scene, enlarged);
+    }
+}
+
 bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& device,
                                      ShaderDrawData& desc) {
     desc.vk_textures.resize(desc.vk_tex_binding.size());
@@ -871,6 +999,7 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
             if (scene.dirtyImportedTextureKeys.count(tex_name) == 0) {
                 if (auto cached_slots = device.tex_cache().FindTex(tex_name);
                     cached_slots.has_value()) {
+                    if (i == 0) BindImageColor(scene, device, desc, tex_name, *cached_slots);
                     desc.vk_textures[i] = std::move(*cached_slots);
                     continue;
                 }
@@ -911,6 +1040,7 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
                 img_slots = device.tex_cache().CreateTex(*image);
                 if (tracked) scene.DropParsedImageCache(tex_name);
             }
+            if (i == 0) BindImageColor(scene, device, desc, tex_name, img_slots);
         }
         desc.vk_textures[i] = std::move(img_slots);
     }
@@ -1717,9 +1847,10 @@ bool ShaderDrawCore::refreshResources(Scene& scene, const Device& device,
     const auto previous_samples       = m_desc.sample_count;
     const auto previous_resolve       = m_desc.resolve_msaa;
     const auto desired_output_key     = wallpaper::vulkan::ToTexKey(output_target_it->second);
+    const uint32_t density = desired_output_key.upscale_color ? 2u : 1u;
     const bool output_extent_changed =
-        previous_output_extent.width != static_cast<uint32_t>(desired_output_key.width) ||
-        previous_output_extent.height != static_cast<uint32_t>(desired_output_key.height);
+        previous_output_extent.width != static_cast<uint32_t>(desired_output_key.width) * density ||
+        previous_output_extent.height != static_cast<uint32_t>(desired_output_key.height) * density;
     const int intended_samples = IntendedShaderDrawSampleCount(m_desc);
     if (output_extent_changed || intended_samples != static_cast<int>(previous_samples)) {
         // Drop the framebuffer before TextureCache replaces `_rt_FullFrameBufferMultiSampled`.
@@ -1768,6 +1899,7 @@ bool ShaderDrawCore::refreshImportedTextureBindings(Scene& scene, const Device& 
         if (scene.dirtyImportedTextureResourceKeys.count(texture_key) == 0) continue;
 
         auto cached_slots = device.tex_cache().FindTex(texture_key);
+        if (!cached_slots) cached_slots = device.video_tex_cache().FindTex(texture_key);
         if (!cached_slots.has_value() || cached_slots->slots.empty()) {
             LOG_ERROR("ImportedTexturePassRebind: cached texture missing layer=%d node='%s' "
                       "output='%s' slot=%zu key='%s'",
@@ -1782,6 +1914,7 @@ bool ShaderDrawCore::refreshImportedTextureBindings(Scene& scene, const Device& 
         if (m_desc.vk_textures.size() < m_desc.textures.size()) {
             m_desc.vk_textures.resize(m_desc.textures.size());
         }
+        if (texture_index == 0) BindImageColor(scene, device, m_desc, texture_key, *cached_slots);
         m_desc.vk_textures[texture_index] = std::move(*cached_slots);
     }
 

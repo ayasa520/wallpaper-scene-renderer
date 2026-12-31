@@ -310,6 +310,8 @@ private:
     int32_t                                  m_shadows_quality { 2 };
     int32_t                                  m_postprocessing_quality { 1 };
     int32_t                                  m_antialiasing_quality { 1 };
+    int32_t                                  m_video_upscale { 0 };
+    int32_t                                  m_image_upscale { 0 };
     int32_t                                  m_texture_resolution_quality { 0 };
 
     WPSceneParser                        m_scene_parser;
@@ -343,6 +345,7 @@ public:
         CMD_SET_SHADOWS,
         CMD_SET_POSTPROCESSING,
         CMD_SET_ANTIALIASING,
+        CMD_SET_UPSCALE,
         CMD_SET_TEXTURE_RESOLUTION,
         CMD_SET_SPEED,
         CMD_SET_OFFSCREEN_RELEASE_CALLBACK,
@@ -387,6 +390,7 @@ public:
                 CASE_CMD(SET_SHADOWS);
                 CASE_CMD(SET_POSTPROCESSING);
                 CASE_CMD(SET_ANTIALIASING);
+                CASE_CMD(SET_UPSCALE);
                 CASE_CMD(SET_TEXTURE_RESOLUTION);
                 CASE_CMD(SET_SCENE);
                 CASE_CMD(APPLY_USER_PROPERTIES);
@@ -445,16 +449,19 @@ private:
     }
 
     void RefreshRenderGraphIfNeeded() {
-        if (! m_scene || ! m_scene->renderGraphDirty) return;
+        if (!m_scene) return;
+
+        // Scripts and camera zoom can change the projected density without a graph
+        // edit. Resolve any changed source dimensions first, then test the final
+        // placement for this frame before taking the clean-graph fast path.
+        if (m_scene->renderGraphDirty) m_scene->RefreshImageSourceTextures();
+        if (m_scene->renderGraphDirty || m_scene->imageUpscale || m_scene->videoUpscale)
+            UpdateImageColorUpscaling(*m_scene);
+        if (!m_scene->renderGraphDirty) return;
 
         // Timing is diagnostic work too; removing the log alone would retain clock reads.
         std::chrono::steady_clock::time_point started_at;
         if constexpr (diagnostics::Enabled) started_at = std::chrono::steady_clock::now();
-        // Imported allocations are already current at this frame boundary. Refresh source
-        // metadata and then its named-source readers before deciding whether descriptors alone
-        // suffice: a same-key dimension change can require new destination slots and projection.
-        // No GPU work is submitted between these CPU updates and the graph's resource handoff.
-        m_scene->RefreshImageSourceTextures();
         const bool requires_topology_rebuild = m_rg == nullptr || m_scene->renderGraphTopologyDirty;
         if (m_rg) {
             if (requires_topology_rebuild) {
@@ -712,7 +719,7 @@ private:
     MHANDLER_CMD(SET_FILLMODE) {
         int32_t value;
         if (msg->findInt32("value", &value)) {
-            m_fillmode = (FillMode)value;
+            m_fillmode = static_cast<FillMode>(value);
             if (m_scene && renderInited()) {
                 m_render->UpdateCameraFillMode(*m_scene, m_fillmode);
             }
@@ -786,6 +793,15 @@ private:
                  m_scene->MsaaSampleCount(),
                  m_scene->has3dModels ? "true" : "false");
     }
+    MHANDLER_CMD(SET_UPSCALE) {
+        int32_t video {}, image {};
+        if (!m_scene || !msg->findInt32("video", &video) || !msg->findInt32("image", &image))
+            return;
+        if (m_scene->videoUpscale == video && m_scene->imageUpscale == image) return;
+        m_scene->videoUpscale = video;
+        m_scene->imageUpscale = image;
+        m_scene->MarkRenderGraphResourcesDirty();
+    }
     MHANDLER_CMD(SET_TEXTURE_RESOLUTION) {
         int32_t quality { 0 };
         if (! msg->findInt32("value", &quality) || ! m_scene) return;
@@ -849,6 +865,12 @@ private:
             // its pending refresh with old display geometry, source cards and target extents.
             // Unchanged descriptors remain inert, preserving script-authored sizes and history.
             m_scene->RefreshImageSourceTextures();
+            if (m_scene->imageUpscale || m_scene->videoUpscale) {
+                // Destination slots are part of graph identity. Resolve the
+                // actual camera crop before selecting them for the first draw.
+                m_render->UpdateCameraFillMode(*m_scene, m_fillmode);
+                UpdateImageColorUpscaling(*m_scene);
+            }
 
             if (m_rg) {
                 m_render->clearLastRenderGraph(true);
@@ -1258,6 +1280,16 @@ MHANDLER_CMD_IMPL(MainHandler, SET_PROPERTY) {
                 nmsg->setInt32("value", m_antialiasing_quality);
                 nmsg->post();
             }
+        } else if (property == PROPERTY_VIDEO_UPSCALE || property == PROPERTY_IMAGE_UPSCALE) {
+            int32_t value {};
+            if (msg->findInt32("value", &value)) {
+                auto& mode = property == PROPERTY_VIDEO_UPSCALE ? m_video_upscale : m_image_upscale;
+                mode = std::clamp(value, 0, 4);
+                auto nmsg = CreateMsgWithCmd(m_render_handler, RenderHandler::CMD::CMD_SET_UPSCALE);
+                nmsg->setInt32("video", m_video_upscale);
+                nmsg->setInt32("image", m_image_upscale);
+                nmsg->post();
+            }
         } else if (property == PROPERTY_TEXTURE_RESOLUTION) {
             int32_t quality { 0 };
             if (msg->findInt32("value", &quality)) {
@@ -1551,6 +1583,8 @@ void MainHandler::loadScene() try {
         m_loaded_hdr_materials_eligible = scene->hdrMaterialsEligible;
         m_loaded_material_hdr     = scene->UsesHdrMaterials();
         scene->msaa.quality        = m_antialiasing_quality;
+        scene->videoUpscale = m_video_upscale;
+        scene->imageUpscale = m_image_upscale;
         scene->textureResolution.quality = m_texture_resolution_quality;
         ConfigureSceneMsaa(*scene);
         LOG_INFO("SceneWallpaper: antialiasing requested=%d effective=%d samples=%d has3d=%s",

@@ -39,6 +39,22 @@ struct ExPlane {
     uint32_t offset { 0 };
 };
 
+struct UpscaleStatus {
+    int32_t  mode {};
+    uint32_t upscaled {};
+    uint32_t restored {};
+    uint32_t skipped {};
+    int32_t  error {};
+};
+
+// The rendering thread publishes the bindings used by this slot. A single
+// texture may have both native-size and enlarged bindings in the same frame.
+struct FrameUpscaleStatus {
+    UpscaleStatus video;
+    UpscaleStatus image;
+    bool          reduced_image_resolution {};
+};
+
 struct ExHandle {
     constexpr static std::size_t MAX_PLANES { 4 };
     constexpr static uint64_t    INVALID_DRM_MODIFIER { std::numeric_limits<uint64_t>::max() };
@@ -53,6 +69,7 @@ struct ExHandle {
     uint32_t    n_planes { 0 };
     bool        premultiplied { false };
     std::array<ExPlane, MAX_PLANES> planes {};
+    FrameUpscaleStatus upscale {};
 
     ExHandle() = default;
     ExHandle(int id): m_id(id) {};

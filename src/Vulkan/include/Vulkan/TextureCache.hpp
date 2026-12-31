@@ -56,6 +56,7 @@ struct TextureKey {
     // Logical reconstruction is part of allocation identity even if the physical descriptor
     // stays equal. Reusing that old image would preserve contents past the requested reset.
     uint64_t      allocation_revision { 0 };
+    bool          upscale_color { false };
 
     static TexHash HashValue(const TextureKey&);
 
@@ -79,6 +80,12 @@ public:
     std::optional<ImageParameters> Query(const std::string& key, const TextureKey& target,
                                          bool persist = false);
 
+    // True only if the binding now samples a magnified image.
+    bool BindUpscale(const std::string& key, ImageParameters&, int mode, bool is_video,
+                     VkExtent2D content, double draw_width, double draw_height);
+    void ForgetUpscale(VkImageView);
+    void VideoUploaded(VkImageView);
+    FrameUpscaleStatus RecordUpscales(vvk::CommandBuffer&, int video_mode, int image_mode);
     void RecordUploads(vvk::CommandBuffer&);
     void RetireCompletedUploads();
     void MarkShareReady(std::string_view key);
@@ -104,6 +111,10 @@ private:
         TextureFormat      format;
         TextureSample      sample;
     };
+
+    std::vector<std::shared_ptr<TextureEnhancement>> m_enhancements;
+    std::vector<std::shared_ptr<video::Upscale>> m_static_uploads;
+    std::size_t EnhancementBytes() const;
 
     const Device&                   m_device;
     Map<std::string, CachedTexture> m_tex_map;

@@ -1043,6 +1043,11 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
 
     const bool use_vertex = builtin && !builtin->vertex.empty();
     const bool use_fragment = builtin && !builtin->fragment.empty();
+    // Project programs can override a standard name, its includes or a
+    // single stage. Do not assume such a shader uses normalized color UVs.
+    shader->supportsColorUpscale = use_vertex && use_fragment &&
+        (wpmat.shader == "genericimage" || wpmat.shader == "genericimage2" ||
+         wpmat.shader == "genericimage3" || wpmat.shader == "genericimage4");
     if (vfs.UsesBuiltinShaders() &&
         ((!use_vertex && !vfs.Contains(shaderPath + ".vert")) ||
          (!use_fragment && !vfs.Contains(shaderPath + ".frag")))) {

@@ -58,6 +58,16 @@ struct SceneRenderTarget {
     // Keep that sampling descriptor readable, but exclude it from named allocation hits: the
     // next registration starts a new destination lifetime even at an identical extent.
     bool              destination_released { false };
+    // Only the backing image of a magnified color layer needs extra pixels.
+    // Cameras, texel offsets and effect FBO divisors retain their authored units.
+    // The graph chooses the slot before the source image is bound. The first
+    // binding fixes the actual density for all passes sharing that slot.
+    enum class ColorUpscale { Off, Pending, Active, Failed };
+    ColorUpscale color_upscale { ColorUpscale::Off };
+    bool RequestsColorUpscale() const { return color_upscale != ColorUpscale::Off; }
+    bool UsesColorUpscale() const {
+        return color_upscale == ColorUpscale::Active || color_upscale == ColorUpscale::Pending;
+    }
 
     static SceneRenderTarget FromReferenceExtent(std::array<i32, 2> extent, uint32_t divisor);
     bool ResizeReferenceExtent(std::array<i32, 2> extent);

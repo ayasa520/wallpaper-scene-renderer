@@ -11,8 +11,11 @@
 
 namespace wallpaper
 {
+namespace video { class Upscale; }
 namespace vulkan
 {
+
+struct TextureEnhancement;
 
 struct QueueParameters {
     vvk::Queue handle;
@@ -93,6 +96,10 @@ struct ImageParameters {
     // copied descriptors/framebuffers that will execute that graph again. Imported and external
     // images continue to have their own owners and leave this target-specific reference empty.
     std::shared_ptr<const VmaImageParameters> allocation_owner;
+
+    // Retain the decision as long as a prepared pass binds the color input.
+    // Its logical extent and sampler continue to describe the source.
+    std::shared_ptr<TextureEnhancement> upscale;
 
     ImageParameters()  = default;
     ImageParameters(const VmaImageParameters& o) noexcept

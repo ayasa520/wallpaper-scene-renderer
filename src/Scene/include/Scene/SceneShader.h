@@ -85,6 +85,9 @@ public:
     std::string fragmentCode;
     */
 
+    // Only a known image program may change its primary texture's sampling
+    // resolution independently of the logical dimensions supplied to uniforms.
+    bool supportsColorUpscale { false };
     std::vector<ShaderCode> codes;
 
     std::vector<ShaderAttribute> attrs;

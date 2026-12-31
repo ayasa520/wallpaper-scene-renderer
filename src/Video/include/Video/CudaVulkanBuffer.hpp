@@ -26,7 +26,8 @@ class CudaVulkanBuffer {
 public:
     static std::unique_ptr<CudaVulkanBuffer> Create(
         const CudaFrame& frame, VkDeviceSize size, VkDevice device,
-        const VkPhysicalDeviceMemoryProperties& properties, const CudaBufferApi& api);
+        const VkPhysicalDeviceMemoryProperties& properties, const CudaBufferApi& api,
+        VkResult* status = nullptr);
 
     CudaVulkanBuffer() = default;
     ~CudaVulkanBuffer();

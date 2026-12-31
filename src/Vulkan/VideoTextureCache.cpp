@@ -410,6 +410,12 @@ struct VideoTextureCache::Entry {
     GstElement* appsink_elem { nullptr };
     GstBus* bus { nullptr };
 
+    ImageSlotsRef imageSlots() const {
+        ImageSlotsRef ref;
+        ref.slots.emplace_back(image);
+        return ref;
+    }
+
     void stopPipeline() {
         if (pipeline) gst_element_set_state(pipeline, GST_STATE_NULL);
         gst_clear_object(&bus);
@@ -874,6 +880,14 @@ bool VideoTextureCache::uploadSample(VideoTextureCache::Entry& entry, ::GstSampl
     return false;
 }
 
+std::optional<ImageSlotsRef> VideoTextureCache::FindTex(std::string_view key) const {
+    // A magnification change needs the original upload view, without applying
+    // the acquisition-time playback policy to an already running decoder.
+    const auto* entry = find(key);
+    if (!entry) return std::nullopt;
+    return entry->imageSlots();
+}
+
 ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
                                          const SceneTexture& texture,
                                          IImageParser* parser,
@@ -883,9 +897,7 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
             stopPlayback(*entry);
         else
             setPaused(*entry, initial_state == VideoTexturePlaybackState::Paused);
-        ImageSlotsRef ref;
-        ref.slots.push_back(ImageParameters(entry->image));
-        return ref;
+        return entry->imageSlots();
     }
 
     auto source = parser ? parser->OpenVideo(key) : VideoPayload {};
@@ -953,9 +965,7 @@ ImageSlotsRef VideoTextureCache::Acquire(const std::string& key,
 
     m_unavailable.erase(key);
     m_entries.emplace_back(std::move(entry));
-    ImageSlotsRef ref;
-    ref.slots.push_back(ImageParameters(m_entries.back()->image));
-    return ref;
+    return m_entries.back()->imageSlots();
 }
 
 void VideoTextureCache::ApplyPlaybackStates(
@@ -1226,7 +1236,7 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                     .layerCount     = 1,
                 },
         };
-        cmd.PipelineBarrier(entry.initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+        cmd.PipelineBarrier(entry.initialized ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
                                               : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                             VK_PIPELINE_STAGE_TRANSFER_BIT,
                             VK_DEPENDENCY_BY_REGION_BIT,
@@ -1312,12 +1322,14 @@ void VideoTextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             VK_DEPENDENCY_BY_REGION_BIT,
                             to_shader);
+        m_device.tex_cache().VideoUploaded(*entry.image.view);
         entry.initialized = true;
         entry.upload_pending = false;
     }
 }
 
 void VideoTextureCache::Clear() {
+    for (const auto& entry : m_entries) m_device.tex_cache().ForgetUpscale(*entry->image.view);
     m_entries.clear();
     m_unavailable.clear();
 }
@@ -1333,6 +1345,7 @@ bool VideoTextureCache::Release(std::string_view key) {
     const std::string key_string(key);
     const auto        before_bytes = GetTrackedBytes();
     const auto        before_count = GetTrackedEntryCount();
+    m_device.tex_cache().ForgetUpscale(*(*iter)->image.view);
     m_entries.erase(iter);
     LOG_INFO("VideoTextureCacheRelease: key='%s' bytes-before=%zu bytes-after=%zu "
              "entries-before=%zu entries-after=%zu",

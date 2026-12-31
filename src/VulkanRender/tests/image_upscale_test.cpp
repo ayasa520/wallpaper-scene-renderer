@@ -1,0 +1,89 @@
+#include "VulkanRender/SceneToRenderGraph.hpp"
+#include "Scene/Scene.h"
+#include "Scene/SceneDestinationTarget.h"
+#include "Scene/SceneImageEffectLayer.h"
+#include "Scene/SceneImageSource.h"
+#include "Scene/SceneNode.h"
+#include "WPShaderValueUpdater.hpp"
+
+#include <cstdlib>
+#include <iostream>
+
+using namespace wallpaper;
+
+int main() {
+    Scene scene;
+    scene.imageUpscale = 1;
+    scene.physicalOutputExtent = { 640, 360 };
+    scene.shaderValueUpdater = std::make_unique<WPShaderValueUpdater>(&scene);
+    auto& camera = scene.cameras["global"];
+    camera = std::make_shared<SceneCamera>(640, 360, -1.f, 1.f);
+    camera->Update();
+
+    // Render-order routing keeps both nodes at the root. The authored parent
+    // binding still changes the size of the image that reaches the display.
+    auto parent = std::make_shared<SceneNode>();
+    auto child = std::make_shared<SceneNode>();
+    parent->ID() = 1;
+    child->ID() = 2;
+    scene.sceneGraph->AppendChild(parent);
+    scene.sceneGraph->AppendChild(child);
+    scene.SetLayerNode(1, parent.get());
+    scene.SetLayerNode(2, child.get());
+    scene.SetLayerParentBinding(2, 1, "");
+
+    auto& texture = scene.textures["color"];
+    texture.mapWidth = texture.mapHeight = texture.width = texture.height = 128;
+    texture.sample.magFilter = TextureFilter::LINEAR;
+    SceneMaterial material;
+    material.textures = { "color" };
+    material.customShader.shader = std::make_shared<SceneShader>();
+    material.customShader.shader->supportsColorUpscale = true;
+    SceneMesh mesh;
+    mesh.AddMaterial(std::move(material));
+    auto& owner = scene.EnsureSceneObject(2);
+    owner.SetKind(SceneObjectKind::Image);
+    owner.SetImageRuntimeState({ .size = { 128, 128 } });
+    owner.SetImageSource(std::make_shared<SceneImageSource>(
+        owner, child, mesh, SceneImageSource::Policy {}, std::nullopt, ImageCardMapping {}));
+
+    const auto frame = [&](const char* name, bool rebind, bool rebuild = false) {
+        UpdateImageColorUpscaling(scene);
+        if (scene.renderGraphDirty != rebind || scene.renderGraphTopologyDirty != rebuild ||
+            scene.renderGraphAllResourcesDirty ||
+            scene.dirtyImportedTextureResourceKeys.contains("color") != rebind) {
+            std::cerr << "Unexpected image refresh on " << name << '\n';
+            std::exit(EXIT_FAILURE);
+        }
+        scene.ClearRenderGraphDirty();
+    };
+    frame("native size", false);
+    child->SetScale({ 1.1f, 1.1f, 1 });
+    frame("below threshold", false);
+    child->SetScale({ 1.5f, 1.5f, 1 });
+    frame("scale up", true);
+    child->SetScale({ 2, 2, 1 });
+    frame("still magnified", false);
+    child->SetScale({ 1, 1, 1 });
+    frame("scale down", true);
+    parent->SetScale({ 2, 2, 1 });
+    frame("parent magnified", true);
+    parent->SetScale({ 1, 1, 1 });
+    frame("parent restored", true);
+
+    const SceneRenderTarget target {
+        .width = 128, .height = 128, .mapWidth = 128, .mapHeight = 128, .allowReuse = true
+    };
+    const auto names = ResolveSceneDestinationRenderTargets(scene, 2, 1, false, target);
+    auto layer = std::make_shared<SceneImageEffectLayer>(owner, 128, 128, names[0], names[1]);
+    layer->SetFinalOutputCapability(FinalOutputCapability::SceneAuthoredWriter);
+    layer->AddEffect(std::make_shared<SceneImageEffect>());
+    owner.SetImageEffectLayer(layer);
+    camera->SetCanvasFrame(640, 360, 1.5);
+    camera->Update();
+    frame("zoom into effect", true, true);
+    frame("stable zoom", false);
+    camera->SetCanvasFrame(640, 360, 1);
+    camera->Update();
+    frame("zoom out of effect", true, true);
+}

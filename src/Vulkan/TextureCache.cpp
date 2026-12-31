@@ -2,6 +2,7 @@
 #include "Shader.hpp"
 #include "Swapchain.hpp"
 #include "TextureCache.hpp"
+#include "Video/Upscale.hpp"
 #include "TexturePixels.hpp"
 #include "Device.hpp"
 #include "Util.hpp"
@@ -25,6 +26,17 @@ namespace wallpaper
 {
 namespace vulkan
 {
+struct TextureEnhancement {
+    VkImageView source {};
+    VkExtent2D content {};
+    int mode {};
+    bool video {};
+    bool enlarge {};
+    bool pending { true };
+    VkResult status { VK_SUCCESS };
+    std::shared_ptr<video::Upscale> result;
+};
+
 VkFormat ToVkType(TextureFormat tf) {
     switch (tf) {
     case TextureFormat::BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
@@ -459,6 +471,7 @@ std::size_t TextureKey::HashValue(const TextureKey& k) {
     utils::hash_combine(seed, k.sample.anisotropic);
     utils::hash_combine(seed, (int)k.sample_count);
     utils::hash_combine(seed, k.allocation_revision);
+    utils::hash_combine(seed, k.upscale_color);
     return seed;
 }
 
@@ -485,6 +498,9 @@ ImageSlotsRef TextureCache::CreateTex(const Image& image) {
             [&image](const auto& upload) { return upload.key == image.key; });
         const VkImageLayout incoming_layout = pending_upload != m_pending_image_uploads.end()
             ? pending_upload->old_layout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        // A compatible re-upload can retain its view while replacing every
+        // pixel. Do not associate the new revision with the previous result.
+        for (auto& slot : cached.images.slots) ForgetUpscale(*slot.view);
         purgePendingUploads(image.key);
         if (compatible && CanReuseTextureSlots(cached.images, image) &&
             QueueImageDataUploads(m_device,
@@ -602,6 +618,8 @@ TextureCache::TextureCache(const Device& device): m_device(device) {}
 TextureCache::~TextureCache() {};
 
 void TextureCache::Clear() {
+    m_static_uploads.clear();
+    m_enhancements.clear();
     m_transparent_pixel.reset();
     m_tex_map.clear();
     m_query_texs.clear();
@@ -617,6 +635,9 @@ bool TextureCache::ReleaseTexture(std::string_view key) {
     const auto        before_count = GetTrackedImageCount();
 
     purgePendingUploads(key_string);
+    if (auto it = m_tex_map.find(key_string); it != m_tex_map.end()) {
+        for (const auto& slot : it->second.images.slots) ForgetUpscale(*slot.view);
+    }
     const auto erased = m_tex_map.erase(key_string);
     if (erased == 0) return false;
 
@@ -696,7 +717,26 @@ std::optional<ImageParameters> TextureCache::Query(const std::string& key,
         }
     }
 
-    auto image = CreateTex(target);
+    // A color chain keeps its logical texel dimensions and independent FBOs.
+    // Allocate the higher raster density only for its two composition slots.
+    // If the expanded image cannot be created, the original allocation is
+    // still a valid 1x sampling target for the layer and its readers.
+    std::optional<VmaImageParameters> image;
+    if (target.upscale_color) {
+        const auto& limits = m_device.limits();
+        const auto max_width = std::min(limits.maxImageDimension2D, limits.maxFramebufferWidth);
+        const auto max_height = std::min(limits.maxImageDimension2D, limits.maxFramebufferHeight);
+        if (static_cast<uint32_t>(target.width) <= max_width / 2 &&
+            static_cast<uint32_t>(target.height) <= max_height / 2) {
+            auto enlarged = target;
+            enlarged.width *= 2;
+            enlarged.height *= 2;
+            image = CreateTex(enlarged);
+        }
+        if (!image) LOG_WARN("Texture upscale target='%s' keeping native raster %dx%d",
+                             key.c_str(), target.width, target.height);
+    }
+    if (!image) image = CreateTex(target);
     if (!image) return std::nullopt;
     auto* query = replace;
     if (!query) {
@@ -712,9 +752,10 @@ std::optional<ImageParameters> TextureCache::Query(const std::string& key,
     if (target.usage != TexUsage::DEPTH) {
         m_pending_render_target_clears.push_back({ key, query->image });
         TraceTextureUpload("queue-clear", key, *query->image, VK_IMAGE_LAYOUT_UNDEFINED);
-        LOG_INFO("TextureCacheInitialClearQueued: key='%s' render-target=%dx%d mip-levels=%u "
+        LOG_INFO("TextureCacheInitialClearQueued: key='%s' render-target=%ux%u mip-levels=%u "
                  "transparent-black=true",
-                 key.c_str(), target.width, target.height, target.mipmap_level);
+                 key.c_str(), query->image->extent.width, query->image->extent.height,
+                 target.mipmap_level);
     }
     TraceRenderTargetAllocation(replace ? "replace" : "create", key, *query->image,
                                 query->generation, persist);
@@ -745,6 +786,99 @@ void TextureCache::purgePendingUploads(std::string_view key) {
     std::erase_if(m_pending_image_uploads, same_key);
 }
 
+std::size_t TextureCache::EnhancementBytes() const {
+    std::size_t total = 0;
+    for (const auto& item : m_enhancements)
+        if (item->result) total += item->result->Bytes();
+    return total;
+}
+
+bool TextureCache::BindUpscale(const std::string& key, ImageParameters& image, int mode,
+                               bool is_video, VkExtent2D content, double draw_width,
+                               double draw_height) {
+    const VkExtent2D size { image.extent.width, image.extent.height };
+    if (!mode || !image.view || draw_width <= 0 || draw_height <= 0) return false;
+    const bool enlarge =
+        video::Upscale::Needed(content.width, content.height, draw_width, draw_height);
+    // A restored static layer may be sampled far below its native size.
+    // Keep its minification filter working even after the source is replaced.
+    const auto levels = !is_video && !enlarge ? image.mipmap_level : 1u;
+    // Layers can share a source at different magnifications. Retain the
+    // decision even for a skipped S/M binding so the frame can report it.
+    // A failed allocation can be retried on the next graph refresh.
+    auto& binding = image.upscale;
+    for (const auto& item : m_enhancements) {
+        if (item->source == image.view && item->video == is_video && item->mode == mode &&
+            item->content.width == content.width && item->content.height == content.height &&
+            item->enlarge == enlarge && item->status == VK_SUCCESS) {
+            binding = item;
+            break;
+        }
+    }
+    if (!binding) {
+        binding = std::make_shared<TextureEnhancement>();
+        binding->source = image.view;
+        binding->content = content;
+        binding->mode = mode;
+        binding->video = is_video;
+        binding->enlarge = enlarge;
+        m_enhancements.push_back(binding);
+        if (enlarge || mode >= video::Upscale::SoftRestore) {
+            binding->result = video::Upscale::Create(*m_device.gpu(), *m_device.handle(),
+                m_device.graphics_queue().family_index, mode, enlarge, size,
+                VK_FORMAT_R8G8B8A8_UNORM, binding->status, { image.view, content, levels });
+            if (!binding->result) {
+                LOG_WARN("Texture upscale key='%s' video=%d source=%ux%u requested=%d active=0 "
+                         "VkResult=%d, keeping original", key.c_str(), is_video, size.width,
+                         size.height, mode, binding->status);
+                return false;
+            }
+        }
+        LOG_INFO("Texture upscale key='%s' video=%d source=%ux%u storage=%ux%u draw=%.0fx%.0f "
+                 "requested=%d active=%d scale=%u bytes=%zu", key.c_str(), is_video,
+                 content.width, content.height, size.width, size.height, draw_width, draw_height,
+                 mode, binding->result ? mode : 0, enlarge ? 2u : 1u,
+                 binding->result ? static_cast<size_t>(binding->result->Bytes()) : 0);
+    }
+    if (!binding->result) return false;
+    image.handle = binding->result->Output();
+    image.view = binding->result->View();
+    image.mipmap_level = levels;
+    return enlarge;
+}
+
+void TextureCache::ForgetUpscale(VkImageView view) {
+    std::erase_if(m_enhancements, [view](const auto& item) { return item->source == view; });
+}
+
+void TextureCache::VideoUploaded(VkImageView view) {
+    for (auto& item : m_enhancements) {
+        if (item->video && item->source == view) item->pending = true;
+    }
+}
+
+FrameUpscaleStatus TextureCache::RecordUpscales(vvk::CommandBuffer& cmd, int video_mode,
+                                                int image_mode) {
+    // The previous fence has retired and all current bindings now exist.
+    // Entries held only by this cache have no remaining readers.
+    std::erase_if(m_enhancements, [](const auto& item) { return item.use_count() == 1; });
+    FrameUpscaleStatus frame { .video = { .mode = video_mode }, .image = { .mode = image_mode } };
+    for (const auto& item : m_enhancements) {
+        auto& state = item->video ? frame.video : frame.image;
+        if (item->mode == state.mode) {
+            if (item->status != VK_SUCCESS) state.error = item->status;
+            else if (!item->result) ++state.skipped;
+            else if (item->enlarge) ++state.upscaled;
+            else ++state.restored;
+        }
+        if (!item->result || !item->pending) continue;
+        item->result->Record(*cmd);
+        if (!item->video) m_static_uploads.push_back(item->result);
+        item->pending = false;
+    }
+    return frame;
+}
+
 void TextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
     if (m_pending_render_target_clears.empty() && m_pending_image_uploads.empty()) return;
 
@@ -770,11 +904,27 @@ void TextureCache::RecordUploads(vvk::CommandBuffer& cmd) {
 }
 
 void TextureCache::RetireCompletedUploads() {
+    // Static colors never need the intermediate feature maps after this
+    // fence. The retained result is sampled directly on subsequent frames.
+    for (auto& result : m_static_uploads) {
+        const bool trace = wallpaper::diagnostics::Options().trace_texture_uploads;
+        const auto bytes = trace ? result->Bytes() : 0;
+        result->ReleaseScratch();
+        if (trace) {
+            const auto retained = result->Bytes();
+            LOG_INFO("TextureUploadTrace: action=retire-image-upscale scale=%u "
+                     "released=%zu retained=%zu",
+                     result->Scale(), static_cast<size_t>(bytes - retained),
+                     static_cast<size_t>(retained));
+        }
+    }
+    m_static_uploads.clear();
     m_inflight_image_uploads.clear();
 }
 
 std::size_t TextureCache::GetTrackedBytes() const {
     std::size_t total = m_transparent_pixel ? ImageAllocationBytes(*m_transparent_pixel) : 0;
+    total += EnhancementBytes();
     for (const auto& [_, texture] : m_tex_map) {
         total += ImageSlotsAllocationBytes(texture.images);
     }
@@ -786,7 +936,9 @@ std::size_t TextureCache::GetTrackedBytes() const {
 }
 
 std::size_t TextureCache::GetTrackedImageCount() const {
-    std::size_t total = m_transparent_pixel ? 1 : 0;
+    std::size_t total = m_transparent_pixel ? 1u : 0u;
+    for (const auto& item : m_enhancements)
+        if (item->result) ++total;
     for (const auto& [_, texture] : m_tex_map) {
         total += texture.images.slots.size();
     }

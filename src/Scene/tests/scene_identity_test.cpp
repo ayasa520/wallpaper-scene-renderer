@@ -3,6 +3,7 @@
 // routing derives from authored parent bindings. These are the invariants the golden-frame
 // acceptance runs rely on; they are plain assert tests in the style of the daemon tests.
 #include "Scene/Scene.h"
+#include "Scene/SceneDestinationTarget.h"
 #include "Scene/SceneImageEffectLayer.h"
 #include "Scene/SceneNode.h"
 #include "Scene/SceneObject.h"
@@ -132,6 +133,68 @@ static void TestEffectBridgeOwnership() {
     assert(watch.expired());
 }
 
+static void TestEffectColorUpscale() {
+    Scene scene;
+    const SceneRenderTarget target {
+        .width = 100, .height = 70, .mapWidth = 100, .mapHeight = 70, .allowReuse = true
+    };
+    const auto make_layer = [&](int id, bool private_output = false) {
+        auto& owner = scene.EnsureSceneObject(id);
+        owner.SetKind(SceneObjectKind::Image);
+        const auto names = ResolveSceneDestinationRenderTargets(scene, id, 0, private_output, target);
+        auto layer = std::make_shared<SceneImageEffectLayer>(
+            owner, 100.0f, 70.0f, names[0], names[1]);
+        layer->SetFinalOutputCapability(private_output ? FinalOutputCapability::PrivateDependency
+                                                      : FinalOutputCapability::SceneAuthoredWriter);
+        layer->AddEffect(std::make_shared<SceneImageEffect>());
+        owner.SetImageEffectLayer(layer);
+        return layer;
+    };
+    auto large = make_layer(1);
+    auto small = make_layer(2);
+    const auto native = small->SourceTarget();
+    assert(large->SourceTarget() == native);
+
+    // Changing raster density must preserve authored texel units and isolate
+    // this layer from a second placement of the same native-size source.
+    large->SetColorUpscale(scene, true);
+    assert(scene.renderGraphTopologyDirty);
+    assert(large->SourceTarget() != native);
+    const auto& enlarged = scene.renderTargets.at(large->SourceTarget());
+    assert(enlarged.RequestsColorUpscale() && enlarged.ResolutionVector() == target.ResolutionVector());
+    assert(small->SourceTarget() == native && !scene.renderTargets.at(native).UsesColorUpscale());
+    large->ResolveColorUpscale(scene, false);
+    assert(!enlarged.UsesColorUpscale());
+    large->ResolveColorUpscale(scene, true);
+    assert(!enlarged.UsesColorUpscale());
+    scene.MarkRenderGraphResourcesDirty();
+    large->SetColorUpscale(scene, true);
+    large->ResolveColorUpscale(scene, true);
+    assert(enlarged.UsesColorUpscale());
+    scene.ClearRenderGraphDirty();
+    large->SetColorUpscale(scene, true);
+    assert(!scene.renderGraphDirty);
+    large->SetColorUpscale(scene, false);
+    assert(scene.renderGraphTopologyDirty && large->SourceTarget() == native);
+
+    // An unfiltered copy into a declared FBO requires its original source extent.
+    large->GetEffect(0)->commands.push_back({ .authored_dst = "feedback" });
+    large->SetColorUpscale(scene, true);
+    assert(large->SourceTarget() == native);
+    large->GetEffect(0)->commands.clear();
+    large->GetEffect(0)->SetLocalVisible(false);
+    large->SetColorUpscale(scene, true);
+    assert(large->UsesDirectDraw() && large->SourceTarget() == native);
+
+    auto publisher = make_layer(3, true);
+    publisher->GetEffect(0)->SetLocalVisible(false);
+    const auto publication = publisher->SourceTarget();
+    publisher->SetColorUpscale(scene, true);
+    assert(publisher->SourceTarget() == publication);
+    assert(scene.renderTargets.at(publication).UsesColorUpscale());
+    assert(!scene.renderTargets.at(publication).allowReuse);
+}
+
 static void TestLayerVisibility() {
     Scene scene;
     scene.SetLayerParentBinding(1, 2, "");
@@ -197,6 +260,7 @@ int main() {
     TestRuntimeResourceLists();
     TestCameraLayerState();
     TestEffectBridgeOwnership();
+    TestEffectColorUpscale();
     TestLayerVisibility();
     TestRenderOrderProxyDerivation();
     std::printf("scene_identity_test: all checks passed\n");
