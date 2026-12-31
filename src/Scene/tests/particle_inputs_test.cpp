@@ -1,7 +1,13 @@
 #include "WPParticleParser.hpp"
+#include "WPShaderValueUpdater.hpp"
 #include "Particle/ParticleSystem.h"
 #include "Scene/Scene.h"
+#include "Scene/SceneCamera.h"
+#include "Scene/SceneNode.h"
+#include "SpecTexs.hpp"
+#include "wpscene/WPParticleObject.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -16,6 +22,78 @@ void check(bool ok, const char* message) {
     if (ok) return;
     std::cerr << message << '\n';
     std::abort();
+}
+
+void test_sprite_facing() {
+    using Render = wpscene::ParticleRender;
+    Render renderer;
+    check(renderer.FromJson({ { "name", "sprite" }, { "flags", 1 } }) &&
+              renderer.orientation == Render::Orientation::Screen && renderer.use_camera_up,
+          "camera roll flag lost");
+    check(renderer.FromJson({ { "name", "sprite" }, { "orientation", "fixed" } }) &&
+              renderer.orientation == Render::Orientation::Fixed && !renderer.use_camera_up,
+          "fixed orientation or default roll changed");
+
+    Scene scene;
+    scene.cameraOrthographic = false;
+    scene.modelPerspectiveCameraName = "view";
+    auto& camera = scene.cameras["view"];
+    camera = std::make_shared<SceneCamera>(1.0f, 0.01f, 100.0f, 60.0f);
+    scene.activeCamera = camera.get();
+    SceneNode node;
+    node.ID() = 1;
+    node.SetCamera("view");
+    scene.SetLayerNode(1, &node);
+    WPShaderValueUpdater updater(&scene);
+    sprite_map_t sprites;
+    using Vec = Eigen::Vector3f;
+    using Basis = Eigen::Matrix3f;
+    constexpr std::array<std::string_view, 3> axes {
+        G_ORIENTATION_RIGHT, G_ORIENTATION_UP, G_ORIENTATION_FORWARD
+    };
+    const auto bind = [&](ParticleFacing facing) {
+        WPShaderValueData data;
+        data.particle_facing = facing;
+        updater.SetNodeData(&node, data);
+        updater.InitUniforms(&node, [&](std::string_view name) {
+            return std::find(axes.begin(), axes.end(), name) != axes.end();
+        });
+    };
+    const auto view = [&](Vec eye, Vec up, bool mirror = false) {
+        updater.PrepareFrame();
+        camera->SetExplicitView(eye.cast<double>(), Eigen::Vector3d::Zero(), up.cast<double>());
+        ShaderUniformOverrides pass;
+        pass.reflection_raster = pass.reflection_pass = mirror;
+        Basis basis = Basis::Zero();
+        updater.UpdateUniforms(&node, sprites, [&](std::string_view name, std::span<const float> v) {
+            auto axis = std::find(axes.begin(), axes.end(), name);
+            if (axis == axes.end()) return;
+            check(v.size() == 3, "wrong sprite basis size");
+            basis.col(axis - axes.begin()) = Eigen::Map<const Vec>(v.data());
+        }, &pass);
+        return basis;
+    };
+    const auto axes_match = [](const Basis& basis, Vec right, Vec up, Vec forward) {
+        return basis.col(0).isApprox(right) && basis.col(1).isApprox(up) &&
+               basis.col(2).isApprox(forward);
+    };
+    const Vec x = Vec::UnitX(), y = Vec::UnitY(), z = Vec::UnitZ();
+    bind(ParticleFacing::EmitterUp);
+    check(axes_match(view(x, y), -z, y, x), "side view collapsed the sprite");
+    check(axes_match(view(y, -z), x, -z, y), "top view lost its camera roll fallback");
+    check(view(z, x).isIdentity(), "camera roll overrode emitter up");
+    bind(ParticleFacing::CameraUp);
+    check(axes_match(view(z, x), -y, x, z), "sprite ignored camera roll");
+    check(view(y + z, y - z, true).col(2).isApprox((z - y).normalized()),
+          "reflected sprite did not face its own camera");
+    node.SetScale({ 2, 1, 3 });
+    const Vec normal = (x + y + z).normalized();
+    const Basis local = view(normal, y);
+    const Basis world = Vec(2, 1, 3).asDiagonal() * local;
+    check(local.isUnitary() && std::abs(normal.dot(world.col(0))) < 1e-5f &&
+              std::abs(normal.dot(world.col(1))) < 1e-5f, "scaled sprite tilted out of view");
+    bind(ParticleFacing::Static);
+    check(view(x, y).isZero(), "fixed authored axes were overwritten");
 }
 
 void test_size_defaults() {
@@ -251,6 +329,7 @@ void test_script_burst() {
 } // namespace
 
 int main() {
+    test_sprite_facing();
     test_size_defaults();
     test_oscillation();
     test_spawn_oscillation();

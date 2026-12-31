@@ -822,6 +822,11 @@ void main() { gl_FragColor = v_Result; }
                                       format == TextureFormat::BC3 ? "FORMAT_DXT5" : "FORMAT_RGBA8888";
                 const auto slots = compile_builtin(vfs, *program, flags);
                 check(slots.size() == 1 && slots.contains(0), "wrong particle texture slots");
+                if (!trail && format == TextureFormat::RGBA8) {
+                    flags["SCENE_ORTHO"] = "1";
+                    check(compile_builtin(vfs, *program, flags) == slots,
+                          "orthographic sprite changed its texture bindings");
+                }
             }
         }
     }

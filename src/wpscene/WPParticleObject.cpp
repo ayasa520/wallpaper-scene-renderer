@@ -90,8 +90,16 @@ bool ParticleRender::FromJson(const nlohmann::json& json) {
         GET_JSON_NAME_VALUE_NOWARN(json, "minlength", minlength);
         GET_JSON_NAME_VALUE_NOWARN(json, "segments", segments);
     }
-    GET_JSON_NAME_VALUE_NOWARN(json, "orientation", orientation);
+    std::string mode;
+    GET_JSON_NAME_VALUE_NOWARN(json, "orientation", mode);
+    orientation = Orientation::Screen;
+    if (mode == "upright") orientation = Orientation::Upright;
+    if (mode == "fixed") orientation = Orientation::Fixed;
     GET_JSON_NAME_VALUE_NOWARN(json, "axis", axis);
+    constexpr uint32_t kUseCameraUp = 1u << 0;
+    uint32_t flags = 0;
+    GET_JSON_NAME_VALUE_NOWARN(json, "flags", flags);
+    use_camera_up = (flags & kUseCameraUp) != 0;
     return true;
 }
 

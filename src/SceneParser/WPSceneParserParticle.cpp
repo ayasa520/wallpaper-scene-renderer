@@ -110,7 +110,7 @@ struct ParticleOrientationBasis {
 // the old screen-space identity basis.
 ParticleOrientationBasis ResolveParticleOrientationBasis(const wpscene::ParticleRender& renderer) {
     ParticleOrientationBasis basis;
-    if (renderer.orientation != "fixed") return basis;
+    if (renderer.orientation != wpscene::ParticleRender::Orientation::Fixed) return basis;
 
     Eigen::Vector3f axis { renderer.axis[0], renderer.axis[1], renderer.axis[2] };
     if (axis.squaredNorm() < 1e-12f) axis = Eigen::Vector3f::UnitY();
@@ -129,10 +129,30 @@ ParticleOrientationBasis ResolveParticleOrientationBasis(const wpscene::Particle
     return basis;
 }
 
-int ResolveParticleOrientationCombo(std::string_view orientation) {
-    if (orientation == "upright") return 1;
-    if (orientation == "fixed") return 2;
-    return 0;
+WPShaderInfo ParticleShaderInfo(const ParseContext& context, const ParticleRendererSpec& spec,
+                                const wpscene::ParticleRender& renderer, WPShaderValueData& data) {
+    const auto basis = ResolveParticleOrientationBasis(renderer);
+    if (spec.kind == ParticleRendererKind::Sprite && !context.scene->cameraOrthographic &&
+        renderer.orientation == wpscene::ParticleRender::Orientation::Screen) {
+        data.particle_facing = renderer.use_camera_up
+            ? ParticleFacing::CameraUp : ParticleFacing::EmitterUp;
+    }
+
+    WPShaderInfo shader;
+    auto& values = shader.baseConstSvs;
+    values = context.global_base_uniforms;
+    values[G_ORIENTATION_UP] = basis.up;
+    values[G_ORIENTATION_RIGHT] = basis.right;
+    values[G_ORIENTATION_FORWARD] = basis.forward;
+    values["g_ViewUp"] = std::array { 0.0f, 1.0f, 0.0f };
+    values["g_ViewRight"] = std::array { 1.0f, 0.0f, 0.0f };
+    values["g_EyePosition"] = std::array {
+        static_cast<float>(context.ortho_w) / 2.0f,
+        static_cast<float>(context.ortho_h) / 2.0f,
+        1000.0f,
+    };
+    shader.combos["ORIENTATION"] = std::to_string(static_cast<int>(renderer.orientation));
+    return shader;
 }
 
 constexpr std::array kParticleRendererSpecs {
@@ -394,23 +414,7 @@ void AttachExtraParticleRenderer(ParseContext& context, wpscene::WPParticleObjec
     WPShaderValueData svData;
     svData.CopyParallaxContractFrom(parent_sv);
 
-    const ParticleOrientationBasis orientation_basis =
-        ResolveParticleOrientationBasis(particle_renderer);
-
-    WPShaderInfo shaderInfo;
-    shaderInfo.baseConstSvs                         = context.global_base_uniforms;
-    shaderInfo.baseConstSvs["g_OrientationUp"]      = orientation_basis.up;
-    shaderInfo.baseConstSvs["g_OrientationRight"]   = orientation_basis.right;
-    shaderInfo.baseConstSvs["g_OrientationForward"] = orientation_basis.forward;
-    shaderInfo.baseConstSvs["g_ViewUp"]             = std::array { 0.0f, 1.0f, 0.0f };
-    shaderInfo.baseConstSvs["g_ViewRight"]          = std::array { 1.0f, 0.0f, 0.0f };
-    shaderInfo.baseConstSvs["g_EyePosition"]        = std::array {
-        static_cast<float>(context.ortho_w) / 2.0f,
-        static_cast<float>(context.ortho_h) / 2.0f,
-        1000.0f,
-    };
-    shaderInfo.combos["ORIENTATION"] =
-        std::to_string(ResolveParticleOrientationCombo(particle_renderer.orientation));
+    auto shaderInfo = ParticleShaderInfo(context, renderer, particle_renderer, svData);
 
     const uint16_t trail_length = render_rope_trail
         ? static_cast<uint16_t>(
@@ -571,8 +575,7 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
     if (! context.scene->cameraOrthographic &&
         ! context.scene->modelPerspectiveCameraName.empty()) {
         // In a 3D scene particles and model geometry share one perspective camera. This keeps the
-        // view-dependent billboard basis and projection synchronized while the authored camera
-        // scripts move the Sonic shot.
+        // billboard basis and projection synchronized as the authored camera moves.
         spNode->SetCamera(context.scene->modelPerspectiveCameraName);
     } else if (particle_obj.flags[wpscene::Particle::FlagEnum::perspective]) {
         spNode->SetCamera("global_perspective");
@@ -585,23 +588,7 @@ void ParseParticleObj(ParseContext& context, wpscene::WPParticleObject& wppartob
         svData.parallaxDepth = { wppartobj.parallaxDepth[0], wppartobj.parallaxDepth[1] };
     }
 
-    const ParticleOrientationBasis orientation_basis =
-        ResolveParticleOrientationBasis(particle_renderer);
-
-    WPShaderInfo shaderInfo;
-    shaderInfo.baseConstSvs                         = context.global_base_uniforms;
-    shaderInfo.baseConstSvs["g_OrientationUp"]      = orientation_basis.up;
-    shaderInfo.baseConstSvs["g_OrientationRight"]   = orientation_basis.right;
-    shaderInfo.baseConstSvs["g_OrientationForward"] = orientation_basis.forward;
-    shaderInfo.baseConstSvs["g_ViewUp"]             = std::array { 0.0f, 1.0f, 0.0f };
-    shaderInfo.baseConstSvs["g_ViewRight"]          = std::array { 1.0f, 0.0f, 0.0f };
-    shaderInfo.baseConstSvs["g_EyePosition"]        = std::array {
-        static_cast<float>(context.ortho_w) / 2.0f,
-        static_cast<float>(context.ortho_h) / 2.0f,
-        1000.0f,
-    };
-    const int orientation_combo = ResolveParticleOrientationCombo(particle_renderer.orientation);
-    shaderInfo.combos["ORIENTATION"] = std::to_string(orientation_combo);
+    auto shaderInfo = ParticleShaderInfo(context, renderer, particle_renderer, svData);
 
     const auto spawn_type              = ParseSpawnType(child_data.type);
     const u32  authored_child_maxcount = static_cast<u32>(std::max<i32>(1, child_data.maxcount));
