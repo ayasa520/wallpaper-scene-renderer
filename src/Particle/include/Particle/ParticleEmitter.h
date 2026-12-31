@@ -83,7 +83,8 @@ inline ParticleEmitRuntime MakeParticleEmitRuntime(const ParticleEmitterTiming& 
 using ParticleEmittOp =
     std::function<void(std::vector<Particle>&, std::vector<ParticleInitOp>&,
                        std::span<const ParticleControlpoint>, uint32_t maxcount, double timepass,
-                       double time, uint64_t& next_spawn_sequence, ParticleEmitRuntime& runtime)>;
+                       double time, uint64_t& next_spawn_sequence, ParticleEmitRuntime& runtime,
+                       u32 requested_count)>;
 
 struct ParticleBoxEmitterArgs {
     std::array<float, 3> directions;

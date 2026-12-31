@@ -508,6 +508,34 @@ void ParticleSubSystem::Emitt() {
     if (m_playback != Playback::Stopped) Step(m_playback == Playback::Playing);
 }
 
+void ParticleSubSystem::EnsureStaticInstance() {
+    if (m_spawn_type != SpawnType::STATIC || !m_instances.empty()) return;
+    m_instances.emplace_back(std::make_unique<ParticleInstance>());
+    ResetInstanceEmitRuntimes(*m_instances.back());
+}
+
+void ParticleSubSystem::RunEmitters(ParticleInstance& instance, double elapsed, u32 requested_count) {
+    auto& runtimes = instance.EmitRuntimes();
+    if (runtimes.size() != m_emiters.size()) ResetInstanceEmitRuntimes(instance);
+    for (size_t i = 0; i < m_emiters.size(); ++i) {
+        m_emiters[i](instance.ParticlesVec(), m_initializers, m_controlpoints, m_maxcount,
+                     elapsed, m_time, m_next_spawn_sequence, runtimes[i], requested_count);
+    }
+}
+
+void ParticleSubSystem::EmitParticles(u32 count) {
+    if (count == 0 || m_emiters.empty() || m_spawn_type != SpawnType::STATIC) return;
+    // Scripts can fire a burst before the first simulation tick, even on a layer
+    // with no automatic emission. Spawn with the same initializers and capacity,
+    // without advancing the clock or consuming a scheduled emitter's credit.
+    UpdateLinkedControlpoints();
+    EnsureStaticInstance();
+    auto& instance = *m_instances.front();
+    RunEmitters(instance, 0.0, count);
+    instance.SetNoLiveParticle(false);
+    if (m_playback == Playback::Stopped) m_playback = Playback::Paused;
+}
+
 void ParticleSubSystem::Step(bool emitting) {
     double frameTime    = m_sys.scene.frameTime;
     double particleTime = frameTime * m_rate;
@@ -525,10 +553,7 @@ void ParticleSubSystem::Step(bool emitting) {
     };
 
     UpdateLinkedControlpoints();
-    if (emitting && m_spawn_type == SpawnType::STATIC && m_instances.empty()) {
-        m_instances.emplace_back(std::make_unique<ParticleInstance>());
-        ResetInstanceEmitRuntimes(*m_instances.back());
-    }
+    if (emitting) EnsureStaticInstance();
 
     // All event instances share this step's child transform. Resolve the inverse only when a
     // parent anchor is actually consumed, then discard it before scripts can change the node.
@@ -581,22 +606,7 @@ void ParticleSubSystem::Step(bool emitting) {
             inst->ParticlesVec().clear();
         }
 
-        if (emitting && ! inst->IsDeath()) {
-            auto& runtimes = inst->EmitRuntimes();
-            if (runtimes.size() != m_emiters.size()) {
-                ResetInstanceEmitRuntimes(*inst);
-            }
-            for (size_t i = 0; i < m_emiters.size(); ++i) {
-                m_emiters[i](inst->ParticlesVec(),
-                             m_initializers,
-                             m_controlpoints,
-                             m_maxcount,
-                             particleTime,
-                             m_time,
-                             m_next_spawn_sequence,
-                             runtimes[i]);
-            }
-        }
+        if (emitting && !inst->IsDeath()) RunEmitters(*inst, particleTime, 0);
 
         // event_death is always death after emitop
         if (m_spawn_type == SpawnType::EVENT_DEATH) inst->SetDeath(true);

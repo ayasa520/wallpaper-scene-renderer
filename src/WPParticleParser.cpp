@@ -1233,6 +1233,6 @@ ParticleEmittOp WPParticleParser::genParticleEmittOp(const wpscene::Emitter& wpe
     timing = {};
     return [](std::vector<Particle>&, std::vector<ParticleInitOp>&,
               std::span<const ParticleControlpoint>, uint32_t, double, double, uint64_t&,
-              ParticleEmitRuntime&) {
+              ParticleEmitRuntime&, u32) {
     };
 }

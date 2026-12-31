@@ -278,6 +278,58 @@ bool ShouldStopAtBoundary(const WPPropertyAnimationDefinition& definition, doubl
     return next_frame < 0.0 || next_frame > frame_count;
 }
 
+void CollectEvents(const WPPropertyAnimationDefinition& definition,
+                   const WPPropertyAnimationState& state, double next_frame,
+                   std::vector<WPPropertyAnimationTrigger>& triggers) {
+    const auto& events = definition.events;
+    const double end = definition.frame_count;
+    if (events.empty() || end <= 0.0 || state.frame == next_frame) return;
+
+    // Test intervals, not rounded frame numbers. A slow render can cross several
+    // markers, and an exact hit belongs to the advancing tick only. On a loop the
+    // end and start markers are distinct, even when they share a playback instant.
+    const auto collect = [&](double from, double to, bool include_start) {
+        const bool forward = to >= from;
+        for (size_t i = 0; i < events.size(); ++i) {
+            const auto index = forward ? i : events.size() - 1 - i;
+            const double frame = events[index].frame;
+            if (frame == from && !include_start) continue;
+            if (frame >= std::min(from, to) && frame <= std::max(from, to))
+                triggers.push_back({ state.animation_id, index });
+        }
+    };
+    const bool forward = next_frame > state.frame;
+    const double boundary = forward ? end : 0.0;
+    const double opposite = forward ? 0.0 : end;
+    if (definition.mode == WPPropertyAnimationMode::Single ||
+        (forward ? next_frame < end : next_frame > 0.0)) {
+        collect(state.frame, std::clamp(next_frame, 0.0, end), state.include_start);
+        return;
+    }
+
+    collect(state.frame, boundary, state.include_start);
+    const double final_frame = NormalizeFrame(definition, next_frame);
+    if (definition.mode == WPPropertyAnimationMode::Loop) {
+        // A reverse step landing on zero already delivered the end marker of
+        // the previous cycle. Starting the following step at zero must not
+        // deliver it again. Coalesce wholly skipped cycles so a large scripted
+        // playback rate cannot enqueue an unbounded number of callbacks.
+        bool include_wrap = forward || state.frame != 0.0 || state.include_start;
+        if (std::abs(next_frame - boundary) >= end) {
+            collect(opposite, boundary, include_wrap);
+            include_wrap = true;
+        }
+        collect(opposite, !forward && final_frame == 0.0 ? end : final_frame, include_wrap);
+    } else {
+        if (std::abs(next_frame - boundary) >= end) {
+            collect(boundary, opposite, false);
+            collect(opposite, final_frame, false);
+        } else {
+            collect(boundary, final_frame, false);
+        }
+    }
+}
+
 } // namespace
 
 bool WPPropertyAnimationDefinition::valid() const noexcept {
@@ -322,6 +374,19 @@ bool ParsePropertyAnimationDefinition(const nlohmann::json&      json,
         // authored animation names instead of only the property that owns the keyframes.
         if (options.contains("name") && options.at("name").is_string()) {
             out_definition.name = options.at("name").get<std::string>();
+        }
+        if (const auto markers = options.find("events"); markers != options.end() && markers->is_array()) {
+            for (const auto& marker : *markers) {
+                const auto name = marker.find("name");
+                const auto frame = marker.find("frame");
+                if (name == marker.end() || !name->is_string() ||
+                    frame == marker.end() || !frame->is_number()) continue;
+                const auto position = frame->get<double>();
+                if (position >= 0.0 && position <= out_definition.frame_count)
+                    out_definition.events.push_back({ position, name->get<std::string>() });
+            }
+            std::stable_sort(out_definition.events.begin(), out_definition.events.end(),
+                             [](const auto& a, const auto& b) { return a.frame < b.frame; });
         }
         if (options.contains("wraploop") && options.at("wraploop").is_boolean()) {
             out_definition.wrap_loop = options.at("wraploop").get<bool>();
@@ -388,16 +453,31 @@ void InitializePropertyAnimationState(const WPPropertyAnimationDefinition& defin
     state.frame   = 0.0;
     state.rate    = 1.0;
     state.playing = !definition.start_paused;
+    state.include_start = true;
+    state.reflected = false;
 }
 
 bool AdvancePropertyAnimationState(const WPPropertyAnimationDefinition& definition,
                                    WPPropertyAnimationState&            state,
-                                   double                               frame_time) {
+                                   double                               frame_time,
+                                   std::vector<WPPropertyAnimationTrigger>* triggers) {
     if (!state.playing || !definition.valid()) return false;
 
-    const double next_frame = state.frame + (frame_time * definition.fps * state.rate);
+    const double delta = frame_time * definition.fps * state.rate;
+    const double next_frame = state.frame + (state.reflected ? -delta : delta);
+    if (!std::isfinite(next_frame) || next_frame == state.frame) return false;
     const bool   reached_boundary = ShouldStopAtBoundary(definition, next_frame);
 
+    if (triggers) CollectEvents(definition, state, next_frame, *triggers);
+    state.include_start = false;
+    if (definition.mode == WPPropertyAnimationMode::Mirror && definition.frame_count > 0.0) {
+        // Keep the direction of the reflected interval across updates. The public
+        // frame value alone cannot distinguish outward travel from the return trip.
+        const double period = definition.frame_count * 2.0;
+        double phase = std::fmod(next_frame, period);
+        if (phase < 0.0) phase += period;
+        if (phase > definition.frame_count) state.reflected = !state.reflected;
+    }
     state.frame = NormalizeFrame(definition, next_frame);
     if (reached_boundary) {
         state.playing = false;

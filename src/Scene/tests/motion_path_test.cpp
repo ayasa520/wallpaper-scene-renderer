@@ -1,0 +1,151 @@
+#include "Scene/SceneMotionPath.h"
+#include "Scene/SceneNode.h"
+#include "SceneParser/WPSceneParserShared.hpp"
+#include "WPPropertyAnimation.hpp"
+#include "WPSceneScriptHost.hpp"
+
+#include <cstdlib>
+#include <iostream>
+#include <nlohmann/json.hpp>
+
+using namespace wallpaper;
+
+namespace
+{
+void check(bool ok, const char* message) {
+    if (ok) return;
+    std::cerr << message << '\n';
+    std::abort();
+}
+
+void TestCurve() {
+    using Mode = SceneMotionPath::Mode;
+    using Point = SceneMotionPath::Point;
+    SceneMotionPath curve({
+        Point { .position = { 0, 0, 0 }, .outgoing = { 0, 4, 0 }, .mode = Mode::Mirrored },
+        Point { .position = { 4, 0, 0 }, .incoming = { 0, 4, 0 }, .mode = Mode::Free },
+    }, false, 1);
+    const Eigen::Affine3d middle(curve.Transform(0.5f, true));
+    check(middle.translation().isApprox(Eigen::Vector3d(2, 3, 0), 1e-5),
+          "cubic did not pass through its midpoint");
+    check(middle.linear().isIdentity(1e-5), "unexpected midpoint heading");
+    check(curve.Transform(3, true).isApprox(curve.Transform(1, true)), "open path did not clamp");
+
+    SceneMotionPath closed({
+        Point { .position = { 0, 0, 0 } }, Point { .position = { 1, 0, 0 } },
+        Point { .position = { 1, 1, 1 } }, Point { .position = { 0, 1, 0 } },
+    }, true, 1);
+    check(closed.Transform(-0.25f, true).isApprox(closed.Transform(0.75f, true)),
+          "negative progress did not wrap");
+    check(closed.Transform(0.4f, true).col(2).isApprox(Eigen::Vector4d::UnitZ()),
+          "height along a path tilted the follower");
+    check(closed.Transform(0.4f, false).topLeftCorner<3, 3>().isIdentity(),
+          "disabled path alignment changed the local basis");
+}
+
+void TestTimelineMarkers() {
+    WPPropertyAnimationDefinition timeline;
+    timeline.channel_count = 1;
+    timeline.channels[0].keyframes.push_back({});
+    timeline.events = { { 0, "start" }, { 2, "first" }, { 7, "second" }, { 10, "end" } };
+    timeline.fps = timeline.frame_count = 10;
+    timeline.mode = WPPropertyAnimationMode::Loop;
+    timeline.start_paused = true;
+    WPPropertyAnimationState state { .animation_id = 13 };
+    InitializePropertyAnimationState(timeline, state);
+    const auto advance = [&](double dt, std::vector<size_t> expected) {
+        std::vector<WPPropertyAnimationTrigger> triggers;
+        AdvancePropertyAnimationState(timeline, state, dt, &triggers);
+        std::vector<size_t> actual;
+        for (const auto& trigger : triggers) {
+            check(trigger.animation_id == 13, "event routed to a different timeline");
+            actual.push_back(trigger.event_index);
+        }
+        check(actual == expected, "unexpected timeline event order or count");
+    };
+    advance(1, {});
+    state.playing = true;
+    advance(0.7, { 0, 1, 2 });
+    advance(0.3, { 3, 0 });
+    advance(0.2, { 1 });
+    state.rate = -1.0;
+    advance(0.2, { 0, 3 });
+    advance(0.3, { 2 });
+    advance(0.1, {});
+    timeline.mode = WPPropertyAnimationMode::Mirror;
+    InitializePropertyAnimationState(timeline, state);
+    state.playing = true;
+    advance(1.2, { 0, 1, 2, 3 });
+    advance(0.2, { 2 });
+    advance(0.8, { 1, 0, 1 });
+    check(state.frame == 2 && !state.reflected, "mirror did not resume forward motion");
+}
+
+void TestPathTimeline() {
+    SceneNode source, follower, child;
+    source.ID() = 1;
+    follower.ID() = 2;
+    child.ID() = 3;
+    source.SetTranslate({ 10, 20, 0 });
+    child.SetTranslate({ 0, 1, 0 });
+    ParseContext context {};
+    context.scene = std::make_shared<Scene>();
+    auto& scene = *context.scene;
+    scene.SetLayerNode(1, &source);
+    scene.SetLayerNode(2, &follower);
+    scene.SetLayerNode(3, &child);
+    scene.SetLayerParentBinding(3, 2, "");
+    WPShaderValueUpdater updater(&scene);
+
+    // A follower can precede its source. The two segments have different lengths
+    // and meet at a right angle, so a midpoint based on segment index would fail.
+    auto config = nlohmann::json::parse(R"json({
+        "objects": [
+            {"id":2, "name":"follower", "pathsource":1, "pathalign":true, "pathfollow":true,
+             "pathprogress":{"value":0, "animation":{
+                "c0":[{"frame":0,"value":0},{"frame":10,"value":1}],
+                "options":{"fps":10,"length":10,"mode":"single","events":[
+                    {"name":"middle","frame":5},{"name":"begin","frame":0},
+                    {"name":"end","frame":10}]}}}},
+            {"id":1, "name":"path", "path":{"points":[
+                {"mode":3,"position":"0 0 0"}, {"mode":3,"position":"3 0 0"},
+                {"mode":3,"position":"3 7 0"}]}}
+        ]
+    })json");
+    config["objects"][0]["pathprogress"]["script"] = R"(
+        export function animationEvent(event, value) {
+            if (event.name === 'begin') thisLayer.origin = new Vec3(1, 0, 0);
+            if (event.name === 'middle') thisLayer.origin = new Vec3(thisLayer.origin.x, 0, 2);
+            if (event.name === 'end') return value * 0.25;
+        }
+    )";
+    RegisterSceneScripts(context, config);
+    check(scene.scriptRegistrations.size() == 1 && scene.propertyAnimationRegistrations.size() == 1,
+          "missing path timeline or script");
+    WPSceneScriptHost host(&scene, 640, 360);
+    check(host.RegisterPropertyAnimation(scene.propertyAnimationRegistrations.front()),
+          "timeline registration failed");
+    check(host.RegisterPropertyScript(scene.scriptRegistrations.front()), "script registration failed");
+    host.Initialize();
+    host.FrameBegin(0.5);
+    const auto position = [&](SceneNode& node) -> Eigen::Vector3d {
+        return updater.ResolveModelTransformForProjection(&node, nullptr, false).block<3, 1>(0, 3);
+    };
+    check(position(follower).isApprox(Eigen::Vector3d(13, 23, 2), 1e-6),
+          "follower lost path distance, heading, or event-driven local offset");
+    check(position(child).isApprox(Eigen::Vector3d(12, 23, 2), 1e-6),
+          "child transform did not inherit the sampled path");
+    check(follower.Translate() == Eigen::Vector3f(1, 0, 2), "path modified the authored transform");
+    host.FrameBegin(0.5);
+    check(scene.FindSceneObject(2)->Path().progress == 0.25f, "terminal event result was ignored");
+    scene.SetLayerParentBinding(1, 2, "");
+    check(position(follower).isApprox(Eigen::Vector3d(1, 0, 2)),
+          "cyclic path binding changed the local transform");
+}
+} // namespace
+
+int main() {
+    TestCurve();
+    TestTimelineMarkers();
+    TestPathTimeline();
+}

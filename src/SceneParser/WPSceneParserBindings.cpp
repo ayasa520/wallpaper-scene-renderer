@@ -8,6 +8,7 @@
 #include "Utils/Logging.h"
 #include "Core/StringHelper.hpp"
 #include "Scene/SceneImageEffectLayer.h"
+#include "Scene/SceneMotionPath.h"
 #include "WPJson.hpp"
 #include "WPDynamicValue.hpp"
 #include "WPPropertyAnimation.hpp"
@@ -651,6 +652,63 @@ void RegisterImageCompositionBindings(ParseContext& context, const nlohmann::jso
         context, object_json, "copybackground", WPDynamicValue::Type::Boolean);
 }
 
+std::shared_ptr<const SceneMotionPath> ParseMotionPath(const nlohmann::json& path) {
+    const auto points = path.find("points");
+    if (points == path.end() || !points->is_array() || points->size() < 2) return {};
+    bool closed = false;
+    int quality = 1;
+    GET_JSON_NAME_VALUE_NOWARN(path, "closed", closed);
+    GET_JSON_NAME_VALUE_NOWARN(path, "quality", quality);
+    std::vector<SceneMotionPath::Point> controls;
+    controls.reserve(points->size());
+    for (const auto& item : *points) {
+        int mode = 0;
+        std::array<float, 3> position {}, incoming {}, outgoing {};
+        if (!GET_JSON_NAME_VALUE_NOWARN(item, "position", position)) return {};
+        GET_JSON_NAME_VALUE_NOWARN(item, "mode", mode);
+        GET_JSON_NAME_VALUE_NOWARN(item, "incoming", incoming);
+        GET_JSON_NAME_VALUE_NOWARN(item, "outgoing", outgoing);
+        if (mode < 0 || mode > 3) return {};
+        auto& point = controls.emplace_back();
+        point.mode = static_cast<SceneMotionPath::Mode>(mode);
+        point.position = Eigen::Vector3f(position.data());
+        point.incoming = Eigen::Vector3f(incoming.data());
+        point.outgoing = Eigen::Vector3f(outgoing.data());
+        if (!point.position.allFinite() || !point.incoming.allFinite() ||
+            !point.outgoing.allFinite()) return {};
+    }
+    return std::make_shared<SceneMotionPath>(std::move(controls), closed, quality);
+}
+
+void RegisterPathBindings(ParseContext& context, const nlohmann::json& json) {
+    // Camera sequence files also use the path key. Only inline control points define
+    // a motion path that other layers can follow.
+    const auto path = json.find("path");
+    const bool defines_path = path != json.end() && path->is_object() && path->contains("points");
+    if (!defines_path && !json.contains("pathsource")) return;
+    int32_t id = 0;
+    if (!GET_JSON_NAME_VALUE_NOWARN(json, "id", id)) return;
+    auto* object = context.scene->FindSceneObject(id);
+    if (!object) return;
+    if (defines_path) {
+        object->SetMotionPath(ParseMotionPath(*path));
+        if (!object->MotionPath()) LOG_ERROR("Invalid motion path on layer %d", id);
+    }
+    auto& binding = object->Path();
+    if (!GET_JSON_NAME_VALUE_NOWARN(json, "pathsource", binding.source_id)) return;
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathprogress", binding.progress);
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathfollow", binding.follow);
+    GET_JSON_NAME_VALUE_NOWARN(json, "pathalign", binding.align);
+    const auto bind = [&](std::string_view name, WPDynamicValue::Type type) {
+        RegisterScenePropertyBinding(context, json, name, type);
+        RegisterScenePropertyAnimationBinding(context, json, name, type);
+        RegisterSceneScriptBinding(context, json, name, type);
+    };
+    bind("pathprogress", WPDynamicValue::Type::Float);
+    bind("pathfollow", WPDynamicValue::Type::Boolean);
+    bind("pathalign", WPDynamicValue::Type::Boolean);
+}
+
 void RegisterModelPerspectiveBindings(ParseContext& context, const nlohmann::json& object_json) {
     if (! object_json.contains("model") || object_json.at("model").is_null()) return;
     RegisterScenePropertyBinding(
@@ -723,6 +781,7 @@ void RegisterSceneScripts(ParseContext& context, const nlohmann::json& json) {
     if (! json.contains("objects") || ! json.at("objects").is_array()) return;
 
     for (const auto& object_json : json.at("objects")) {
+        RegisterPathBindings(context, object_json);
         RegisterImageCompositionBindings(context, object_json);
         RegisterModelPerspectiveBindings(context, object_json);
         RegisterScenePropertyBinding(
@@ -893,6 +952,7 @@ void RegisterSceneScripts(ParseContext& context, const nlohmann::json& json) {
 }
 
 void RegisterSceneScriptsForObject(ParseContext& context, const nlohmann::json& object_json) {
+    RegisterPathBindings(context, object_json);
     RegisterImageCompositionBindings(context, object_json);
     RegisterModelPerspectiveBindings(context, object_json);
     RegisterScenePropertyBinding(context, object_json, "visible", WPDynamicValue::Type::Boolean);

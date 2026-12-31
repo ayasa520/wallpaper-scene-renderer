@@ -34,6 +34,16 @@ struct WPPropertyAnimationChannel {
     std::vector<WPPropertyAnimationKeyframe> keyframes;
 };
 
+struct WPPropertyAnimationEvent {
+    double frame;
+    std::string name;
+};
+
+struct WPPropertyAnimationTrigger {
+    uint32_t animation_id;
+    size_t event_index;
+};
+
 enum class WPPropertyAnimationMode
 {
     Single,
@@ -51,6 +61,7 @@ struct WPPropertyAnimationDefinition {
     bool                                      start_paused { false };
     bool                                      relative { false };
     std::string                               name;
+    std::vector<WPPropertyAnimationEvent>      events;
 
     bool valid() const noexcept;
 };
@@ -60,6 +71,8 @@ struct WPPropertyAnimationState {
     double   frame { 0.0 };
     double   rate { 1.0 };
     bool     playing { false };
+    bool     include_start { true };
+    bool     reflected { false };
 };
 
 bool ParsePropertyAnimationDefinition(const nlohmann::json&      json,
@@ -69,7 +82,8 @@ void InitializePropertyAnimationState(const WPPropertyAnimationDefinition& defin
                                       WPPropertyAnimationState&            state);
 bool AdvancePropertyAnimationState(const WPPropertyAnimationDefinition& definition,
                                    WPPropertyAnimationState&            state,
-                                   double                               frame_time);
+                                   double                               frame_time,
+                                   std::vector<WPPropertyAnimationTrigger>* triggers = nullptr);
 std::optional<WPDynamicValue> EvaluatePropertyAnimation(const WPPropertyAnimationDefinition& definition,
                                                         const WPPropertyAnimationState&      state,
                                                         const WPDynamicValue&                base_value,

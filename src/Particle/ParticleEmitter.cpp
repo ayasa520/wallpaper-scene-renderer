@@ -174,7 +174,8 @@ ParticleEmittOp ParticleBoxEmitterArgs::MakeEmittOp(ParticleBoxEmitterArgs a) {
                          double                       timepass,
                          double                       time,
                          uint64_t&                    next_spawn_sequence,
-                         ParticleEmitRuntime&         runtime) mutable {
+                         ParticleEmitRuntime&         runtime,
+                         u32                          requested_count) mutable {
         auto GenBox = [&]() {
             Eigen::Vector3d pos;
             for (int32_t i = 0; i < 3; i++)
@@ -193,7 +194,8 @@ ParticleEmittOp ParticleBoxEmitterArgs::MakeEmittOp(ParticleBoxEmitterArgs a) {
             return p;
         };
         if (! HasParticleCapacity(ps, maxcount)) return;
-        const u32 emission_count = ResolveEmitNum(runtime, a.timing, timepass);
+        const u32 emission_count = requested_count ? requested_count :
+            ResolveEmitNum(runtime, a.timing, timepass);
         EmitParticles(ps, emission_count, maxcount, next_spawn_sequence, [&]() {
             ParticleInitInfo init_info;
             init_info.duration      = a.timing.emit_speed > 0.0f ? 1.0 / a.timing.emit_speed : 0.0;
@@ -215,7 +217,8 @@ ParticleEmittOp ParticleSphereEmitterArgs::MakeEmittOp(ParticleSphereEmitterArgs
                          double                       timepass,
                          double                       time,
                          uint64_t&                    next_spawn_sequence,
-                         ParticleEmitRuntime&         runtime) mutable {
+                         ParticleEmitRuntime&         runtime,
+                         u32                          requested_count) mutable {
         auto GenSphere = [&]() {
             auto   p = Particle();
             double r = algorism::lerp(
@@ -239,7 +242,8 @@ ParticleEmittOp ParticleSphereEmitterArgs::MakeEmittOp(ParticleSphereEmitterArgs
             return p;
         };
         if (! HasParticleCapacity(ps, maxcount)) return;
-        const u32 emission_count = ResolveEmitNum(runtime, a.timing, timepass);
+        const u32 emission_count = requested_count ? requested_count :
+            ResolveEmitNum(runtime, a.timing, timepass);
         EmitParticles(ps, emission_count, maxcount, next_spawn_sequence, [&]() {
             ParticleInitInfo init_info;
             init_info.duration      = a.timing.emit_speed > 0.0f ? 1.0 / a.timing.emit_speed : 0.0;

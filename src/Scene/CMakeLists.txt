@@ -12,6 +12,7 @@ SceneImageEffectLayer.cpp
 SceneImageSource.cpp
 SceneIndexArray.cpp
 SceneModelData.cpp
+SceneMotionPath.cpp
 SceneNode.cpp
 SceneResidency.cpp
 SceneTransform.cpp
@@ -54,6 +55,10 @@ if(BUILD_TESTING)
   add_executable(model_animation_test tests/model_animation_test.cpp)
   target_link_libraries(model_animation_test PRIVATE wescene-renderer wpFs)
   add_test(NAME model_animation COMMAND model_animation_test)
+
+  add_executable(motion_path_test tests/motion_path_test.cpp)
+  target_link_libraries(motion_path_test PRIVATE wescene-renderer wpScene wpFs wpParticle)
+  add_test(NAME motion_path COMMAND motion_path_test)
 
   add_executable(shader_compat_test tests/shader_compat_test.cpp)
   target_link_libraries(shader_compat_test PRIVATE wescene-renderer ${LIB_NAME} wescene-renderer wpFs wpVulkan wpParticle)

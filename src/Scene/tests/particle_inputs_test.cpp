@@ -136,7 +136,8 @@ void test_script_playback() {
         let modifiers;
         export function init() {
             const image = thisScene.getLayer('background');
-            if ('instance' in image || image.getParticleSystem || image.play || image.stop) return;
+            if ('instance' in image || image.getParticleSystem || image.emitParticles ||
+                image.play || image.stop) return;
             modifiers = thisLayer.getParticleSystem();
             modifiers.rate = thisLayer.instance.rate * 2;
             thisScene.getLayer('mist').stop();
@@ -180,6 +181,57 @@ void test_script_playback() {
     host.FrameBegin(scene.frameTime);
     check(system.Rate() == 0.5, "fractional speed was truncated to the option's default type");
 }
+
+void test_script_burst() {
+    Scene scene;
+    SceneNode node, parent, sibling;
+    parent.ID() = 2;
+    sibling.ID() = 3;
+    node.ID() = 1;
+    scene.SetLayerNode(2, &parent);
+    scene.SetLayerNode(3, &sibling);
+    scene.SetLayerNode(1, &node);
+    scene.SetLayerParentBinding(3, 2, "");
+    scene.SetLayerParentBinding(1, 2, "");
+    scene.layerOrder = { 2, 3, 1 };
+    scene.EnsureSceneObject(1).SetKind(SceneObjectKind::Particle);
+    ParticleSubSystem system(*scene.paritileSys, 8, 1.0, 1, 1.0,
+                             ParticleSubSystem::SpawnType::STATIC, {});
+    scene.AddLayerRuntimeParticleSubsystem(1, &system);
+    wpscene::Emitter emitter;
+    emitter.name = "sphererandom";
+    emitter.rate = 0;
+    ParticleEmitterTiming timing;
+    auto emit = WPParticleParser::genParticleEmittOp(emitter, {}, timing);
+    system.AddEmitter(std::move(emit), timing);
+    int spawned = 0;
+    system.AddInitializer([&](Particle&, const ParticleInitInfo&) { ++spawned; });
+
+    WPSceneScriptHost host(&scene, 640, 360);
+    WPSceneScriptRegistration script;
+    script.object_id = 1;
+    script.property_name = "alpha";
+    script.value_type = WPDynamicValue::Type::Float;
+    script.setting.value = WPDynamicValue(1.0f);
+    script.setting.script = R"(
+        export function init() {
+            const children = thisLayer.getParent().getChildren();
+            if (children.length !== 2 || children[0].emitParticles) return;
+            children[1].emitParticles(-1);
+            children[1].emitParticles(0);
+            thisLayer.emitParticles();
+            children[1].emitParticles(3);
+        }
+    )";
+    check(host.RegisterPropertyScript(std::move(script)), "burst script registration failed");
+    host.Initialize();
+    check(spawned == 5, "unexpected burst count before the first simulation step");
+    scene.frameTime = 0.01;
+    system.Emitt();
+    check(spawned == 5, "manual burst repeated during normal emission");
+    system.EmitParticles(10);
+    check(spawned == 8, "manual burst did not respect particle capacity");
+}
 } // namespace
 
 int main() {
@@ -187,4 +239,5 @@ int main() {
     test_spawn_oscillation();
     test_attraction();
     test_script_playback();
+    test_script_burst();
 }

@@ -20,6 +20,7 @@ class SceneImageEffectLayer;
 class SceneImageSource;
 class SceneLight;
 class SceneModelData;
+class SceneMotionPath;
 class ParticleSubSystem;
 struct TextLayerRuntimeState;
 
@@ -110,6 +111,17 @@ public:
     // of a drawing handle. Registration adopts the canonical handle's existing record without a
     // transform copy; scripts and attachment/layout writers subsequently share this single state.
     const std::shared_ptr<SceneTransform>& RuntimeTransform() const { return m_runtime_transform; }
+    struct PathBinding {
+        int32_t source_id { 0 };
+        float   progress { 0 };
+        bool    follow { false };
+        bool    align { false };
+    };
+    const SceneMotionPath* MotionPath() const { return m_motion_path.get(); }
+    void SetMotionPath(std::shared_ptr<const SceneMotionPath> path) { m_motion_path = std::move(path); }
+    PathBinding&       Path() { return m_path; }
+    const PathBinding& Path() const { return m_path; }
+
     void SetAuthoredTransform(const std::array<float, 3>& origin, const std::array<float, 3>& scale,
                               const std::array<float, 3>& angles) {
         m_origin = origin;
@@ -311,6 +323,8 @@ private:
     std::array<float, 3> m_scale { 1.0f, 1.0f, 1.0f };
     std::array<float, 3> m_angles { 0.0f, 0.0f, 0.0f };
     std::shared_ptr<SceneTransform> m_runtime_transform;
+    std::shared_ptr<const SceneMotionPath> m_motion_path;
+    PathBinding m_path;
 
     bool        m_local_visible { true };
     int32_t     m_parent_id { 0 };

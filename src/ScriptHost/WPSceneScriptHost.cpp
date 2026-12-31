@@ -240,6 +240,9 @@ std::string DescribeScriptInstance(const WPSceneScriptHost::Opaque* opaque, uint
 std::string NormalizeLocaleToWallpaperLanguage(std::string locale_name);
 
 LayerValueHint LayerValueType(std::string_view property_name) {
+    if (property_name == "pathprogress") return { WPDynamicValue::Type::Float, true };
+    if (property_name == "pathfollow" || property_name == "pathalign")
+        return { WPDynamicValue::Type::Boolean, true };
     if (property_name == "visible") return { WPDynamicValue::Type::Boolean, true };
     if (property_name == "perspective") return { WPDynamicValue::Type::Boolean, true };
     if (property_name == "origin") return { WPDynamicValue::Type::Float3, true };
@@ -1029,6 +1032,8 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "          if (!particleInstance) particleInstance = createParticleInstance(nodeId);\n"
         << "          return prop === 'instance' ? particleInstance : () => particleInstance;\n"
         << "        }\n"
+        << "        if (prop === 'emitParticles') return __native.hasLayerMember(nodeId, prop)\n"
+        << "          ? (count = 1) => __native.layerCall(nodeId, prop, count) : undefined;\n"
         << "        if (prop === 'getTextureAnimation') return (slot = 0) => "
            "createTextureAnimation(slot, nodeId);\n"
         << "        if (prop === 'getVideoTexture') return () => createVideoTexture(nodeId);\n"
@@ -1347,6 +1352,7 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "      for (const key of Object.keys(values)) __setOption(key, values[key]);\n"
         << "    },\n"
         << "    init: typeof init === 'function' ? init : undefined,\n"
+        << "    animationEvent: typeof animationEvent === 'function' ? animationEvent : undefined,\n"
         << "    update: (__exportedUpdate || __sceneUpdateCallbacks.length > 0) ? __dispatchUpdate "
            ": undefined,\n"
         << "    applyUserProperties: typeof applyUserProperties === 'function' ? "
@@ -4718,6 +4724,9 @@ std::optional<WPDynamicValue> ReadLayerPropertyValue(const WPSceneScriptHost::Op
 
     if (property_name == "name") return WPDynamicValue(object->Name());
     if (property_name == "visible") return WPDynamicValue(object->LocalVisible());
+    if (property_name == "pathprogress") return WPDynamicValue(object->Path().progress);
+    if (property_name == "pathfollow") return WPDynamicValue(object->Path().follow);
+    if (property_name == "pathalign") return WPDynamicValue(object->Path().align);
     if (property_name == "perspective" && object->Kind() == SceneObjectKind::Model) {
         return WPDynamicValue(object->ModelPerspective());
     }
@@ -4859,6 +4868,10 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
     auto* object = opaque->scene->FindSceneObject(layer_id);
     if (object == nullptr || object->RuntimeTransform() == nullptr) return false;
     auto* node = object->LayerNode();
+
+    if (property_name == "pathprogress") return value.tryGet(&object->Path().progress);
+    if (property_name == "pathfollow") return value.tryGet(&object->Path().follow);
+    if (property_name == "pathalign") return value.tryGet(&object->Path().align);
 
     if (property_name == "perspective" && object->Kind() == SceneObjectKind::Model) {
         bool perspective = false;
@@ -6729,6 +6742,7 @@ JSValue NativeHasLayerMember(JSContext* context, JSValueConst, int argc, JSValue
 
     if (opaque != nullptr) {
         if ((member_name == "instance" || member_name == "getParticleSystem" ||
+             member_name == "emitParticles" ||
              IsPlaybackMethod(member_name)) && opaque->scene != nullptr &&
             !opaque->scene->GetLayerRuntimeParticleSubsystems(node_id).empty()) {
             return JS_TRUE;
@@ -6790,7 +6804,11 @@ JSValue NativeGetLayerChildren(JSContext* context, JSValueConst, int argc, JSVal
     if (node == nullptr || opaque->scene == nullptr) return array;
 
     uint32_t index = 0;
-    for (const auto layer_id : opaque->scene->GetLayerChildren(node_id)) {
+    // Scripts address sibling roles by index. Match scene enumeration even when
+    // the underlying object registry is rehashed or drawing uses proxy nodes.
+    for (const auto layer_id : opaque->scene->layerOrder) {
+        const auto* child = opaque->scene->FindSceneObject(layer_id);
+        if (!child || child->ParentId() != node_id) continue;
         JS_SetPropertyUint32(context, array, index++, JS_NewInt32(context, layer_id));
     }
     return array;
@@ -7177,6 +7195,7 @@ JSValue NativePropertyAnimationCall(JSContext* context, JSValueConst, int argc,
         if (animation->registration.animation->mode == WPPropertyAnimationMode::Single &&
             animation->state.frame >= frame_count) {
             animation->state.frame = 0.0;
+            animation->state.include_start = true;
             ApplyPropertyAnimationInstance(opaque, *animation);
         }
         animation->state.playing = true;
@@ -7185,6 +7204,8 @@ JSValue NativePropertyAnimationCall(JSContext* context, JSValueConst, int argc,
     if (command == "stop") {
         animation->state.playing = false;
         animation->state.frame   = 0.0;
+        animation->state.include_start = true;
+        animation->state.reflected = false;
         ApplyPropertyAnimationInstance(opaque, *animation);
         return JS_UNDEFINED;
     }
@@ -7201,8 +7222,10 @@ JSValue NativePropertyAnimationCall(JSContext* context, JSValueConst, int argc,
     if (command == "setFrame") {
         if (argc < 3) return JS_UNDEFINED;
         double frame = 0.0;
-        if (JS_ToFloat64(context, &frame, argv[2]) == 0) {
+        if (JS_ToFloat64(context, &frame, argv[2]) == 0 && std::isfinite(frame)) {
             animation->state.frame = std::clamp(frame, 0.0, frame_count);
+            animation->state.include_start = false;
+            animation->state.reflected = false;
             ApplyPropertyAnimationInstance(opaque, *animation);
         }
         return JS_UNDEFINED;
@@ -7272,6 +7295,16 @@ JSValue NativeLayerCall(JSContext* context, JSValueConst, int argc, JSValueConst
             context,
             RebindLayerParent(
                 opaque, node, new_parent, std::move(attachment_binding), adjust_transforms));
+    }
+
+    if (opaque->scene != nullptr && command == "emitParticles") {
+        int32_t count = 0;
+        if (argc > 2 && JS_ToInt32(context, &count, argv[2]) != 0) return JS_EXCEPTION;
+        if (count < 0) return JS_UNDEFINED;
+        ApplyParticleSubsystemValue(*opaque->scene, layer_id, [count](ParticleSubSystem& subsystem) {
+            subsystem.EmitParticles(count == 0 ? 1u : static_cast<uint32_t>(count));
+        });
+        return JS_UNDEFINED;
     }
 
     if (opaque->scene != nullptr && IsPlaybackMethod(command)) {
@@ -8543,15 +8576,67 @@ bool ApplyPropertyAnimationInstance(WPSceneScriptHost::Opaque* opaque,
     return ApplyRegistrationValue(opaque, animation.registration, *raw_value);
 }
 
+void DispatchAnimationEvent(WPSceneScriptHost::Opaque* opaque,
+                            const WPPropertyAnimationTrigger& trigger) {
+    const auto* animation = FindPropertyAnimation(opaque, trigger.animation_id);
+    if (!animation) return;
+    const auto& registration = animation->registration;
+    const auto& marker = registration.animation->events[trigger.event_index];
+    auto* context = opaque->runtime.context;
+    for (const auto& entry : opaque->instances) {
+        auto& instance = *entry;
+        if (!instance.initialized || instance.registration.property_name != registration.property_name ||
+            !SameRegistrationTarget(instance.registration, registration)) continue;
+        JSValue callback = JS_GetPropertyStr(context, instance.exports, "animationEvent");
+        if (!JS_IsFunction(context, callback)) {
+            JS_FreeValue(context, callback);
+            return;
+        }
+        const auto instance_id = instance.instance_id;
+        const auto current = ReadRegistrationValue(opaque, registration).value_or(instance.current_value);
+        const auto value = ToScriptFacingRegistrationValue(registration, current).toScriptValue();
+        JSValue event = JS_NewObject(context);
+        JS_SetPropertyStr(context, event, "name",
+                          JS_NewStringLen(context, marker.name.data(), marker.name.size()));
+        JS_SetPropertyStr(context, event, "frame", JS_NewFloat64(context, marker.frame));
+        JSValue args[] { event, value ? ScriptValueToJS(context, *value) : JS_UNDEFINED };
+        const auto previous = opaque->current_running_instance;
+        opaque->current_running_instance = instance_id;
+        JSValue result = JS_Call(context, callback, JS_UNDEFINED, 2, args);
+        opaque->current_running_instance = previous;
+        JS_FreeValue(context, args[0]);
+        JS_FreeValue(context, args[1]);
+        JS_FreeValue(context, callback);
+
+        // The event may remove its own layer or create new timelines. Resolve the
+        // instance again before writing a callback result into the live property.
+        if (JS_IsException(result)) {
+            LogQuickJSException(context, "animationEvent");
+        } else if (auto* live = FindInstance(opaque, instance_id); live && !JS_IsUndefined(result)) {
+            if (const auto updated = ReadRegistrationResult(
+                    context, live->registration, result, current.type())) {
+                const auto runtime = FromScriptFacingRegistrationValue(live->registration, *updated);
+                ApplyRegistrationValue(opaque, live->registration, runtime);
+            }
+        }
+        JS_FreeValue(context, result);
+        return;
+    }
+}
+
 void UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time) {
     if (opaque == nullptr) return;
 
+    std::vector<WPPropertyAnimationTrigger> triggers;
     for (auto& animation : opaque->property_animations) {
         if (animation.registration.animation == nullptr) continue;
         AdvancePropertyAnimationState(
-            *animation.registration.animation, animation.state, frame_time);
+            *animation.registration.animation, animation.state, frame_time, &triggers);
         ApplyPropertyAnimationInstance(opaque, animation);
     }
+    // Finish advancing all clocks before allowing callbacks to seek, pause or
+    // destroy them. A callback that starts another timeline takes effect next tick.
+    for (const auto& trigger : triggers) DispatchAnimationEvent(opaque, trigger);
 }
 
 CursorPositionState ComputeCursorPositionState(const WPSceneScriptHost::Opaque* opaque) {
