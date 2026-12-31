@@ -796,6 +796,7 @@ void Scene::DestroySceneObject(int32_t layer_id) {
 
     // Parent notifications may immediately acquire this owner's former destination name.
     // Release its slots before hierarchy cleanup so that allocation observes the new lifetime.
+    if (m_layer_destination_targets.contains(layer_id)) MarkRenderGraphTopologyDirty();
     ReleaseLayerDestinationTargets(layer_id);
 
     // Deletion ends one authored owner's lifetime. Its direct children become roots with their

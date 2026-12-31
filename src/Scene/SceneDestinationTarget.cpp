@@ -226,7 +226,9 @@ void Scene::ReleaseLayerDestinationTargets(int32_t layer_id) {
         // removes this retired descriptor before interning, even within this callback batch.
         renderTargets.at(name).destination_released = true;
         pendingRenderTargetRetirementKeys.insert(name);
-        MarkRenderGraphTopologyDirty();
+        // Ending the allocation lifetime invalidates its writers and samplers.
+        // The owner knows whether reselecting the slots also changes pass bindings.
+        MarkRenderTargetResourcesDirty(name);
         LOG_INFO("SceneDestinationRelease: layer=%d target='%s' references=%zu",
                  layer_id, name.c_str(), remaining);
     }

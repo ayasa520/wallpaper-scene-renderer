@@ -1468,6 +1468,10 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
     m_pass_loaded = false;
 
     if (refresh_resources_only && !m_passes.empty()) {
+        // A private text image can be replaced under the same name while its
+        // passes remain compiled. Retire the previous generation after draining
+        // the frame and before a writer or sampler queries the replacement.
+        if (!scene.pendingRenderTargetRetirementKeys.empty()) releasePendingSceneResources(scene);
         setRenderTargetSize(scene);
 
         const auto dirty_render_targets = scene.dirtyRenderTargetKeys;

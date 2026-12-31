@@ -2203,7 +2203,14 @@ bool UpdateTextLayerBridgeBackingInternal(Scene& scene,
         scene, { static_cast<float>(next_backing_extent[0]),
                  static_cast<float>(next_backing_extent[1]) });
     const bool destination_changed = extent_changed || previous_names != next_names;
-    if (destination_changed) scene.MarkRenderGraphTopologyDirty();
+    // A private text source with no effect steps writes and publishes slot zero.
+    // Its unused scratch slot is named by extent, so it can change on each clock
+    // tick without changing a single pass input or output. Still retire both old
+    // allocations and refresh every reader of the new private image.
+    const bool stable_private_source = render_contract.uses_private_dependency_bridge &&
+        !render_contract.uses_shader_color_blend_bridge && effect_layer.EffectCount() == 0 &&
+        previous_names[0] == next_names[0];
+    if (destination_changed && !stable_private_source) scene.MarkRenderGraphTopologyDirty();
     LOG_INFO("SceneTextDestinationIntern: layer=%d name='%s' destination='%s' partner='%s' "
                  "previous-target='%s' previous=[%u %u] extent=[%u %u] parent=%d setup=%s",
                  layer_id,

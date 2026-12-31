@@ -7,6 +7,7 @@
 #include "Scene/SceneImageEffectLayer.h"
 #include "Scene/SceneNode.h"
 #include "Scene/SceneObject.h"
+#include "WPTextLayer.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -195,6 +196,42 @@ static void TestEffectColorUpscale() {
     assert(!scene.renderTargets.at(publication).allowReuse);
 }
 
+static void TestPrivateTextResize() {
+    Scene scene;
+    auto& owner = scene.EnsureSceneObject(11);
+    owner.SetKind(SceneObjectKind::Text);
+    const SceneRenderTarget target { .width = 100, .height = 50, .mapWidth = 100, .mapHeight = 50 };
+    const auto names = ResolveSceneDestinationRenderTargets(scene, 11, 0, true, target);
+    auto layer = std::make_shared<SceneImageEffectLayer>(owner, 100, 50, names[0], names[1]);
+    layer->SetFinalOutputCapability(FinalOutputCapability::PrivateDependency);
+    owner.SetImageEffectLayer(layer);
+    auto text = std::make_shared<SceneTextPrimitive>();
+    text->bridge.pingpong_a = names[0];
+    text->bridge.pingpong_b = names[1];
+    text->bridge.bridge_backing_extent = { 100, 50 };
+    text->layout.logical_size = { 102, 50 };
+    scene.SetTextLayerState(11, { .primitive = text,
+                                  .render_contract = { .uses_private_dependency_bridge = true } });
+    scene.ClearRenderGraphDirty();
+    UpdateAllTextLayerBridgeBackings(scene);
+    assert(scene.renderGraphResourcesDirty && !scene.renderGraphTopologyDirty);
+    assert(!scene.renderGraphAllResourcesDirty && scene.dirtyRenderTargetKeys.contains(names[0]));
+    assert(text->bridge.pingpong_a == names[0] && text->bridge.pingpong_b != names[1]);
+    assert(scene.renderTargets.at(names[0]).width == 102);
+    assert(scene.pendingRenderTargetReleaseKeys.contains(names[0]));
+    assert(scene.pendingRenderTargetRetirementKeys.contains(names[1]));
+
+    // Once an effect can address the second slot, its new name must reach the graph.
+    layer->AddEffect(std::make_shared<SceneImageEffect>());
+    scene.ClearRenderGraphDirty();
+    text->layout.logical_size[0] = 104;
+    UpdateAllTextLayerBridgeBackings(scene);
+    assert(scene.renderGraphTopologyDirty);
+    scene.ClearRenderGraphDirty();
+    scene.DestroySceneObject(11);
+    assert(scene.renderGraphTopologyDirty);
+}
+
 static void TestLayerVisibility() {
     Scene scene;
     scene.SetLayerParentBinding(1, 2, "");
@@ -260,6 +297,7 @@ int main() {
     TestRuntimeResourceLists();
     TestCameraLayerState();
     TestEffectBridgeOwnership();
+    TestPrivateTextResize();
     TestEffectColorUpscale();
     TestLayerVisibility();
     TestRenderOrderProxyDerivation();

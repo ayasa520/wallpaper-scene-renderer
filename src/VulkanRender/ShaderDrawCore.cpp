@@ -929,7 +929,7 @@ void BindImageColor(wallpaper::Scene& scene, const Device& device, const ShaderD
 }
 
 bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& device,
-                                     ShaderDrawData& desc) {
+                                     ShaderDrawData& desc, bool selective = false) {
     desc.vk_textures.resize(desc.vk_tex_binding.size());
     desc.input_barriers.clear();
     desc.input_stages = 0;
@@ -947,9 +947,17 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
             // Some authored blur chains use plain names like `blur_start_2_<addr>`, so relying only
             // on the `_rt_` prefix would send valid runtime targets through the material-file
             // parser.
-            auto& rt  = render_target_it->second;
-            auto  opt = device.tex_cache().Query(
-                tex_name, wallpaper::vulkan::ToTexKey(rt), ! rt.allowReuse);
+            auto& rt = render_target_it->second;
+            // A final reader releases the transient lookup name, while the
+            // compiled pass keeps its original allocation. Looking the name up
+            // again in isolation could bind the other side of a ping-pong chain.
+            // Keep unrelated bindings and rebuild barriers from the actual images.
+            const auto& previous = desc.vk_textures[i];
+            const bool keep = selective && !scene.dirtyRenderTargetKeys.contains(tex_name) &&
+                !previous.slots.empty() && previous.getActive().allocation_owner;
+            auto opt = keep ? std::optional { previous.getActive() }
+                            : device.tex_cache().Query(
+                                  tex_name, wallpaper::vulkan::ToTexKey(rt), !rt.allowReuse);
             if (! opt.has_value()) {
                 LOG_ERROR("CustomShaderPassRefresh: query input failed node='%s' output='%s' "
                           "slot=%zu texture='%s'",
@@ -1068,6 +1076,8 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
         return false;
     }
     auto& rt = output_it->second;
+    if (selective && !scene.dirtyRenderTargetKeys.contains(tex_name) &&
+        desc.vk_output.allocation_owner) return true;
     desc.sample_count      = VK_SAMPLE_COUNT_1_BIT;
     desc.resolve_msaa      = false;
     desc.vk_resolve        = {};
@@ -1858,7 +1868,10 @@ bool ShaderDrawCore::refreshResources(Scene& scene, const Device& device,
         // and the next submit waits on the frame fence forever.
         dropOutputFramebuffers();
     }
-    if (! RefreshCustomShaderPassTextures(scene, device, m_desc)) {
+    const bool selective = !scene.renderGraphTopologyDirty && !scene.renderGraphAllResourcesDirty &&
+        !scene.dirtyRenderTargetKeys.empty() && !output_extent_changed &&
+        intended_samples == static_cast<int>(previous_samples);
+    if (! RefreshCustomShaderPassTextures(scene, device, m_desc, selective)) {
         LOG_ERROR("CustomShaderPassRefresh: texture refresh failed node='%s' output='%s'",
                   m_desc.draw.Valid() ? m_desc.draw.Name().c_str() : "<null>",
                   m_desc.output.c_str());
