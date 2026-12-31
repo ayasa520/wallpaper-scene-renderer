@@ -57,6 +57,9 @@ public:
 
     // all render pass
     std::vector<NodeID>                topologicalOrder() const;
+    // Returns an empty override when the ordinary schedule also works without history.
+    std::vector<NodeID> initialOrder(std::span<const NodeID> nodes,
+                                     const std::function<bool(const TexNode&)>& can_seed) const;
     std::vector<std::vector<TexNode*>> getLastReadTexs(std::span<const NodeID>) const;
 
     void ToGraphviz(std::string_view path) const { m_dg.ToGraphviz(path); };
@@ -88,6 +91,7 @@ private:
     friend class RenderGraphBuilder;
     DependencyGraph m_dg;
     StringMap<TexNode*> m_key_texnode;
+    std::vector<NodeID> m_ordered_passes;
     std::vector<std::function<void()>> m_frame_submitted_callbacks;
 };
 

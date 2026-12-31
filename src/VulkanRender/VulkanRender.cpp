@@ -147,6 +147,9 @@ struct VulkanRender::Impl {
     void DestroyRenderingResource(RenderingResources&);
 
     void clearLastRenderGraph(bool clear_scene_caches);
+    void forgetCompiledPasses();
+    void finishSubmission();
+    void prepareInitialPasses(const Scene&, const rg::RenderGraph&, std::span<const rg::NodeID>);
     void releasePendingSceneResources(Scene&);
     void compileRenderGraph(Scene&, rg::RenderGraph&, bool refresh_resources_only);
     void warmupRenderGraphPipelines(Scene&, rg::RenderGraph&);
@@ -198,7 +201,11 @@ struct VulkanRender::Impl {
     OffscreenFrameReleaseCallback      m_offscreen_frame_release_cb;
     OffscreenFrameReadyCallback        m_offscreen_frame_ready_cb;
 
+    const auto& recordingPasses() const {
+        return m_initial_passes.empty() ? m_passes : m_initial_passes;
+    }
     std::vector<VulkanPass*> m_passes;
+    std::vector<VulkanPass*> m_initial_passes;
     std::vector<std::shared_ptr<rg::Pass>> m_compiled_pass_refs;
     std::vector<std::function<void()>> m_frame_submitted_callbacks;
 
@@ -469,9 +476,7 @@ void VulkanRender::Impl::abandonDeviceOwnedResourcesAfterFault() {
 
     m_render_cmd.abandon();
     m_cmds.abandon();
-    m_compiled_pass_refs.clear();
-    m_passes.clear();
-    m_frame_submitted_callbacks.clear();
+    forgetCompiledPasses();
     (void)m_finpass.release();
     (void)m_vertex_buf.release();
     (void)m_dyn_buf.release();
@@ -498,9 +503,7 @@ void VulkanRender::Impl::destroy() {
         for (auto& p : m_passes) {
             p->destory(*m_device, m_rendering_resources);
         }
-        m_compiled_pass_refs.clear();
-        m_passes.clear();
-        m_frame_submitted_callbacks.clear();
+        forgetCompiledPasses();
         if (m_rendering_resources.pipeline_cache) {
             m_rendering_resources.pipeline_cache->clear();
         }
@@ -754,7 +757,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
     m_device->tex_cache().RecordUploads(rr.command);
     m_device->video_tex_cache().RecordUploads(rr.command);
     m_device->tex_cache().RecordUpscales(rr.command, 0, 0);
-    for (auto* p : m_passes) {
+    for (auto* p : recordingPasses()) {
         if (p->prepared()) {
             p->execute(*m_device, rr);
         }
@@ -782,7 +785,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
         EndRenderCommandTrace(rr, m_device->out_extent().width, m_device->out_extent().height,
                               m_device->tex_cache().GetTrackedImageCount());
     }
-    for (const auto& callback : m_frame_submitted_callbacks) callback();
+    finishSubmission();
     VkPresentInfoKHR present_info {
         .sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .pNext              = nullptr,
@@ -904,8 +907,9 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
     m_gpu_profiler.afterUploads(rr.command);
 
     const char* trace_present_after = wallpaper::diagnostics::Options().present_after;
-    for (std::size_t pass_index = 0; pass_index < m_passes.size(); pass_index++) {
-        auto* p = m_passes[pass_index];
+    const auto& passes = recordingPasses();
+    for (std::size_t pass_index = 0; pass_index < passes.size(); pass_index++) {
+        auto* p = passes[pass_index];
         if (! p->prepared()) continue;
         std::string pass_name;
         if (trace_frame || trace_present_after != nullptr) {
@@ -980,7 +984,7 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
         EndRenderCommandTrace(rr, m_device->out_extent().width, m_device->out_extent().height,
                               m_device->tex_cache().GetTrackedImageCount());
     }
-    for (const auto& callback : m_frame_submitted_callbacks) callback();
+    finishSubmission();
     if (trace_frame) LOG_INFO("OffscreenFirstFrameTrace: stage=submit-complete");
     m_gpu_profiler.submitted();
 
@@ -1277,6 +1281,18 @@ void VulkanRender::Impl::UpdateCameraFillMode(wallpaper::Scene&   scene,
     UpdateAllTextLayerBridgeBackings(scene);
 }
 
+void VulkanRender::Impl::finishSubmission() {
+    m_initial_passes.clear();
+    for (const auto& callback : m_frame_submitted_callbacks) callback();
+}
+
+void VulkanRender::Impl::forgetCompiledPasses() {
+    m_initial_passes.clear();
+    m_passes.clear();
+    m_compiled_pass_refs.clear();
+    m_frame_submitted_callbacks.clear();
+}
+
 void VulkanRender::Impl::clearLastRenderGraph(bool clear_scene_caches) {
     m_frame_submitted_callbacks.clear();
     if (m_device_faulted) {
@@ -1303,8 +1319,7 @@ void VulkanRender::Impl::clearLastRenderGraph(bool clear_scene_caches) {
     for (auto& p : m_passes) {
         p->destory(*m_device, m_rendering_resources);
     }
-    m_passes.clear();
-    m_compiled_pass_refs.clear();
+    forgetCompiledPasses();
     if (clear_scene_caches) {
         // Scene switches and renderer shutdown own a full cache teardown. Structural graph rebuilds
         // keep scene-level caches alive; dynamic layer destruction releases only keys that no
@@ -1435,6 +1450,28 @@ void VulkanRender::Impl::dropCompiledPassFramebuffers() {
     for (auto* pass : m_passes) {
         if (pass != nullptr) pass->dropOutputFramebuffers();
     }
+}
+
+void VulkanRender::Impl::prepareInitialPasses(const Scene& scene, const rg::RenderGraph& graph,
+                                               std::span<const rg::NodeID> nodes) {
+    // Keep preparation, residency and subsequent submissions in normal order.
+    // A private layer image cannot alias another writer's transient storage.
+    m_initial_passes.clear();
+    if (scene.first_frame_ok) return;
+    const auto initial = graph.initialOrder(nodes, [&](const rg::TexNode& target) {
+        if (!IsImageLayerCompositeTex(target.key())) return false;
+        const auto output = scene.renderTargets.find(target.key());
+        if (output == scene.renderTargets.end() || output->second.allowReuse) return false;
+        auto* pass = static_cast<VulkanPass*>(graph.getPass(target.writer()->ID()));
+        const auto bindings = pass->layerBindings();
+        return bindings && scene.IsLayerOffscreenDependencySource(bindings->layer_id) &&
+               target.key() == GenImageLayerCompositeTex(bindings->layer_id);
+    });
+    if (initial.empty()) return;
+    m_initial_passes.reserve(m_passes.size());
+    for (const auto id : initial)
+        m_initial_passes.push_back(static_cast<VulkanPass*>(graph.getPass(id)));
+    m_initial_passes.push_back(m_finpass.get());
 }
 
 void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
@@ -1569,6 +1606,7 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
              nodes.size());
 
     m_passes.push_back(m_finpass.get());
+    prepareInitialPasses(scene, rg, nodes);
 
     setRenderTargetSize(scene);
 

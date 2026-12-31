@@ -71,6 +71,65 @@ std::vector<NodeID> RenderGraph::topologicalOrder() const {
     return nodes;
 }
 
+// Zero excludes virtual writers, texture edges and passes omitted from a partial schedule.
+static std::vector<size_t> PassRanks(size_t node_count, std::span<const NodeID> nodes) {
+    std::vector<size_t> rank(node_count, 0);
+    for (size_t i = 0; i < nodes.size(); ++i) rank[nodes[i]] = i + 1;
+    return rank;
+}
+
+std::vector<NodeID> RenderGraph::initialOrder(
+    std::span<const NodeID> nodes, const std::function<bool(const TexNode&)>& can_seed) const {
+    // A read before the first real write ordinarily sees the previous frame. On
+    // startup there is no history. A single, independent private writer can run
+    // just before its first reader without replaying the scene or its scripts.
+    const auto rank = PassRanks(m_dg.NodeNum(), nodes);
+    std::vector<size_t> before(m_dg.NodeNum(), 0);
+    bool pending = false;
+    for (const auto& [_, output] : m_key_texnode) {
+        if (!output->writer() || output->version() != 1) continue;
+        const auto* prior = output->preVer();
+        if (!prior->writer() || prior->writer()->type() != PassNode::Type::Virtual) continue;
+        const auto writer = output->writer()->ID();
+        if (!rank[writer] || m_dg.GetNodeOut(writer).size() != 1 || !can_seed(*output)) continue;
+        size_t first = rank[writer];
+        for (const auto reader : m_dg.GetNodeOut(prior->ID()))
+            first = std::min(first, rank[reader]);
+        if (first == 0 || first == rank[writer]) continue;
+        before[writer] = first;
+        pending = true;
+    }
+    if (!pending) return {};
+
+    // Explicit pass ordering and shared output lifetimes take precedence.
+    for (const auto ordered : m_ordered_passes) before[ordered] = 0;
+    // Only shorten input lifetimes. A writer that needs later work, including
+    // a feedback path through its own reader, stays at its original position.
+    for (NodeID id = 0; id < m_dg.NodeNum(); ++id) {
+        const auto* input = getTexNode(id);
+        if (!input || (input->type() == TexNode::TexType::Imported && !input->writer())) continue;
+        const auto ready = input->writer() ? rank[input->writer()->ID()] : 0;
+        for (const auto consumer : m_dg.GetNodeOut(id)) {
+            if (before[consumer] != 0 && (ready == 0 || ready >= before[consumer]))
+                before[consumer] = 0;
+        }
+    }
+    // A history reader cannot move (its input has rank zero). Insert eligible
+    // writers in their existing order, leaving all other passes in place.
+    if (std::ranges::none_of(before, [](size_t index) { return index != 0; })) return {};
+    std::vector<std::vector<NodeID>> insertions(nodes.size());
+    for (const auto id : nodes)
+        if (before[id]) insertions[before[id] - 1].push_back(id);
+    std::vector<NodeID> initial;
+    initial.reserve(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto& writers = insertions[i];
+        initial.insert(initial.end(), writers.begin(), writers.end());
+        if (!before[nodes[i]]) initial.push_back(nodes[i]);
+    }
+    return initial;
+}
+
 RenderGraphBuilder::RenderGraphBuilder(RenderGraph& rg):m_rg(rg) {};
 
 void  RenderGraphBuilder::setWorkPassNode(PassNode* node) {
@@ -118,6 +177,7 @@ void RenderGraphBuilder::dependOn(const PassNode& predecessor) {
     // Ordered operations can affect disjoint images. Represent their execution dependency
     // directly instead of inventing a sampled texture and changing its final-reader lifetime.
     m_rg.m_dg.Connect(predecessor.ID(), m_passnode_wip->ID());
+    m_rg.m_ordered_passes.push_back(m_passnode_wip->ID());
 }
 
 void RenderGraphBuilder::write(TexNode* node) {
@@ -147,10 +207,8 @@ const PassNode& RenderGraphBuilder::workPassNode() const {
 std::vector<std::vector<TexNode*>> RenderGraph::getLastReadTexs(std::span<const NodeID> nodes) const {
     // A texture version points directly to its readers. Rank the scheduled passes
     // once, then visit each texture's outgoing edges once instead of scanning the
-    // entire dependency graph for the inputs of every pass. Zero excludes virtual
-    // writers, version edges and any passes omitted from this execution order.
-    std::vector<size_t> rank(m_dg.NodeNum(), 0);
-    for (size_t i = 0; i < nodes.size(); ++i) rank[nodes[i]] = i + 1;
+    // entire dependency graph for the inputs of every pass.
+    const auto rank = PassRanks(m_dg.NodeNum(), nodes);
 
     std::vector<std::vector<TexNode*>> result(nodes.size());
     for (NodeID id = 0; id < m_dg.NodeNum(); ++id) {

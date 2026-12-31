@@ -6,7 +6,68 @@
 
 using namespace wallpaper::rg;
 
+static void check_initial_reads() {
+    RenderGraph graph;
+    const TexNode::Desc image { "image", "image", TexNode::TexType::Temp };
+    const TexNode::Desc scratch { "scratch", "scratch", TexNode::TexType::Temp };
+    const auto seed = [&](const TexNode& target) { return target.key() == image.key; };
+    TexNode* source {};
+    auto* prepare = graph.addPass<VirtualPass>("prepare", PassNode::Type::Clear,
+        [&](RenderGraphBuilder& builder, auto&) {
+            source = builder.createTexNode(scratch, true);
+            builder.write(source);
+        });
+    const auto sample = [&](RenderGraphBuilder& builder, auto&) {
+        auto* input = builder.createTexNode(image);
+        builder.markVirtualWrite(input);
+        builder.read(input);
+    };
+    auto* reader = graph.addPass<VirtualPass>("reader", PassNode::Type::CustomShader, sample);
+    auto* writer = graph.addPass<VirtualPass>("writer", PassNode::Type::CustomShader,
+        [&](RenderGraphBuilder& builder, auto&) {
+            builder.read(source);
+            builder.write(builder.createTexNode(image, true));
+        });
+    auto* later = graph.addPass<VirtualPass>("later", PassNode::Type::CustomShader, sample);
+    const auto order = graph.topologicalOrder();
+    const std::array ready { prepare->ID(), reader->ID(), writer->ID(), later->ID() };
+    const std::array late { reader->ID(), prepare->ID(), writer->ID(), later->ID() };
+    const std::vector initial { prepare->ID(), writer->ID(), reader->ID(), later->ID() };
+    assert(graph.initialOrder(ready, seed) == initial);
+    assert(graph.initialOrder(late, seed).empty());
+    assert(graph.initialOrder(ready, [](const TexNode&) { return false; }).empty());
+    assert(graph.topologicalOrder() == order);
+    graph.afterBuild(writer->ID(), [&](RenderGraphBuilder& builder, Pass&) {
+        builder.dependOn(*reader);
+        return true;
+    });
+    assert(graph.initialOrder(ready, seed).empty());
+
+    // Sampling the source again along a feedback path needs the initial
+    // transparent history. A second writer also prevents early publication.
+    RenderGraph feedback;
+    auto* early = feedback.addPass<VirtualPass>("read", PassNode::Type::CustomShader,
+        [&](RenderGraphBuilder& builder, auto& desc) {
+            sample(builder, desc);
+            source = builder.createTexNode(scratch, true);
+            builder.write(source);
+        });
+    auto* publish = feedback.addPass<VirtualPass>("publish", PassNode::Type::CustomShader,
+        [&](RenderGraphBuilder& builder, auto&) {
+            builder.read(source);
+            builder.write(builder.createTexNode(image, true));
+        });
+    assert(feedback.initialOrder(std::array { early->ID(), publish->ID() }, seed).empty());
+    auto* overwrite = feedback.addPass<VirtualPass>("clear", PassNode::Type::Clear,
+        [&](RenderGraphBuilder& builder, auto&) {
+            builder.write(builder.createTexNode(image, true));
+        });
+    assert(feedback.initialOrder(std::array { early->ID(), publish->ID(), overwrite->ID() },
+                                 seed).empty());
+}
+
 int main() {
+    check_initial_reads();
     RenderGraph graph;
     TexNode *first = nullptr, *second = nullptr, *unused = nullptr;
     const TexNode::Desc color { "color", "color", TexNode::TexType::Temp };
