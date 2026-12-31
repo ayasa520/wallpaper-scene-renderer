@@ -120,6 +120,7 @@ constexpr std::string_view G_POINTERPOSITIONLAST { "g_PointerPositionLast" };
 constexpr std::string_view G_POINTERSTATE { "g_PointerState" };
 constexpr std::string_view G_TEXELSIZE { "g_TexelSize" };
 constexpr std::string_view G_TEXELSIZEHALF { "g_TexelSizeHalf" };
+constexpr std::string_view G_TEXTURE_REDUCTION_SCALE { "g_TextureReductionScale" };
 constexpr std::string_view G_BONES { "g_Bones" };
 constexpr std::string_view G_BONES_ALPHA { "g_BonesAlpha" };
 constexpr std::string_view G_SCREEN { "g_Screen" };

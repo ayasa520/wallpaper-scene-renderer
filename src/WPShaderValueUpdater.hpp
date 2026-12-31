@@ -68,6 +68,7 @@ struct WPUniformInfo {
     bool has_PARALLAXPOSITION { false };
     bool has_TEXELSIZE { false };
     bool has_TEXELSIZEHALF { false };
+    bool has_TEXTURE_REDUCTION_SCALE { false };
     bool has_SCREEN { false };
     bool has_LP { false };
     // These extra light payloads and the camera basis uniforms are part of the 3D model shader

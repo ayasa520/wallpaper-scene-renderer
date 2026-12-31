@@ -4,6 +4,7 @@
 #include "Scene/SceneImageEffectLayer.h"
 #include "Scene/SceneImageSource.h"
 #include "Scene/SceneNode.h"
+#include "SpriteAnimation.hpp"
 #include "WPShaderValueUpdater.hpp"
 
 #include <cstdlib>
@@ -86,4 +87,29 @@ int main() {
     camera->SetCanvasFrame(640, 360, 1);
     camera->Update();
     frame("zoom out of effect", true, true);
+
+    // The reduction scale follows scene settings even for a draw without mipmapped
+    // inputs. A zero value would make transformed blend coordinates undefined.
+    scene.activeCamera = camera.get();
+    const SceneDraw draw(child.get());
+    auto& updater = *scene.shaderValueUpdater;
+    updater.InitUniforms(draw, [](std::string_view name) {
+        return name == "g_TextureReductionScale";
+    });
+    sprite_map_t sprites;
+    const auto verify_scale = [&](int quality, uint32_t width, uint32_t height, float expected) {
+        scene.ApplyTextureResolution(quality, width, height);
+        float scale = 0.0f;
+        updater.UpdateUniforms(draw, sprites, [&](std::string_view name, std::span<const float> v) {
+            if (name == "g_TextureReductionScale" && v.size() == 1) scale = v.front();
+        });
+        if (scale != expected) {
+            std::cerr << "Unexpected texture scale " << scale << " for quality " << quality << '\n';
+            std::exit(EXIT_FAILURE);
+        }
+    };
+    verify_scale(0, 640, 360, 1);
+    verify_scale(1, 3200, 2000, 2);
+    verify_scale(2, 640, 360, 2);
+    verify_scale(2, 3200, 2000, 1);
 }

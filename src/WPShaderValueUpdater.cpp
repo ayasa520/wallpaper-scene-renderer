@@ -522,6 +522,7 @@ void WPShaderValueUpdater::InitUniforms(const SceneDraw& draw, const ExistsUnifo
     info.has_PARALLAXPOSITION = existsOp(G_PARALLAXPOSITION);
     info.has_TEXELSIZE        = existsOp(G_TEXELSIZE);
     info.has_TEXELSIZEHALF    = existsOp(G_TEXELSIZEHALF);
+    info.has_TEXTURE_REDUCTION_SCALE = existsOp(G_TEXTURE_REDUCTION_SCALE);
     info.has_SCREEN           = existsOp(G_SCREEN);
     info.has_LP               = existsOp(G_LP);
     info.has_model_LCP        = IsModelMaterial(draw) && existsOp(G_LCP);
@@ -1337,6 +1338,12 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
 
     if (info.has_TEXELSIZEHALF)
         updateOp(G_TEXELSIZEHALF, std::array { m_texelSize[0] / 2.0f, m_texelSize[1] / 2.0f });
+
+    // Effects divide authored pixel offsets by the scene-wide texture scale. This also
+    // applies when a particular input is a render target and has no mip level to drop.
+    if (info.has_TEXTURE_REDUCTION_SCALE)
+        updateOp(G_TEXTURE_REDUCTION_SCALE,
+                 std::array { m_scene->textureResolution.drop_mip0 ? 2.0f : 1.0f });
 
     if (info.has_SCREEN)
         updateOp(G_SCREEN,
