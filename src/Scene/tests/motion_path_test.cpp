@@ -80,13 +80,63 @@ void TestDeformedSurface() {
         return v.Data()[offset / sizeof(float)];
     };
     check(first_u() == 0, "deformation did not start at the texture origin");
+    SceneMesh publisher;
+    publisher.ChangeMeshDataFrom(mesh);
+    const auto revision = mesh.DataRevision();
     binding->progress = 1;
     check(binding->path->BuildStrip(mesh, *binding, size) && first_u() == 0.5f,
           "scrolling surface did not clip the texture at the path end");
+    check(publisher.DataRevision() == mesh.DataRevision() && revision != mesh.DataRevision(),
+          "unchanged strip topology replaced its shared vertex storage");
+    check(publisher.GetIndexArray(0).Data() == mesh.GetIndexArray(0).Data(),
+          "scrolling rebuilt unchanged indices");
     WPShaderValueUpdater updater(&scene);
     const auto model = updater.ResolveModelTransformForProjection(&image, nullptr, false);
     check(model.col(3).head<3>().isApprox(Eigen::Vector3d(10, 21, 30)),
           "surface did not inherit the path transform and layer offset exactly once");
+}
+
+void TestStripIntervals() {
+    using Point = SceneMotionPath::Point;
+    using Mode = SceneMotionPath::Mode;
+    const std::array<float, 2> size { 1024, 1024 };
+    ScenePathDeformation strip { .width = 0.2f, .length = 1.0f };
+    SceneMesh mesh;
+    SceneMotionPath empty({ Point {}, Point {} }, false, 1);
+    check(!empty.HasLength() && !empty.BuildStrip(mesh, strip, size),
+          "a coincident path was accepted as a surface");
+    const std::vector<Point> square {
+        { .position = { 0, 0, 0 }, .mode = Mode::Linear },
+        { .position = { 1, 0, 0 }, .mode = Mode::Linear },
+        { .position = { 1, 1, 0 }, .mode = Mode::Linear },
+        { .position = { 0, 1, 0 }, .mode = Mode::Linear },
+    };
+    SceneMotionPath closed(square, true, 1);
+    for (float progress : { 0.f, 0.125f, 0.25f, 0.9f, 1.f }) {
+        strip.progress = progress;
+        check(closed.BuildStrip(mesh, strip, size), "failed to span a path seam");
+        const auto& vertices = mesh.GetVertexArray(0);
+        const auto offset = vertices.GetAttrOffsetMap().at(vertices.Attributes()[1].name).offset;
+        float last = 0.f;
+        for (size_t i = 0; i < vertices.VertexCount(); ++i) {
+            const auto u = vertices.Data()[i * vertices.OneSize() + offset / sizeof(float)];
+            check(u >= last && u <= 1.f, "UV order reversed at a seam");
+            last = u;
+        }
+        check(last == 1.f, "closed path lost the end of the texture");
+        const auto& indices = mesh.GetIndexArray(0);
+        for (size_t i = 0; i < indices.DataCount(); ++i)
+            check(indices.Data()[i] < vertices.VertexCount(), "strip index outside vertex stream");
+    }
+    SceneMotionPath open(square, false, 1);
+    strip.align_start = strip.align_end = false;
+    for (float progress : { 0.f, 1.f }) {
+        strip.progress = progress;
+        check(open.BuildStrip(mesh, strip, size) && mesh.LogicalIndexCount() == 6,
+              "fully clipped window left a stale strip");
+        check((mesh.BoundsMax() - mesh.BoundsMin()).norm() <= strip.width + 1e-5f,
+              "fully clipped surface still covers the path");
+    }
 }
 
 void TestCalendarTimeline() {
@@ -255,6 +305,7 @@ void TestPathTimeline() {
 int main() {
     TestCurve();
     TestDeformedSurface();
+    TestStripIntervals();
     TestCalendarTimeline();
     TestTimelineMarkers();
     TestPathTimeline();

@@ -11,11 +11,13 @@
 #include "Scene/SceneMotionPath.h"
 #include "WPJson.hpp"
 #include "WPDynamicValue.hpp"
+#include "WPPathProperties.hpp"
 #include "WPPropertyAnimation.hpp"
 #include "WPUserSetting.hpp"
 #include "WPSoundParser.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -668,7 +670,7 @@ std::shared_ptr<const SceneMotionPath> ParseMotionPath(const nlohmann::json& pat
         GET_JSON_NAME_VALUE_NOWARN(item, "mode", mode);
         GET_JSON_NAME_VALUE_NOWARN(item, "incoming", incoming);
         GET_JSON_NAME_VALUE_NOWARN(item, "outgoing", outgoing);
-        if (mode < 0 || mode > 3) return {};
+        if (mode < 0 || mode > static_cast<int>(SceneMotionPath::Mode::Linear)) return {};
         auto& point = controls.emplace_back();
         point.mode = static_cast<SceneMotionPath::Mode>(mode);
         point.position = Eigen::Vector3f(position.data());
@@ -693,9 +695,8 @@ void RegisterPathBindings(ParseContext& context, const nlohmann::json& json) {
         RegisterSceneScriptBinding(context, json, name, type);
     };
     if (binding.deformation) {
-        bind("pathdeformprogress", WPDynamicValue::Type::Float);
-        bind("pathdeformwidth", WPDynamicValue::Type::Float);
-        bind("pathdeformlength", WPDynamicValue::Type::Float);
+        for (const auto& property : kPathProperties)
+            bind(property.name, WPDynamicValue::Type::Float);
     }
     if (!GET_JSON_NAME_VALUE_NOWARN(json, "pathsource", binding.source_id)) return;
     GET_JSON_NAME_VALUE_NOWARN(json, "pathprogress", binding.progress);
@@ -752,16 +753,18 @@ void LoadPathDeformation(ParseContext& context, const nlohmann::json& json) {
     const auto* source = context.scene->FindSceneObject(source_id);
     if (!object || (object->Kind() != SceneObjectKind::Image &&
                     object->Kind() != SceneObjectKind::Text)) return;
-    if (!source || !source->MotionPath() || source == object) {
+    if (!source || source == object || !source->MotionPath() || !source->MotionPath()->HasLength()) {
         LOG_ERROR("Invalid deformation path %d for layer %d", source_id, id);
         return;
     }
     auto deformation = std::make_unique<ScenePathDeformation>();
     deformation->source_id = source_id;
     deformation->path = source->SharedMotionPath();
-    GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformprogress", deformation->progress);
-    GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformwidth", deformation->width);
-    GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformlength", deformation->length);
+    for (const auto& property : kPathProperties) {
+        auto& value = property.Value(*deformation);
+        GET_JSON_NAME_VALUE_NOWARN(json, property.name, value);
+        if (!std::isfinite(value)) return;
+    }
     GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformalignstart", deformation->align_start);
     GET_JSON_NAME_VALUE_NOWARN(json, "pathdeformalignend", deformation->align_end);
     object->Path().deformation = std::move(deformation);

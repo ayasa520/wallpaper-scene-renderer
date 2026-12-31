@@ -38,6 +38,7 @@
 #include "WPJson.hpp"
 #include "WPDynamicValue.hpp"
 #include "WPImageAlignment.hpp"
+#include "WPPathProperties.hpp"
 #include "WPSceneParser.hpp"
 #include "WPSceneScriptMedia.hpp"
 #include "WPScriptMat3.hpp"
@@ -241,8 +242,7 @@ std::string DescribeScriptInstance(const WPSceneScriptHost::Opaque* opaque, uint
 std::string NormalizeLocaleToWallpaperLanguage(std::string locale_name);
 
 LayerValueHint LayerValueType(std::string_view property_name) {
-    if (property_name == "pathprogress" || property_name == "pathdeformprogress" ||
-        property_name == "pathdeformlength" || property_name == "pathdeformwidth")
+    if (property_name == "pathprogress" || FindPathProperty(property_name))
         return { WPDynamicValue::Type::Float, true };
     if (property_name == "pathfollow" || property_name == "pathalign")
         return { WPDynamicValue::Type::Boolean, true };
@@ -4728,11 +4728,8 @@ std::optional<WPDynamicValue> ReadLayerPropertyValue(const WPSceneScriptHost::Op
     if (property_name == "name") return WPDynamicValue(object->Name());
     if (property_name == "visible") return WPDynamicValue(object->LocalVisible());
     if (property_name == "pathprogress") return WPDynamicValue(object->Path().progress);
-    if (const auto& strip = object->Path().deformation) {
-        if (property_name == "pathdeformprogress") return WPDynamicValue(strip->progress);
-        if (property_name == "pathdeformwidth") return WPDynamicValue(strip->width);
-        if (property_name == "pathdeformlength") return WPDynamicValue(strip->length);
-    }
+    if (const auto* property = FindPathProperty(property_name); property && object->Path().deformation)
+        return WPDynamicValue(property->Value(*object->Path().deformation));
     if (property_name == "pathfollow") return WPDynamicValue(object->Path().follow);
     if (property_name == "pathalign") return WPDynamicValue(object->Path().align);
     if (property_name == "perspective" && object->Kind() == SceneObjectKind::Model) {
@@ -4875,27 +4872,85 @@ std::optional<WPDynamicValue> ReadLayerPropertyValue(const WPSceneScriptHost::Op
     return std::nullopt;
 }
 
+void ResizeImageCameras(Scene& scene, const SceneImageEffectLayer& layer,
+                        const std::array<float, 2>& size) {
+    for (const auto& name : layer.RuntimeCameraNames()) {
+        const auto it = scene.cameras.find(name);
+        if (it == scene.cameras.end() || IsCameraLinkedFromScene(scene, name)) continue;
+        auto& camera = *it->second;
+        if (name == layer.BridgeCameraName() && layer.GetPrelightingSource()) {
+            // Active prelighting uses its fixed texture extent. The ordinary
+            // source projects the card around its local origin.
+            if (!layer.UsesPrelightingSource())
+                camera.SetOrthographicViewRect(-size[0] * 0.5, size[0] * 0.5,
+                                               -size[1] * 0.5, size[1] * 0.5);
+            continue;
+        }
+        camera.SetWidth(size[0]);
+        camera.SetHeight(size[1]);
+        camera.Update();
+    }
+}
+
+bool ResizeImageLayer(WPSceneScriptHost::Opaque* opaque, SceneObject& object,
+                      const WPDynamicValue& value) {
+    auto* image = object.ImageRuntimeState();
+    std::array<float, 2> size {};
+    if (!image || !value.tryGet(&size)) return false;
+    for (auto& axis : size) {
+        if (!std::isfinite(axis)) return false;
+        axis = std::max(axis, 1.f);
+    }
+    constexpr float kSizeTolerance = 0.001f;
+    if (std::abs(image->size[0] - size[0]) < kSizeTolerance &&
+        std::abs(image->size[1] - size[1]) < kSizeTolerance) return true;
+
+    auto& scene = *opaque->scene;
+    const auto& layer = object.ImageEffectLayer();
+    auto* node = object.LayerNode();
+    bool updated = false;
+    ForEachBaseLayerMaterial(opaque, object.Id(), [&](SceneMaterial&, SceneNode* draw) {
+        // Resize the retained card independently of any imported mesh or
+        // texture-space source currently selected by the effect layer.
+        auto* card = layer && draw == node ? &layer->SourceMesh() : draw->Mesh();
+        updated |= UpdateQuadMeshSize(card, size);
+    });
+    if (!object.Path().deformation) RefreshAlignedLayerPivot(node, image->alignment, size);
+    if (layer) {
+        layer->SetCardSize(size);
+        ResizeImageCameras(scene, *layer, size);
+        if (!object.Path().deformation) UpdateQuadMeshSize(&layer->FinalMesh(), size);
+        layer->SyncResolvedOutputMesh();
+    }
+
+    // The layer's destination textures retain their original allocation
+    // sizes. Only the projected card and the cameras that frame it change.
+    image->size = size;
+    scene.MarkRenderGraphResourcesDirty();
+    return updated || layer != nullptr;
+}
+
 bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id,
                              std::string_view property_name, const WPDynamicValue& value) {
     auto* object = opaque->scene->FindSceneObject(layer_id);
     if (object == nullptr || object->RuntimeTransform() == nullptr) return false;
     auto* node = object->LayerNode();
 
-    if (property_name == "pathprogress") return value.tryGet(&object->Path().progress);
-    if (const auto& strip = object->Path().deformation) {
-        float* target = nullptr;
-        if (property_name == "pathdeformprogress") target = &strip->progress;
-        if (property_name == "pathdeformwidth") target = &strip->width;
-        if (property_name == "pathdeformlength") target = &strip->length;
-        if (target) {
-            float updated = 0;
-            if (!value.tryGet(&updated) || !std::isfinite(updated)) return false;
-            if (*target != updated) {
-                *target = updated;
-                if (auto& layer = object->ImageEffectLayer()) layer->SyncResolvedOutputMesh();
-            }
-            return true;
-        }
+    if (property_name == "pathprogress") {
+        float progress;
+        if (!value.tryGet(&progress) || !std::isfinite(progress)) return false;
+        object->Path().progress = progress;
+        return true;
+    }
+    if (const auto* property = FindPathProperty(property_name)) {
+        auto& strip = object->Path().deformation;
+        float updated;
+        if (!strip || !value.tryGet(&updated) || !std::isfinite(updated)) return false;
+        auto& target = property->Value(*strip);
+        if (target == updated) return true;
+        target = updated;
+        if (auto& layer = object->ImageEffectLayer()) layer->SyncResolvedOutputMesh();
+        return true;
     }
     if (property_name == "pathfollow") return value.tryGet(&object->Path().follow);
     if (property_name == "pathalign") return value.tryGet(&object->Path().align);
@@ -4995,98 +5050,11 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
         return true;
     }
 
-    if (opaque != nullptr) {
-        if (property_name == "size") {
-            // `size` is ambiguous: image/text layers use a 2D quad size, while particle
-            // instanceoverride.size is a scalar emitter multiplier. Let the particle subsystem
-            // consume its own property before resolving the drawable owner's two-component size.
-            if (ApplyParticlePropertyValue(opaque, layer_id, property_name, value)) return true;
-
-            auto* image_layer = FindImageLayerById(opaque, layer_id);
-            if (image_layer == nullptr) return false;
-
-            std::array<float, 2> new_size {};
-            if (! value.tryGet(&new_size)) return false;
-            new_size[0] = std::max(new_size[0], 1.0f);
-            new_size[1] = std::max(new_size[1], 1.0f);
-
-            const auto old_size = image_layer->size;
-            if (std::abs(old_size[0] - new_size[0]) < 0.001f &&
-                std::abs(old_size[1] - new_size[1]) < 0.001f) {
-                return true;
-            }
-
-            bool updated_mesh = false;
-            ForEachBaseLayerMaterial(opaque, layer_id, [&](SceneMaterial&, SceneNode* mesh_node) {
-                if (mesh_node == nullptr || mesh_node->Mesh() == nullptr) return;
-                const auto& effect_layer = object->ImageEffectLayer();
-                // The bridge retains its ordinary card independently of the current draw. A
-                // private source can select texture-space geometry, while a destination draw can
-                // select an imported static mesh. Resize the retained card so later visibility
-                // changes observe the new size without stretching either of those currently
-                // selected streams.
-                auto* card_mesh = effect_layer != nullptr &&
-                    mesh_node == node
-                    ? &effect_layer->SourceMesh() : mesh_node->Mesh();
-                updated_mesh = UpdateQuadMeshSize(card_mesh, new_size) || updated_mesh;
-            });
-
-            if (!object->Path().deformation && opaque->scene->HasLayerNodeSlot(layer_id)) {
-                RefreshAlignedLayerPivot(
-                    opaque->scene->GetLayerNode(layer_id), image_layer->alignment, new_size);
-            }
-
-            if (const auto* resized_object = opaque->scene->FindSceneObject(layer_id);
-                const auto effect_layer_ref =
-                    resized_object != nullptr ? resized_object->ImageEffectLayer() : nullptr) {
-                effect_layer_ref->SetCardSize(new_size);
-                for (const auto& camera_name : effect_layer_ref->RuntimeCameraNames()) {
-                    auto camera_it = opaque->scene->cameras.find(camera_name);
-                    if (camera_it == opaque->scene->cameras.end()) continue;
-
-                    if (! IsCameraLinkedFromScene(*opaque->scene, camera_name)) {
-                        if (camera_name == effect_layer_ref->BridgeCameraName() &&
-                            effect_layer_ref->GetPrelightingSource() != nullptr) {
-                            // The active prelighting source projection follows its fixed
-                            // destination extent; only the ordinary source camera follows size.
-                            if (!effect_layer_ref->UsesPrelightingSource()) {
-                                camera_it->second->SetOrthographicViewRect(
-                                    -new_size[0] * 0.5, new_size[0] * 0.5,
-                                    -new_size[1] * 0.5, new_size[1] * 0.5);
-                            }
-                        } else {
-                            camera_it->second->SetWidth(
-                                std::max(1.0, static_cast<double>(new_size[0])));
-                            camera_it->second->SetHeight(
-                                std::max(1.0, static_cast<double>(new_size[1])));
-                            camera_it->second->Update();
-                        }
-                    }
-                    if (camera_name == effect_layer_ref->BridgeCameraName()) {
-                        if (!object->Path().deformation) {
-                            updated_mesh =
-                                UpdateQuadMeshSize(&effect_layer_ref->FinalMesh(), new_size) ||
-                                updated_mesh;
-                        }
-                        // Image-layer size edits also run through the resource-only rebuild path,
-                        // which means the resolved effect output node keeps rendering until a full
-                        // topology rebuild happens. Synchronizing the live output mesh here keeps
-                        // runtime-resized effect quads visually consistent immediately.
-                        effect_layer_ref->SyncResolvedOutputMesh();
-                    }
-                }
-            }
-
-            // A script-driven size change only moves the card. The layer's destination targets and
-            // effect FBOs keep the extent they were interned with at load; they are sized from the
-            // source texture, not from the card, and a registered target is never resized.
-            image_layer->size = new_size;
-            // Image-layer size edits keep the same scene nodes and pass topology. Marking this as
-            // a resource-only rebuild lets the renderer recreate effect targets/cameras without
-            // discarding the static scene mesh uploads that are unrelated to the resize itself.
-            opaque->scene->MarkRenderGraphResourcesDirty();
-            return updated_mesh || opaque->scene->FindImageEffectLayer(layer_id) != nullptr;
-        }
+    if (property_name == "size") {
+        // Particle instance sizes are scalar multipliers. Only drawable cards
+        // take the two-component size handled by ResizeImageLayer.
+        if (ApplyParticlePropertyValue(opaque, layer_id, property_name, value)) return true;
+        return ResizeImageLayer(opaque, *object, value);
     }
 
     if (opaque != nullptr) {

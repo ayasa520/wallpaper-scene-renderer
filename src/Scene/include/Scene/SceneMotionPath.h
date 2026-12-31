@@ -37,6 +37,7 @@ public:
     };
 
     SceneMotionPath(std::vector<Point> points, bool closed, int quality);
+    bool HasLength() const;
     Eigen::Matrix4d Transform(float progress, bool align) const;
     bool BuildStrip(SceneMesh& mesh, const ScenePathDeformation& deformation,
                     const std::array<float, 2>& size) const;
