@@ -7,6 +7,7 @@ namespace wallpaper
 class WPParticleParser {
 public:
     static ParticleInitOp     genParticleInitOp(const nlohmann::json&,
+                                                bool orthographic,
                                                 ParticleAudioResponseFactor audio_factor = {});
     static ParticleOperatorOp genParticleOperatorOp(const nlohmann::json&,
                                                     const wpscene::ParticleInstanceoverride&,

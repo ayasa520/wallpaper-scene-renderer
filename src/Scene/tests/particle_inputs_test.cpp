@@ -18,6 +18,22 @@ void check(bool ok, const char* message) {
     std::abort();
 }
 
+void test_size_defaults() {
+    const auto sample = [](nlohmann::json settings, bool orthographic) {
+        settings["name"] = "sizerandom";
+        auto op = WPParticleParser::genParticleInitOp(settings, orthographic);
+        Particle p {};
+        op(p, {});
+        check(p.init.size == p.size, "size initializer did not retain the birth size");
+        return p.size;
+    };
+    check(sample({ { "min", 1.0f } }, false) == 1.0f, "perspective maximum size");
+    check(sample({ { "max", 0.001f } }, false) == 0.001f, "perspective minimum size");
+    check(sample({ { "min", 50.0f } }, true) == 50.0f, "orthographic maximum size");
+    check(sample({ { "max", 5.0f } }, true) == 5.0f, "orthographic minimum size");
+    check(sample({ { "min", 2.0f }, { "max", 2.0f } }, false) == 2.0f, "explicit size");
+}
+
 Particle sample_operator(nlohmann::json settings, float age, float duration = 4.0f) {
     auto op = WPParticleParser::genParticleOperatorOp(settings, {});
     check(static_cast<bool>(op), "operator missing");
@@ -235,6 +251,7 @@ void test_script_burst() {
 } // namespace
 
 int main() {
+    test_size_defaults();
     test_oscillation();
     test_spawn_oscillation();
     test_attraction();

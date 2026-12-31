@@ -289,7 +289,8 @@ void LoadInitializer(ParticleSubSystem& pSys, const wpscene::Particle& wp,
         // in the stream instead of being replaced by the requested layer color.
         ParticleAudioResponseFactor audio_factor =
             BindParticleAudioResponse(system, ReadParticleAudioResponse(ini));
-        pSys.AddInitializer(WPParticleParser::genParticleInitOp(ini, std::move(audio_factor)));
+        pSys.AddInitializer(WPParticleParser::genParticleInitOp(
+            ini, system.scene.cameraOrthographic, std::move(audio_factor)));
     }
     if (over.enabled) pSys.AddInitializer(WPParticleParser::genOverrideInitOp(over));
 }

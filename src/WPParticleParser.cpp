@@ -210,6 +210,7 @@ struct MapSequenceAroundControlPoint {
 };
 
 ParticleInitOp WPParticleParser::genParticleInitOp(const nlohmann::json&       wpj,
+                                                   bool                        orthographic,
                                                    ParticleAudioResponseFactor audio_factor) {
     using namespace std::placeholders;
     do {
@@ -240,7 +241,10 @@ ParticleInitOp WPParticleParser::genParticleInitOp(const nlohmann::json&       w
                 PM::InitLifetime(p, SampleRangedRandom(r.min, r.max, r.exponent));
             };
         } else if (name == "sizerandom") {
-            SingleRandom r = { 5.0f, 50.0f };
+            // Omitted endpoints use canvas units in orthographic scenes and world
+            // units in perspective scenes. A layer can supply just one endpoint.
+            SingleRandom r = orthographic ? SingleRandom { 5.0f, 50.0f }
+                                          : SingleRandom { 0.001f, 1.0f };
             SingleRandom::ReadFromJson(wpj, r);
             return [=](Particle& p, const ParticleInitInfo&) {
                 PM::InitSize(p, SampleRangedRandom(r.min, r.max, r.exponent));
