@@ -1488,6 +1488,36 @@ static std::unique_ptr<rg::RenderGraph> SceneToRenderGraphImpl(Scene& scene) {
     return rgraph;
 }
 
+bool wallpaper::RetargetLayerDestinations(const Scene& scene, rg::RenderGraph& graph) {
+    struct Move {
+        vulkan::VulkanPass::LayerBindings bindings;
+        const std::string& from;
+        const std::string& to;
+    };
+    std::vector<Move> moves;
+    for (const auto& [owner, change] : scene.pendingDestinationChanges) {
+        for (size_t i = 0; i < change.current.size(); ++i) {
+            const auto& from = change.previous[i];
+            const auto& to = change.current[i];
+            if (from == to) continue;
+            // All readers and writers must belong to this layer. A foreign sampler,
+            // copy or name collision needs a fresh dependency graph. Delay pass edits
+            // until the whole batch succeeds so a fallback can reuse the old passes.
+            const auto accept = [&](rg::Pass& candidate) {
+                auto* pass = dynamic_cast<vulkan::VulkanPass*>(&candidate);
+                if (!pass) return false;
+                const auto bindings = pass->layerBindings();
+                if (!bindings || bindings->layer_id != owner) return false;
+                moves.push_back({ *bindings, from, to });
+                return true;
+            };
+            if (!graph.renameTexture(from, to, accept)) return false;
+        }
+    }
+    for (const auto& move : moves) move.bindings.rename(move.from, move.to);
+    return true;
+}
+
 std::unique_ptr<rg::RenderGraph> wallpaper::sceneToRenderGraph(Scene& scene) {
     return SceneToRenderGraphImpl(scene);
 }

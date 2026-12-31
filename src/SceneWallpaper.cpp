@@ -462,6 +462,10 @@ private:
         // Timing is diagnostic work too; removing the log alone would retain clock reads.
         std::chrono::steady_clock::time_point started_at;
         if constexpr (diagnostics::Enabled) started_at = std::chrono::steady_clock::now();
+        if (m_rg && !m_scene->renderGraphTopologyDirty &&
+            !RetargetLayerDestinations(*m_scene, *m_rg)) {
+            m_scene->MarkRenderGraphTopologyDirty();
+        }
         const bool requires_topology_rebuild = m_rg == nullptr || m_scene->renderGraphTopologyDirty;
         if (requires_topology_rebuild) m_rg = sceneToRenderGraph(*m_scene);
         // Custom shader uniforms are written during pass preparation and uploaded before the first

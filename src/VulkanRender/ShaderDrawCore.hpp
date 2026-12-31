@@ -210,6 +210,9 @@ public:
     void setTexture(u32 index, std::string_view texture_key);
 
     const ShaderDrawData& data() const { return m_desc; }
+    VulkanPass::LayerBindings layerBindings(std::span<std::string> releases) {
+        return { m_desc.layer_id, m_desc.output, m_desc.textures, releases };
+    }
 
 private:
     ShaderDrawData       m_desc;

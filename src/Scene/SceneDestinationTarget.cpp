@@ -212,6 +212,26 @@ void Scene::RetainLayerDestinationTargets(int32_t layer_id,
     m_layer_destination_targets.emplace(layer_id, std::move(targets));
 }
 
+void Scene::QueueDestinationChange(int32_t layer_id, const std::array<std::string, 2>& previous) {
+    if (renderGraphTopologyDirty) return;
+    const auto& current = m_layer_destination_targets.at(layer_id);
+    for (size_t i = 0; i < current.size(); ++i) {
+        if (previous[i] == current[i]) continue;
+        // Splitting or joining a shared image changes ordering between owners.
+        // Only an exclusive replacement can preserve the old dependency edges.
+        if (!renderTargets.at(previous[i]).destination_released ||
+            m_destination_target_references.at(current[i]) != 1) {
+            MarkRenderGraphTopologyDirty();
+            return;
+        }
+        MarkRenderTargetResourcesDirty(current[i]);
+    }
+    // Multiple script writes before recording share one compiled starting point.
+    auto [it, inserted] = pendingDestinationChanges.try_emplace(layer_id);
+    if (inserted) it->second.previous = previous;
+    it->second.current = current;
+}
+
 void Scene::ReleaseLayerDestinationTargets(int32_t layer_id) {
     const auto owner = m_layer_destination_targets.extract(layer_id);
     if (owner.empty()) return;

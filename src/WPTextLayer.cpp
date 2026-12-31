@@ -2195,7 +2195,7 @@ bool UpdateTextLayerBridgeBackingInternal(Scene& scene,
         scene, layer_id, effect_layer.Owner().ParentId(),
         state.render_contract.UsesPrivateDestination(), target);
     if (effect_layer.SetDestinationTargets(next_names[0], next_names[1])) {
-        scene.MarkRenderGraphTopologyDirty();
+        scene.QueueDestinationChange(layer_id, previous_names);
     }
     bridge.pingpong_a = next_names[0];
     bridge.pingpong_b = next_names[1];

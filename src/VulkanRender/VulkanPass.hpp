@@ -1,6 +1,7 @@
 #pragma once
 #include "RenderGraph/Pass.hpp"
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 #include <string>
@@ -61,6 +62,18 @@ public:
     virtual bool referencesImportedTexture(std::string_view) const { return false; }
     virtual bool referencesTextLayer(int32_t) const { return false; }
 
+    // Only ordinary layer draws can move an exclusive destination without
+    // recompiling. Copies, feedback and other specialized passes opt out.
+    struct LayerBindings {
+        int32_t layer_id;
+        std::string& output;
+        std::span<std::string> inputs;
+        std::span<std::string> releases;
+
+        void rename(const std::string& from, const std::string& to) const;
+    };
+    virtual std::optional<LayerBindings> layerBindings() { return std::nullopt; }
+
     bool referencesAnyRenderTarget(const std::unordered_set<std::string>& render_targets) const {
         // Selective resource refreshes are driven by render-target keys. A pass only needs to run
         // when it writes one of those targets or samples one of them through a descriptor; otherwise
@@ -111,6 +124,7 @@ public:
     void                         clearReleaseTexs() { m_release_texs.clear(); }
 
 protected:
+    std::span<std::string> releaseBindings() { return m_release_texs; }
     void setPrepared(bool v = true) { m_prepared = v; }
     void releaseFinalReadTexs(const Device& device) const;
 

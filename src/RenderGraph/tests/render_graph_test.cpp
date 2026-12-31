@@ -42,6 +42,21 @@ int main() {
     assert(partial[0].empty() && partial[1] == std::vector { first });
     assert(graph.getLastReadTexs({}).empty());
 
+    // A rename may move all generations together, but must never merge distinct
+    // lifetimes, skip a vetoed reader or change the scheduled order.
+    const auto order = graph.topologicalOrder();
+    const auto accept = [](Pass&) { return true; };
+    assert(!graph.renameTexture("color", "other", accept));
+    assert(!graph.renameTexture("color", "resized", [&](Pass& pass) {
+        return &pass != graph.getPass(a->ID());
+    }));
+    assert(first->key() == "color" && second->key() == "color");
+    assert(graph.renameTexture("color", "resized", accept));
+    assert(first->key() == "resized" && second->key() == "resized");
+    assert(first->nextVer() == second && graph.topologicalOrder() == order);
+    assert(graph.renameTexture("resized", "color", accept));
+    assert(first->name() == "color" && second->name() == "color");
+
     // Nested virtual writers participate in dependency traversal but contribute
     // no submitted pass. Replacing a retained pass preserves its graph identity.
     RenderGraph nested;

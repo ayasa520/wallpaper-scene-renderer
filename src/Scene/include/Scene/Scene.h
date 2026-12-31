@@ -155,6 +155,7 @@ public:
     void               DestroySceneObject(int32_t layer_id);
     void RetainLayerDestinationTargets(int32_t layer_id, std::array<std::string, 2> targets);
     void ReleaseLayerDestinationTargets(int32_t layer_id);
+    void QueueDestinationChange(int32_t layer_id, const std::array<std::string, 2>& previous);
 
     // Resolve any draw handle to its owning authored layer id. The node id is the single
     // back-reference: layer handles carry their authored id from parse, drawing-phase nodes
@@ -353,6 +354,11 @@ public:
     UserPropertyMap                      userProperties;
     std::set<std::string>                dirtyImportedTextureKeys;
     std::unordered_set<std::string>      dirtyRenderTargetKeys;
+    struct DestinationChange {
+        std::array<std::string, 2> previous;
+        std::array<std::string, 2> current;
+    };
+    std::unordered_map<int32_t, DestinationChange> pendingDestinationChanges;
     // Runtime imported images can replace their TextureCache allocation when dimensions or slot
     // layout change. Prepared passes keep copied Vulkan image/view handles, so they must rebind any
     // imported key whose CPU image changed before the next draw records uploads and executes.
@@ -682,6 +688,7 @@ public:
         renderGraphResourcesDirty = false;
         renderGraphTopologyDirty = false;
         renderGraphAllResourcesDirty = false;
+        pendingDestinationChanges.clear();
         dirtyRenderTargetKeys.clear();
         dirtyImportedTextureResourceKeys.clear();
         dirtyTextLayerIds.clear();

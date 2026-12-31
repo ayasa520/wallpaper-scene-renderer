@@ -34,6 +34,9 @@ public:
     void absorbResidencyGraphState(const VulkanPass&) override;
     bool prepareComposition(const Device&, CompositionTarget&) const override;
     bool referencesRenderTarget(std::string_view) const override;
+    std::optional<LayerBindings> layerBindings() override {
+        return m_core.layerBindings(releaseBindings());
+    }
     bool referencesImportedTexture(std::string_view) const override;
 
 private:

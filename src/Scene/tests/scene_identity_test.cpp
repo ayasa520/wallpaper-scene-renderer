@@ -259,6 +259,43 @@ static void TestPrivateTextResize(TextLayerRenderContract contract) {
     assert(scene.renderGraphTopologyDirty);
 }
 
+static void TestEffectTextResize() {
+    Scene scene;
+    auto& owner = scene.EnsureSceneObject(21);
+    owner.SetKind(SceneObjectKind::Text);
+    const SceneRenderTarget target { .width = 80, .height = 24, .mapWidth = 80, .mapHeight = 24 };
+    const auto names = ResolveSceneDestinationRenderTargets(scene, 21, 0, false, target);
+    auto layer = std::make_shared<SceneImageEffectLayer>(owner, 80, 24, names[0], names[1]);
+    layer->SetFinalOutputCapability(FinalOutputCapability::SceneAuthoredWriter);
+    layer->AddEffect(std::make_shared<SceneImageEffect>());
+    owner.SetImageEffectLayer(layer);
+    auto text = std::make_shared<SceneTextPrimitive>();
+    text->bridge.pingpong_a = names[0];
+    text->bridge.pingpong_b = names[1];
+    text->bridge.bridge_backing_extent = { 80, 24 };
+    text->render_contract.has_materialized_authored_effects = true;
+    text->render_contract.has_visible_authored_effects = true;
+    scene.SetTextLayerState(21, { .primitive = text, .render_contract = text->render_contract });
+
+    scene.ClearRenderGraphDirty();
+    for (float width : { 85.f, 93.f, 81.f }) {
+        text->layout.logical_size = { width, 24 };
+        UpdateAllTextLayerBridgeBackings(scene);
+        assert(scene.HasTargetedResourceRefresh());
+        const auto& change = scene.pendingDestinationChanges.at(21);
+        assert(change.previous == names && change.current[0] == text->bridge.pingpong_a);
+        assert(scene.NeedsRenderTargetRefresh(change.current[0]));
+    }
+    scene.ClearRenderGraphDirty();
+    assert(scene.pendingDestinationChanges.empty());
+
+    // Joining a retained, same-sized peer changes which writers share each slot.
+    ResolveSceneDestinationRenderTargets(scene, 22, 0, false, target);
+    text->layout.logical_size[0] = 80;
+    UpdateAllTextLayerBridgeBackings(scene);
+    assert(scene.renderGraphTopologyDirty);
+}
+
 static void TestLayerVisibility() {
     Scene scene;
     scene.SetLayerParentBinding(1, 2, "");
@@ -363,6 +400,7 @@ int main() {
     TestPrivateTextResize({ .uses_private_dependency_bridge = true });
     TestPrivateTextResize({ .uses_shader_color_blend_bridge = true });
     TestPrivateTextResize({ .uses_path_deformation_bridge = true });
+    TestEffectTextResize();
     TestEffectColorUpscale();
     TestLayerVisibility();
     TestRenderOrderProxyDerivation();

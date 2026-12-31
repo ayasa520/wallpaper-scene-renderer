@@ -35,6 +35,33 @@ bool RenderGraph::replacePass(NodeID id, std::shared_ptr<Pass> pass) {
     return true;
 }
 
+bool RenderGraph::renameTexture(const std::string& from, const std::string& to,
+                                const std::function<bool(Pass&)>& accept) {
+    auto entry = m_key_texnode.find(from);
+    if (entry == m_key_texnode.end() || from == to) return true;
+    if (m_key_texnode.contains(to)) return false;
+
+    // Keep every version and its final reader in place. A pass with a different
+    // binding contract vetoes the move before any graph keys are changed.
+    const auto check = [&](PassNode* node) {
+        return !node || node->type() == PassNode::Type::Virtual || accept(*node->m_pass);
+    };
+    for (auto* tex = entry->second; tex; tex = tex->preVer()) {
+        if (!check(tex->writer())) return false;
+        for (const auto id : m_dg.GetNodeOut(tex->ID())) {
+            if (!check(getPassNode(id))) return false;
+        }
+    }
+    for (auto* tex = entry->second; tex; tex = tex->preVer()) {
+        if (tex->name() == from) tex->setName(to);
+        tex->setKey(to);
+    }
+    auto handle = m_key_texnode.extract(entry);
+    handle.key() = to;
+    m_key_texnode.insert(std::move(handle));
+    return true;
+}
+
 std::vector<NodeID> RenderGraph::topologicalOrder() const {
     auto nodes = m_dg.TopologicalOrder();
     std::erase_if(nodes, [this](NodeID id) {
