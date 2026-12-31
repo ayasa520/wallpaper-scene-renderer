@@ -500,6 +500,11 @@ private:
         }
 
         context_.object_nodes[model_obj_.id] = root_;
+        if (shared_puppet_pose_.hasPuppet()) {
+            // Child models and particles resolve named attachments against the owning
+            // layer while parsing. The root's node data keeps this pose alive.
+            context_.object_puppets[model_obj_.id] = shared_puppet_pose_.Puppet();
+        }
         context_.scene->AddLayerRuntimeNode(model_obj_.id, root_.get());
         context_.shader_updater->SetNodeData(root_.get(), root_data);
         RegisterLayerSceneState(

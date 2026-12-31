@@ -124,8 +124,8 @@ std::span<const Eigen::Affine3f> WPPuppet::genFrame(WPPuppetLayer& puppet_layer,
         auto& weights = runtime.morph_weights[chunk_index];
         weights.assign(morph_chunks[chunk_index].targets.size(), 0.0f);
         for (const auto& layer : runtime.layers) {
-            if (layer.anim == nullptr || !layer.anim_layer.visible || layer.anim->morph_chunks.empty()) continue;
-            const auto& chunk = layer.anim->morph_chunks[chunk_index];
+            if (!layer.tracks || !layer.anim_layer.visible || layer.tracks->morph_chunks.empty()) continue;
+            const auto& chunk = layer.tracks->morph_chunks[chunk_index];
             const auto& interval = layer.interp_info;
             const float t = static_cast<float>(interval.t);
             for (const auto& curve : chunk.curves) {
@@ -170,11 +170,11 @@ std::span<const Eigen::Affine3f> WPPuppet::genFrame(WPPuppetLayer& puppet_layer,
 
         for (auto& layer : runtime.layers) {
             auto& alayer = layer.anim_layer;
-            if (layer.anim == nullptr || ! alayer.visible) continue;
-            assert(i < layer.anim->bframes_array.size());
-            if (i >= layer.anim->bframes_array.size()) continue;
+            if (!layer.tracks || !alayer.visible) continue;
+            assert(i < layer.tracks->bframes_array.size());
+            if (i >= layer.tracks->bframes_array.size()) continue;
 
-            const auto& track = layer.anim->bframes_array[i];
+            const auto& track = layer.tracks->bframes_array[i];
             const auto& info = layer.interp_info;
             const double blend = alayer.blend;
             const float t = static_cast<float>(info.t);
@@ -183,8 +183,8 @@ std::span<const Eigen::Affine3f> WPPuppet::genFrame(WPPuppetLayer& puppet_layer,
             // participation must not suppress a separately enabled opacity track. Rebuilding
             // from one on each evaluation also makes seek, visibility and blend edits immediate
             // without accumulating opacity across frames or across draw phases.
-            if (track.opacity_enabled && !layer.anim->opacity_curves.empty()) {
-                const auto& values = layer.anim->opacity_curves[i].values;
+            if (track.opacity_enabled && !layer.tracks->opacity_curves.empty()) {
+                const auto& values = layer.tracks->opacity_curves[i].values;
                 const float sampled = values[static_cast<usize>(info.frame_a)] * (1.0f - t) +
                                       values[static_cast<usize>(info.frame_b)] * t;
                 if (alayer.additive) {
@@ -393,6 +393,7 @@ static constexpr void genInterpolationInfo(WPPuppet::Animation::InterpolationInf
                                            double& cur, u32 length, double frame_time,
                                            double max_time) {
     cur          = std::fmod(cur, max_time);
+    if (cur < 0.0) cur += max_time;
     double _rate = cur / frame_time;
 
     info.frame_a = ((uint)_rate) % length;
@@ -405,18 +406,25 @@ double WPPuppet::Animation::EndTime() const noexcept {
     return frame_time * static_cast<double>(length - 1);
 }
 
+idx WPPuppet::Animation::SampleIndex(idx frame) const noexcept {
+    if (frame < length || terminal_sample == TerminalSample::Authored) return frame;
+    return terminal_sample == TerminalSample::First ? 0 : length - 1;
+}
+
 WPPuppet::Animation::InterpolationInfo
 WPPuppet::Animation::getInterpolationInfo(double* cur_time) const {
     InterpolationInfo _info;
     auto&             _cur_time = *cur_time;
 
+    // A range with equal start and end frames is a fixed pose. It still participates in
+    // blending, but has no time interval to wrap or divide by.
+    if (length == 0) {
+        _cur_time = 0.0;
+        return { 0, 0, 0.0 };
+    }
     if (mode == PlayMode::Loop) {
         genInterpolationInfo(_info, _cur_time, (u32)length, frame_time, max_time);
-        // Loop tracks store one terminal pose beyond their frame intervals. The final
-        // interval interpolates toward that authored pose, which can differ from frame
-        // zero. Time wraps only after the interval finishes; wrapping the second sample
-        // early would discard the terminal pose and alter the last part of the motion.
-        _info.frame_b = _info.frame_a + 1;
+        _info.frame_b = SampleIndex(_info.frame_a + 1);
     } else if (mode == PlayMode::Single) {
         // Clamp single-shot layers to the authored end frame so click-triggered animations
         // stay on their last pose instead of wrapping back to the start pose.
@@ -471,7 +479,11 @@ void WPPuppetLayer::prepared(std::span<const AnimationLayer> alayers) {
             auto it = std::find_if(anims.begin(), anims.end(), [&layer](auto& a) {
                 return layer.id == a.id;
             });
-            const bool has_animation = it != anims.end();
+            const auto* clip = it != anims.end() ? std::addressof(*it) : nullptr;
+            const auto* tracks = clip;
+            if (clip && clip->source_range) {
+                tracks = &anims[clip->source_range->animation_index];
+            }
 
             // A single-shot layer can be an intro synchronized with a camera animation.
             // Its mode controls how playback ends. Preserve the initial playback state so
@@ -481,7 +493,8 @@ void WPPuppetLayer::prepared(std::span<const AnimationLayer> alayers) {
             // false->true toggles impossible without reparsing the entire puppet.
             return Layer {
                 .anim_layer = layer,
-                .anim       = has_animation ? std::addressof(*it) : nullptr,
+                .anim       = clip,
+                .tracks     = tracks,
             };
         });
     RefreshBlendState();
@@ -566,6 +579,13 @@ void WPPuppetLayer::updateInterpolation(double time) noexcept {
                 }
             }
             layer.interp_info = layer.anim->getInterpolationInfo(&current_time);
+            // Scripts address the clip's own timeline. Only the pose reads through to
+            // the shared tracks, whose terminal sample can differ from the clip's.
+            if (const auto& range = layer.anim->source_range) {
+                auto& info = layer.interp_info;
+                info.frame_a = layer.tracks->SampleIndex(range->first_frame + info.frame_a);
+                info.frame_b = layer.tracks->SampleIndex(range->first_frame + info.frame_b);
+            }
             layer.anim_layer.cur_time = current_time;
         }
     }

@@ -11,7 +11,7 @@ namespace wallpaper
 inline int32_t ReadVersion(std::string_view prefix, fs::IBinaryStream& file) {
     char str_v[9] { '\0' };
     file.Read(str_v, 9);
-    if (! sstart_with(str_v, prefix)) return 0;
+    if (! sstart_with(std::string_view(str_v, sizeof(str_v)), prefix)) return 0;
 
     char* str_int = str_v + 4;
     int   slot;
