@@ -8,6 +8,7 @@
 #include "Scene/SceneImageEffectLayer.h"
 #include "Scene/SceneNode.h"
 #include "Scene/SceneObject.h"
+#include "WPSceneScriptHost.hpp"
 #include "WPTextLayer.hpp"
 #include "Utils/Eigen.h"
 
@@ -74,6 +75,53 @@ static void TestLayerNodeSlotTriState() {
     scene.ClearAllLayerNodeSlots();
     assert(!scene.HasLayerNodeSlot(3));
     assert(scene.FindLayerIdByNode(&handle) == 0);
+}
+
+static void TestScriptLayerLookupById() {
+    Scene scene;
+    SceneNode target, controller;
+    target.ID() = 1;
+    controller.ID() = 42;
+    scene.SetLayerNode(1, &target);
+    scene.SetLayerNode(42, &controller);
+    scene.SetLayerNode(73, nullptr);
+    scene.layerOrder = { 1, 42, 73 };
+    // The name and index both select the controller, while the ID selects the target.
+    scene.layerNameToId["1"] = 42;
+    scene.layerNameToId["7"] = 42;
+
+    WPSceneScriptRegistration script;
+    script.object_id = 42;
+    script.property_name = "origin";
+    script.value_type = WPDynamicValue::Type::Float3;
+    script.setting.value = WPDynamicValue(std::array<float, 3> {});
+    script.setting.script = R"(
+        let started = false;
+        export function update() {
+            if (started) return thisScene.getLayerByID('1') === null ? new Vec3(9) : new Vec3(-1);
+            started = true;
+            const layer = thisScene.getLayerByID('1');
+            if (scene.getLayerByID() !== undefined || scene.getLayerByID(1) !== null ||
+                scene.getLayerByID({ toString: () => '1' }) !== null ||
+                scene.getLayerByID('7') !== null || scene.getLayerByID('4294967297') !== null ||
+                scene.getLayerByID('73') === null) throw Error('wrong layer ID resolution');
+            layer.origin = new Vec3(3, 4, 5);
+            if (scene.getLayer(1).origin.x !== 0 || scene.getLayer('1').origin.x !== 0 ||
+                scene.getLayerByID('01').origin.x !== 3 ||
+                scene.getLayerByID('1tail').origin.x !== 3) throw Error('wrong layer owner');
+            scene.destroyLayer(layer);
+            return scene.getLayerByID('1').origin;
+        }
+    )";
+    WPSceneScriptHost host(&scene, 1920, 1080);
+    const bool registered = host.RegisterPropertyScript(script);
+    assert(registered);
+    host.Initialize();
+    host.FrameBegin(1.0 / 60.0);
+    assert(target.Translate() == Eigen::Vector3f(3, 4, 5));
+    assert(controller.Translate() == target.Translate());
+    host.FrameBegin(1.0 / 60.0);
+    assert(controller.Translate() == Eigen::Vector3f::Constant(9));
 }
 
 static void TestRuntimeResourceLists() {
@@ -432,6 +480,7 @@ int main() {
     TestLayerIdForNode();
     TestIdentityLifecycle();
     TestLayerNodeSlotTriState();
+    TestScriptLayerLookupById();
     TestRuntimeResourceLists();
     TestCameraLayerState();
     TestEffectBridgeOwnership();

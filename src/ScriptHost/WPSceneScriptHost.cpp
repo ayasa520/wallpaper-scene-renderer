@@ -1271,6 +1271,11 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "      const id = __native.getSceneLayer(nameOrIndex);\n"
         << "      return id > 0 ? createLayerProxy(id) : null;\n"
         << "    },\n"
+        << "    getLayerByID(value) {\n"
+        << "      if (!arguments.length) return undefined;\n"
+        << "      const id = __native.getSceneLayerById(value);\n"
+        << "      return id > 0 ? createLayerProxy(id) : null;\n"
+        << "    },\n"
         << "    destroyLayer(layer) {\n"
         << "      return !!__native.destroySceneLayer(layer);\n"
         << "    },\n"
@@ -6893,6 +6898,23 @@ JSValue NativeGetSceneLayer(JSContext* context, JSValueConst, int argc, JSValueC
     return JS_NewInt32(context, it == opaque->scene->layerNameToId.end() ? 0 : it->second);
 }
 
+JSValue NativeGetSceneLayerById(JSContext* context, JSValueConst, int argc, JSValueConst* argv) {
+    const auto* opaque = GetOpaque(context);
+    if (!opaque || !opaque->scene || argc < 1 || !JS_IsString(argv[0]))
+        return JS_NewInt32(context, 0);
+
+    // IDs use the decimal prefix of a string, independent of names and draw order. Check the
+    // range before narrowing so a large ID cannot wrap to a different live layer.
+    const char* text = JS_ToCString(context, argv[0]);
+    if (!text) return JS_EXCEPTION;
+    const auto id = std::strtoll(text, nullptr, 10);
+    JS_FreeCString(context, text);
+    if (id <= 0 || id > std::numeric_limits<int32_t>::max()) return JS_NewInt32(context, 0);
+
+    const auto layer_id = static_cast<int32_t>(id);
+    return JS_NewInt32(context, opaque->scene->HasLayerNodeSlot(layer_id) ? layer_id : 0);
+}
+
 JSValue NativeGetSceneLayerIndex(JSContext* context, JSValueConst, int argc, JSValueConst* argv) {
     auto* opaque = GetOpaque(context);
     if (opaque == nullptr || opaque->scene == nullptr || argc < 1) return JS_NewInt32(context, -1);
@@ -9359,6 +9381,10 @@ WPSceneScriptHost::WPSceneScriptHost(Scene* scene, int32_t output_width, int32_t
                       m_impl->native_bridge,
                       "getSceneLayer",
                       JS_NewCFunction(context, NativeGetSceneLayer, "getSceneLayer", 1));
+    JS_SetPropertyStr(context,
+                      m_impl->native_bridge,
+                      "getSceneLayerById",
+                      JS_NewCFunction(context, NativeGetSceneLayerById, "getSceneLayerById", 1));
     JS_SetPropertyStr(context,
                       m_impl->native_bridge,
                       "destroySceneLayer",
