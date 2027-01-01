@@ -338,6 +338,10 @@ public:
     std::vector<WPSceneScriptRegistration> scriptRegistrations;
     std::vector<WPSceneScriptRegistration> propertyAnimationRegistrations;
     std::vector<int32_t>                 layerOrder;
+    // Only the main perspective draw can reorder transparent owners. Keep the graph's
+    // order separate from the scene list used by scripts, compositions and reflections.
+    bool                                 transparentSorting { false };
+    std::vector<int32_t>                 transparentLayerOrder;
     // Authored objects by layer id. unique_ptr keeps SceneObject addresses stable so script-host
     // callers may hold pointers to an object's image runtime state across rehashes.
     std::unordered_map<int32_t, std::unique_ptr<SceneObject>> sceneObjects;

@@ -452,6 +452,11 @@ private:
     void RefreshRenderGraphIfNeeded() {
         if (!m_scene) return;
 
+        // A moving camera or layer can reverse two draws without changing either material.
+        // Rebuild their framebuffer dependencies only when the relative order changes.
+        if (!m_scene->renderGraphTopologyDirty && TransparentLayerOrderChanged(*m_scene))
+            m_scene->MarkRenderGraphTopologyDirty();
+
         // Scripts and camera zoom can change the projected density without a graph
         // edit. Resolve any changed source dimensions first, then test the final
         // placement for this frame before taking the clean-graph fast path.

@@ -4375,6 +4375,7 @@ void FillSceneObjectIdentityFor(Scene& scene, const ValueT& value) {
         scene.SetLayerParentBinding(value.id, value.parent, value.attachment);
         if constexpr (std::is_same_v<ValueT, wpscene::WPImageObject>) {
             object.SetKind(SceneObjectKind::Image);
+            object.SetSortInScreenSpace(value.fullscreen || value.projectlayer);
             object.SetEffectCount(static_cast<int32_t>(value.effects.size()));
             object.SetPassthrough(value.config.passthrough);
         } else if constexpr (std::is_same_v<ValueT, wpscene::WPParticleObject>) {
@@ -4394,6 +4395,15 @@ void FillSceneObjectIdentityFor(Scene& scene, const ValueT& value) {
                                                  : SceneObjectKind::Empty);
         }
     }
+}
+
+void LoadLayerSortOrder(Scene& scene, const nlohmann::json& json) {
+    if (!json.contains("sortorder")) return;
+    int32_t id = 0;
+    int32_t order = 0;
+    GET_JSON_NAME_VALUE_NOWARN(json, "id", id);
+    GET_JSON_NAME_VALUE_NOWARN(json, "sortorder", order);
+    if (auto* owner = scene.FindSceneObject(id)) owner->SetSortOrder(order);
 }
 
 void FillSceneObjectIdentity(Scene& scene, const WPObjectVar& obj) {
@@ -4625,6 +4635,7 @@ bool wallpaper::CreateDynamicSceneLayer(
 
     scene.layerOrder.push_back(layer_id);
     scene.SetLayerNode(layer_id, layer_node);
+    LoadLayerSortOrder(scene, normalized_object_json);
     scene.SetLayerInitialConfigJson(layer_id, normalized_object_json.dump());
     RegisterSceneScriptsForObject(context, normalized_object_json);
     std::string layer_name = layer_node != nullptr
@@ -4818,6 +4829,7 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     };
     const bool authored_bloom = authored_flag_enabled("bloom");
     const bool authored_hdr = authored_flag_enabled("hdr");
+    context.scene->transparentSorting = authored_flag_enabled("transparentsorting");
     context.scene->hdrMaterialsEligible = authored_bloom && authored_hdr;
     LOG_INFO("SceneMaterialQuality: quality=%d authored-bloom=%s authored-hdr=%s hdr-materials=%s",
              options.postprocessing_quality, authored_bloom ? "true" : "false",
@@ -4829,7 +4841,10 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     }
     // A path can appear after the image or text that uses it. Determine the
     // geometry before constructing the layer's private source and publication.
-    for (const auto& obj : *objects) LoadMotionPath(context, obj);
+    for (const auto& obj : *objects) {
+        LoadLayerSortOrder(*context.scene, obj);
+        LoadMotionPath(context, obj);
+    }
     for (const auto& obj : *objects) LoadPathDeformation(context, obj);
     context.scene->has3dModels  = has_3d_models;
     context.scene->soundManager = &sm;

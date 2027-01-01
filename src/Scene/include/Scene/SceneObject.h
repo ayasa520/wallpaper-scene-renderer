@@ -97,6 +97,11 @@ public:
     SceneObjectKind Kind() const { return m_kind; }
     void            SetKind(SceneObjectKind kind) { m_kind = kind; }
 
+    int32_t SortOrder() const { return m_sort_order; }
+    void    SetSortOrder(int32_t order) { m_sort_order = order; }
+    bool    SortInScreenSpace() const { return m_sort_in_screen_space; }
+    void    SetSortInScreenSpace(bool enabled) { m_sort_in_screen_space = enabled; }
+
     const std::string& Name() const { return m_name; }
     void               SetName(std::string name) { m_name = std::move(name); }
 
@@ -325,6 +330,8 @@ public:
 private:
     int32_t         m_id { 0 };
     SceneObjectKind m_kind { SceneObjectKind::Empty };
+    int32_t         m_sort_order { 0 };
+    bool            m_sort_in_screen_space { false };
     std::string     m_name;
 
     std::array<float, 3> m_origin { 0.0f, 0.0f, 0.0f };

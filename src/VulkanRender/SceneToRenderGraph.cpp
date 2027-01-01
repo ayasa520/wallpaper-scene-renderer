@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -448,6 +449,48 @@ static bool HasCompositionAncestor(const Scene& scene, const SceneObject& object
     return false;
 }
 
+static bool IsTransparentBlend(BlendMode blend) {
+    return blend == BlendMode::Translucent || blend == BlendMode::Additive;
+}
+
+static bool IsTransparentDraw(const Scene& scene, SceneNode* node) {
+    const auto* owner = scene.FindSceneObject(NodeLayerId(scene, node));
+    if (!owner) return false;
+    if (owner->Kind() == SceneObjectKind::Particle || owner->Kind() == SceneObjectKind::Text)
+        return true;
+    // A private image source may disable blending while the completed layer still blends
+    // into the scene. Keep its entire effect sequence in the destination's phase.
+    if (const auto* effect = scene.FindImageEffectLayer(owner->Id()))
+        return IsTransparentBlend(effect->FinalBlend());
+    return HasRenderableMeshMaterial(node) && IsTransparentBlend(node->Mesh()->Material()->blenmode);
+}
+
+// The signed order takes priority over depth. Project the live layer origin, independent of
+// its parent or bone, and put screen-space effects after finite depths in the same group.
+static std::pair<int32_t, float> TransparentSortKey(const SceneObject& object,
+                                                    const Eigen::Vector3f& forward) {
+    float distance = std::numeric_limits<float>::infinity();
+    if (!object.SortInScreenSpace() && object.RuntimeTransform()) {
+        const float depth = forward.dot(object.RuntimeTransform()->Translate());
+        if (std::isfinite(depth)) distance = -depth;
+    }
+    return { object.SortOrder(), distance };
+}
+
+bool wallpaper::TransparentLayerOrderChanged(const Scene& scene) {
+    if (scene.transparentLayerOrder.size() < 2 || !scene.activeCamera) return false;
+    const Eigen::Vector3f forward = scene.activeCamera->GetDirection().cast<float>();
+    std::optional<std::pair<int32_t, float>> previous;
+    for (const auto id : scene.transparentLayerOrder) {
+        const auto* owner = scene.FindSceneObject(id);
+        if (!owner) return true;
+        const auto key = TransparentSortKey(*owner, forward);
+        if (previous && key < *previous) return true;
+        previous = key;
+    }
+    return false;
+}
+
 static std::vector<OrderedRenderGraphChild> OrderedRenderGraphChildren(
     SceneNode* node, ExtraInfo& extra) {
     std::vector<OrderedRenderGraphChild> children;
@@ -455,6 +498,8 @@ static std::vector<OrderedRenderGraphChild> OrderedRenderGraphChildren(
 
     auto& scene = *extra.scene;
     const bool scene_list = node == scene.sceneGraph.get();
+    const bool sort_transparent = scene_list && scene.transparentSorting &&
+        !scene.cameraOrthographic && scene.activeCamera;
     const auto* owner = scene.FindSceneObject(NodeLayerId(scene, node));
     const bool owner_visit = owner != nullptr && owner->LayerNode() == node;
     size_t sequence = 0;
@@ -482,6 +527,16 @@ static std::vector<OrderedRenderGraphChild> OrderedRenderGraphChildren(
             if (child_owner == nullptr || child_owner->LayerNode() == nullptr) continue;
             if (scene_list ? HasCompositionAncestor(scene, *child_owner)
                            : child_owner->ParentId() != owner->Id()) continue;
+            if (sort_transparent && child_owner->Kind() == SceneObjectKind::Model) {
+                // A model root only groups its chunk resources. Schedule each chunk in its own
+                // material's phase, retaining its physical parent for transforms and visibility.
+                // The child walk excludes attached layers, which have their own scene-list slot.
+                for (auto chunk : OrderedRenderGraphChildren(child_owner->LayerNode(), extra)) {
+                    chunk.sequence = sequence++;
+                    children.push_back(chunk);
+                }
+                continue;
+            }
             children.push_back(OrderedRenderGraphChild {
                 .node = child_owner->LayerNode(),
                 .authored = true,
@@ -498,6 +553,22 @@ static std::vector<OrderedRenderGraphChild> OrderedRenderGraphChildren(
         if (lhs_index != rhs_index) return lhs_index < rhs_index;
         return lhs.sequence < rhs.sequence;
     });
+    if (scene_list) scene.transparentLayerOrder.clear();
+    if (sort_transparent) {
+        const auto first = std::stable_partition(children.begin(), children.end(),
+            [&scene](const auto& child) { return !IsTransparentDraw(scene, child.node); });
+        const Eigen::Vector3f forward = scene.activeCamera->GetDirection().cast<float>();
+        const auto key = [&](const auto& child) {
+            return TransparentSortKey(*scene.FindSceneObject(NodeLayerId(scene, child.node)), forward);
+        };
+        std::stable_sort(first, children.end(),
+            [&](const auto& lhs, const auto& rhs) { return key(lhs) < key(rhs); });
+        for (auto it = first; it != children.end(); ++it) {
+            const auto id = NodeLayerId(scene, it->node);
+            if (scene.transparentLayerOrder.empty() || scene.transparentLayerOrder.back() != id)
+                scene.transparentLayerOrder.push_back(id);
+        }
+    }
     return children;
 }
 
@@ -627,7 +698,7 @@ static void AddDrawPassImpl(SceneDraw draw, std::string_view output, i32 imgId, 
                 options.depth_test_override.value_or(material->depthTest);
             pdesc.depth_write = pdesc.depth_test &&
                 options.depth_write_override.value_or(material->depthWrite) &&
-                blend != BlendMode::Translucent && blend != BlendMode::Additive;
+                !IsTransparentBlend(blend);
             pdesc.clear_depth = clear_model_depth || output_key == SpecTex_VolumetricsBack;
             if (output_key == SpecTex_Default && pdesc.depth_write) {
                 extra.depth_snapshot_dirty = true;

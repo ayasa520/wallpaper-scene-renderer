@@ -1,6 +1,7 @@
 #include "CustomShaderPass.hpp"
 #include "RenderGraph/RenderGraph.hpp"
 #include "Scene/Scene.h"
+#include "Scene/SceneCamera.h"
 #include "Scene/SceneMesh.h"
 #include "Scene/SceneNode.h"
 #include "TextPass.hpp"
@@ -8,6 +9,8 @@
 
 #include <array>
 #include <cstdlib>
+#include <string>
+#include <vector>
 
 using namespace wallpaper;
 
@@ -155,7 +158,74 @@ static bool ReuseShaderDraw() {
     return !overridden.canReuseForResidency(ShaderDrawCore(request));
 }
 
+static bool TransparentSceneOrder() {
+    Scene scene;
+    SceneCamera camera(1.0f, 0.1f, 500.0f, 60.0f);
+    scene.activeCamera = &camera;
+    scene.cameraOrthographic = false;
+    scene.shadows.quality = 0;
+    auto layer = [&](int32_t id, SceneObjectKind kind, float z) {
+        auto node = std::make_shared<SceneNode>();
+        node->ID() = id;
+        node->SetTranslate({ 0, 0, z });
+        scene.sceneGraph->AppendChild(node);
+        scene.EnsureSceneObject(id).SetKind(kind);
+        scene.SetLayerNode(id, node.get());
+        scene.layerOrder.push_back(id);
+        return node;
+    };
+    auto mesh = [](const auto& node, std::string name, BlendMode blend) {
+        SceneMaterial material;
+        material.name = std::move(name);
+        material.blenmode = blend;
+        node->AddMesh(std::make_shared<SceneMesh>());
+        node->Mesh()->AddMaterial(std::move(material));
+    };
+    auto particle = layer(1, SceneObjectKind::Particle, -4);
+    mesh(particle, "particle", BlendMode::Normal);
+    auto model = layer(2, SceneObjectKind::Model, -8);
+    for (auto blend : { BlendMode::Normal, BlendMode::Translucent }) {
+        auto chunk = std::make_shared<SceneNode>();
+        chunk->ID() = model->ID();
+        model->AppendChild(chunk);
+        mesh(chunk, blend == BlendMode::Normal ? "solid" : "glass", blend);
+        chunk->Mesh()->Material()->modelRenderState.emplace();
+    }
+    mesh(layer(3, SceneObjectKind::Image, -100), "screen", BlendMode::Translucent);
+    scene.FindSceneObject(3)->SetSortInScreenSpace(true);
+    mesh(layer(4, SceneObjectKind::Image, -4), "glow", BlendMode::Additive);
+    mesh(layer(5, SceneObjectKind::Image, -2), "coverage", BlendMode::AlphaToCoverage);
+    mesh(layer(6, SceneObjectKind::Particle, -1), "early", BlendMode::Additive);
+    scene.FindSceneObject(6)->SetSortOrder(-1);
+
+    using Order = std::vector<std::string>;
+    const auto order = [&] {
+        auto graph = sceneToRenderGraph(scene);
+        Order draws;
+        for (auto id : graph->topologicalOrder()) {
+            auto* pass = graph->getPassNode(id);
+            if (pass->type() == rg::PassNode::Type::CustomShader) draws.emplace_back(pass->name());
+        }
+        return draws;
+    };
+    const Order authored { "particle", "solid", "glass", "screen", "glow", "coverage", "early" };
+    if (order() != authored || TransparentLayerOrderChanged(scene)) return false;
+    scene.transparentSorting = true;
+    if (order() != Order { "solid", "coverage", "early", "glass", "particle", "glow", "screen" } ||
+        TransparentLayerOrderChanged(scene)) return false;
+    particle->SetTranslate({ 0, 0, -12 });
+    if (!TransparentLayerOrderChanged(scene) ||
+        order() != Order { "solid", "coverage", "early", "particle", "glass", "glow", "screen" })
+        return false;
+    camera.SetExplicitView({ 0, 0, -20 }, { 0, 0, 0 }, { 0, 1, 0 });
+    if (!TransparentLayerOrderChanged(scene) ||
+        order() != Order { "solid", "coverage", "early", "glow", "glass", "particle", "screen" })
+        return false;
+    scene.cameraOrthographic = true;
+    return order() == authored && !TransparentLayerOrderChanged(scene);
+}
+
 int main() {
     return ResizeEffectChain(1) && ResizeEffectChain(2) && EmptyParticleDraw() &&
-           ReuseShaderDraw() ? EXIT_SUCCESS : EXIT_FAILURE;
+           ReuseShaderDraw() && TransparentSceneOrder() ? EXIT_SUCCESS : EXIT_FAILURE;
 }
