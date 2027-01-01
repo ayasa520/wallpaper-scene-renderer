@@ -79,14 +79,12 @@ void PopulateTextureBindingsFromReflection(wallpaper::vulkan::ShaderDrawData& de
     }
 }
 
-// Mesh primitive and index presence are the complete input-assembly contract. Warmup and real
-// preparation must derive the same value so their pipeline keys match the pipeline actually used.
+// Warmup and draw preparation must use the same topology, independent of index storage.
 VkPrimitiveTopology ToTopology(const wallpaper::SceneMesh& mesh) {
     switch (mesh.Primitive()) {
     case wallpaper::MeshPrimitive::POINT: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-    case wallpaper::MeshPrimitive::TRIANGLE:
-        return mesh.IndexCount() > 0 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
-                                     : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    case wallpaper::MeshPrimitive::TRIANGLE: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    case wallpaper::MeshPrimitive::TRIANGLE_STRIP: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     }
     assert(false);
     return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;

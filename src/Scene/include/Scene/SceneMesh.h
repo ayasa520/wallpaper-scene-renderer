@@ -63,7 +63,7 @@ public:
 	std::size_t VertexCount() const { return m_data->vertexArrays.size(); }
 	std::size_t IndexCount() const { return m_data->indexArrays.size(); }
 
-	MeshPrimitive Primitive() const { return m_primitive; }
+	MeshPrimitive Primitive() const { return m_data->primitive; }
 	uint32_t PointSize() const { return m_pointSize; }
 
 	bool Dynamic() const { return m_dynamic || IsPathStrip(); }
@@ -129,7 +129,7 @@ public:
 		m_material = std::make_shared<SceneMaterial>(material);
 	}
 
-	void SetPrimitive(MeshPrimitive v) {  m_primitive = v; }
+	void SetPrimitive(MeshPrimitive v) { m_data->primitive = v; }
 	void SetPointSize(uint32_t v) { m_pointSize = v; }
 
 	// File mdl chunks own exact-size GPU VB/IB pairs. Generated image cards stay on the
@@ -181,6 +181,9 @@ private:
 
 	struct Data {
 		std::atomic<uint64_t> revision { NextDataRevision() };
+		// Draw wrappers share the vertex order as well as the buffers. Both script models
+		// and text cards can omit indices, but only the cards use a triangle strip.
+		MeshPrimitive primitive { MeshPrimitive::TRIANGLE };
 		std::vector<SceneVertexArray> vertexArrays;
 		std::vector<SceneIndexArray> indexArrays;
 		MaskedDrawPlan maskedDraw;
@@ -196,7 +199,6 @@ private:
 	};
 
 	uint32_t m_id { std::numeric_limits<uint32_t>::max() };
-	MeshPrimitive m_primitive {MeshPrimitive::TRIANGLE};
 	uint32_t m_pointSize {1};
 	bool m_dynamic;
 	std::atomic<bool> m_dirty;

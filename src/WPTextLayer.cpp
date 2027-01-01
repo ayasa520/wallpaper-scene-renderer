@@ -2116,6 +2116,7 @@ void RebuildTextMesh(SceneMesh* mesh, std::array<float, 2> size,
         4);
     vertex.SetVertex(WE_IN_POSITION, pos);
     vertex.SetVertex(WE_IN_TEXCOORD, texcoord);
+    rebuilt.SetPrimitive(MeshPrimitive::TRIANGLE_STRIP);
     rebuilt.AddVertexArray(std::move(vertex));
     mesh->ChangeMeshDataFrom(rebuilt);
     mesh->SetDirty();

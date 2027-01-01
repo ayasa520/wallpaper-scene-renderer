@@ -1476,6 +1476,7 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         materialShader.constValues[el.first] = el.second;
     }
     SelectCompiledMaterialDescriptors(materialShader, *pWPShaderInfo, accessed_uniforms);
+    result.uses_color4 = accessed_uniforms.contains("g_Color4");
     material.customShader = materialShader;
     material.name         = wpmat.shader;
     // Runtime proxies, cold constants and dynamic registrations share the selected descriptor

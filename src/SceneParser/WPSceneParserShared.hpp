@@ -80,6 +80,7 @@ enum class GeometryStagePolicy {
 
 struct MaterialLoadResult {
     bool geometry_stage_loaded { false };
+    bool uses_color4 { false };
     // Card geometry can still depend on a texture even when the compiled
     // program does not sample it. Keep this independent of descriptor liveness.
     bool primary_sprite { false };

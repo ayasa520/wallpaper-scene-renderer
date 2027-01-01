@@ -7,12 +7,15 @@
 #include "Scene/SceneLight.hpp"
 #include "Scene/ImageCard.hpp"
 #include "Scene/SceneCamera.h"
+#include "Scene/SceneModelData.h"
+#include "Scene/SceneNode.h"
 #include "Scene/ShadowAtlas.hpp"
 #include "Scene/SpriteCoverage.hpp"
 #include "Vulkan/Shader.hpp"
 #include "SceneParser/BuiltinImageShaders.hpp"
 #include "SceneParser/BuiltinPrograms.hpp"
 #include "SceneParser/BuiltinClassicShaders.hpp"
+#include "SceneParser/WPSceneParserShared.hpp"
 #include "wpscene/WPMaterial.h"
 #include "Fs/SharedAssetsFs.h"
 
@@ -670,6 +673,69 @@ void test_builtin_layouts() {
     auto mesh = FindBuiltinModelShader(vfs, material, &texture, rig);
     check(mesh && compile_builtin(vfs, *mesh, rig) == Set<uint> { 0 },
           "cannot compile skinned model");
+}
+
+void test_generated_meshes() {
+    fs::VFS vfs;
+    auto project = std::make_unique<TestHeaders>();
+    auto& files = project->headers;
+    files["/materials/triangles.json"] = R"({"passes":[{"shader":"triangles"}]})";
+    files["/shaders/triangles.vert"] = vertex;
+    files["/shaders/triangles.frag"] = R"(
+        uniform vec4 g_Color4;
+        void main() { gl_FragColor = g_Color4; }
+    )";
+    files["/materials/tinted.json"] = R"({"passes":[{"shader":"tinted"}]})";
+    files["/shaders/tinted.vert"] = vertex;
+    files["/shaders/tinted.frag"] = R"(
+        uniform vec4 g_Color4; // {"material":"tint","default":"0.125 0.25 0.5 0.75"}
+        void main() { gl_FragColor = g_Color4; }
+    )";
+    check(vfs.Mount("/assets", std::move(project)), "cannot mount model material");
+
+    ParseContext context {};
+    context.vfs = &vfs;
+    context.scene = std::make_shared<Scene>();
+    WPShaderValueUpdater updater(context.scene.get());
+    context.shader_updater = &updater;
+    SceneModelDataUpdate data;
+    auto& shape = data.shapes.emplace_back();
+    shape.material = "materials/triangles.json";
+    shape.vertex_format = ModelVertexAttributes().front().mask;
+    shape.vertex_buffer = std::vector<float> {
+        -3, 0, 0, -1, 0, 0, -2, 1, 0,
+         1, 0, 0,  3, 0, 0,  2, 1, 0,
+    };
+    data.shapes.push_back(shape);
+    data.shapes.back().material = "materials/tinted.json";
+    std::string error;
+    const auto model = SceneModelData::Create(data, error);
+    check(model != nullptr, "cannot create unindexed model");
+    WPModelObject object;
+    object.id = 1;
+    object.model_token = context.scene->modelData.Register(model);
+    ParseModelObj(context, object);
+    const auto& chunks = context.object_nodes.at(object.id)->GetChildren();
+    check(chunks.size() == 2, "missing generated model chunk");
+    const auto* mesh = chunks.front()->Mesh();
+    check(mesh && mesh->IndexCount() == 0 && mesh->Primitive() == MeshPrimitive::TRIANGLE,
+          "generated triangles lost their vertex order");
+    const auto& defaults = mesh->Material()->customShader.shader->default_uniforms;
+    const auto& color = defaults.at("g_Color4");
+    check(color.size() == 4 && color[0] == 1 && color[1] == 1 && color[2] == 1 && color[3] == 1,
+          "a model without an image owner must preserve texture and vertex colors");
+    const auto& tinted = chunks.back()->Mesh()->Material()->customShader.shader->default_uniforms;
+    const auto& tint = tinted.at("g_Color4");
+    check(tint.size() == 4 && tint[0] == 0.125f && tint[1] == 0.25f && tint[2] == 0.5f &&
+              tint[3] == 0.75f, "model color fallback replaced a shader default");
+
+    SceneTextPrimitive text;
+    text.layout.visible_display_size = { 40, 20 };
+    SceneMesh card, draw;
+    RebuildTextPrimitiveVisibleMesh(&card, text);
+    draw.ChangeMeshDataFrom(card);
+    check(draw.IndexCount() == 0 && draw.Primitive() == MeshPrimitive::TRIANGLE_STRIP,
+          "shared text card lost its triangle strip");
 }
 
 void test_builtin_models() {
@@ -1455,6 +1521,7 @@ int main(int argc, char** argv) {
     test_builtin_images();
     test_classic_materials();
     test_builtin_layouts();
+    test_generated_meshes();
     test_builtin_models();
     test_builtin_particles();
     test_builtin_volumes();

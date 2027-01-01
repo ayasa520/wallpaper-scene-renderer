@@ -270,18 +270,21 @@ public:
                 node_data.morph_chunk_index = chunk.morph_chunk_index;
             }
         }
-        if (! LoadMaterial(*context_.vfs,
-                           effective_material,
-                           context_.scene.get(),
-                           &material,
-                           &node_data,
-                           context_.user_properties,
-                           &shader_info)) {
+        const auto loaded = LoadMaterial(*context_.vfs, effective_material, context_.scene.get(),
+                                         &material, &node_data, context_.user_properties, &shader_info);
+        if (!loaded) {
             LOG_ERROR("ModelMaterialLoad: shader load failed layer=%d name='%s' material='%s'",
                       model_obj_.id,
                       model_obj_.name.c_str(),
                       source->path.c_str());
             return false;
+        }
+
+        // Model chunks can use image shaders without an image layer providing tint and opacity.
+        // Keep texture and vertex colors intact unless the program or material supplies a value.
+        if (loaded->uses_color4) {
+            material.customShader.shader->default_uniforms.try_emplace(
+                "g_Color4", std::array { 1.0f, 1.0f, 1.0f, 1.0f });
         }
 
         const auto version = shader_info.combos.find("SHADERVERSION");
