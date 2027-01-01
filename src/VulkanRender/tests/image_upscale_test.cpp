@@ -5,6 +5,7 @@
 #include "Scene/SceneImageSource.h"
 #include "Scene/SceneNode.h"
 #include "SpriteAnimation.hpp"
+#include "Video/Upscale.hpp"
 #include "WPShaderValueUpdater.hpp"
 
 #include <cstdlib>
@@ -14,7 +15,7 @@ using namespace wallpaper;
 
 int main() {
     Scene scene;
-    scene.imageUpscale = 1;
+    scene.imageUpscale = video::Upscale::CFast;
     scene.physicalOutputExtent = { 640, 360 };
     scene.shaderValueUpdater = std::make_unique<WPShaderValueUpdater>(&scene);
     auto& camera = scene.cameras["global"];
@@ -71,6 +72,27 @@ int main() {
     frame("parent magnified", true);
     parent->SetScale({ 1, 1, 1 });
     frame("parent restored", true);
+
+    // The graph must select the same target as the texture binding. A small
+    // stretch can affect just one axis. Fixed 2x models stay active even on
+    // a shrinking layer, and a video uses its own independent selection.
+    scene.imageUpscale = video::Upscale::Easu;
+    child->SetScale({ 1, 1.1f, 1 });
+    frame("vertical FSR", true);
+    child->SetScale({ .9f, .9f, 1 });
+    frame("native FSR", true);
+    scene.imageUpscale = video::Upscale::Cunny3x12;
+    frame("fixed image reconstruction", true);
+    scene.videoUpscale = video::Upscale::Nis20;
+    texture.isVideo = true;
+    frame("native NIS", true);
+    child->SetScale({ 1.1f, 1, 1 });
+    frame("horizontal NIS", true);
+    child->SetScale({ 1, 1, 1 });
+    texture.isVideo = false;
+    scene.videoUpscale = video::Upscale::Off;
+    scene.imageUpscale = video::Upscale::CFast;
+    frame("native Anime4K", true);
 
     const SceneRenderTarget target {
         .width = 128, .height = 128, .mapWidth = 128, .mapHeight = 128, .allowReuse = true

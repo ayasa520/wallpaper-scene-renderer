@@ -48,7 +48,7 @@ if(BUILD_TESTING)
     add_test(NAME composition_target COMMAND composition_target_test)
 
     add_executable(image_upscale_test tests/image_upscale_test.cpp)
-    target_link_libraries(image_upscale_test PRIVATE wpVulkanRender wpScene wescene-renderer)
+    target_link_libraries(image_upscale_test PRIVATE wpVulkanRender wpScene wpUpscale wescene-renderer)
     add_test(NAME image_upscale COMMAND image_upscale_test)
 
     add_executable(layer_destination_test tests/layer_destination_test.cpp)

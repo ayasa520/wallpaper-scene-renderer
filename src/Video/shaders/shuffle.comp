@@ -1,0 +1,31 @@
+// Each feature vector contains four samples in top-left row order. ArtCNN
+// predicts absolute luma, while Anime4K predicts a correction to bilinear RGB.
+#if defined(ARTCNN) || defined(DIRECT)
+layout(binding=1, rgba8) uniform writeonly image2D dst;
+#else
+layout(binding=1, rgba16f) uniform writeonly image2D dst;
+#endif
+
+void main() {
+    ivec2 p = invocation + ivec2(0, 2 * band.first);
+    if (p.x >= imageSize(dst).x || p.y >= 2 * band.end) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(imageSize(dst));
+    vec4 base = textureLod(inputs[0], uv, 0);
+    ivec2 pos = p / 2 - ivec2(0, band.origin);
+    int index = (p.y % 2) * 2 + (p.x % 2);
+    float value = texelFetch(inputs[1], pos, 0)[index];
+#ifdef ARTCNN
+    base.rgb += clamp(value, 0.0, 1.0) - dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
+#elif defined(RGB_RESIDUAL)
+    base.rgb += vec3(value, texelFetch(inputs[2], pos, 0)[index],
+                     texelFetch(inputs[3], pos, 0)[index]);
+#else
+    base.rgb += value;
+#endif
+#ifdef DIRECT
+    float limit = textureLod(inputs[5], uv, 0).r;
+    base.rgb -= max(dot(base.rgb, vec3(0.299, 0.587, 0.114)) - limit, 0.0);
+    base.a = textureLod(inputs[4], uv, 0).a;
+#endif
+    imageStore(dst, p, base);
+}

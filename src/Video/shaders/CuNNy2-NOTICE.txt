@@ -1,0 +1,12 @@
+CuNNy NVL models
+Copyright (c) 2024 funnyplanter
+https://github.com/funnyplanter/CuNNy/tree/906031b/pretrained
+
+The nine NVL checkpoints are distributed under GNU LGPL version 3.
+See CuNNy2-LICENSE.txt and CuNNy2-GPL.txt.
+
+Vivid compiles the checkpoints to separate, replaceable Vulkan shaders.
+The model inputs and generator are in src/Video/shaders in the
+wallpaper-scene-renderer source tree. Build wpUpscale to reproduce the
+CuNNy2 directory and replace the corresponding files before starting
+the renderer.

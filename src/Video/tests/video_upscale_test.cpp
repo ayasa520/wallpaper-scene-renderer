@@ -14,10 +14,10 @@ namespace
 // Both dimensions leave a partial workgroup. The repeating pattern crosses
 // several band boundaries; every interior period must render identically.
 constexpr uint32_t width = 37, height = 1031, period = 31;
-constexpr size_t   pixels = width * height;
-constexpr size_t   mip_offset = 5 * pixels;
-using Pixel               = std::array<uint8_t, 4>;
-using Frame               = std::vector<Pixel>;
+constexpr size_t   pixels     = width * height;
+constexpr size_t   mip_offset = 17 * pixels;
+using Pixel                   = std::array<uint8_t, 4>;
+using Frame                   = std::vector<Pixel>;
 
 struct Fixture {
     VkInstance       instance {};
@@ -127,7 +127,9 @@ struct Fixture {
     }
 
     Frame run(int mode, bool enlarge, VkExtent2D content = { width, height },
-              uint32_t mip_levels = 1) {
+              uint32_t mip_levels = 1, VkExtent2D target = {}) {
+        g_test_message(
+            "mode %d, enlarge %d, target %ux%u", mode, enlarge, target.width, target.height);
         VkResult status;
         auto     effect = Upscale::Create(gpu,
                                           device,
@@ -137,12 +139,15 @@ struct Fixture {
                                           { width, height },
                                           VK_FORMAT_R8G8B8A8_UNORM,
                                           status,
-                                          { VK_NULL_HANDLE, content, mip_levels });
-        if (mode == 1 && ! effect && status == VK_ERROR_FEATURE_NOT_PRESENT) return {};
+                                          { VK_NULL_HANDLE, content, mip_levels, target });
+        if (mode == Upscale::CFast && ! effect && status == VK_ERROR_FEATURE_NOT_PRESENT) return {};
         g_assert_cmpint(status, ==, VK_SUCCESS);
         g_assert_nonnull(effect.get());
-        const auto scale = effect->Scale();
-        g_assert_cmpuint(scale, ==, enlarge ? 2 : 1);
+        const auto extent = effect->Extent();
+        g_assert_true(effect->Enlarged() == enlarge);
+        g_assert_cmpuint(extent.width, ==, target.width ? target.width : width * (enlarge ? 2 : 1));
+        g_assert_cmpuint(
+            extent.height, ==, target.height ? target.height : height * (enlarge ? 2 : 1));
         g_assert_cmpint(vkResetCommandPool(device, pool, 0), ==, VK_SUCCESS);
         VkCommandBufferBeginInfo begin { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         g_assert_cmpint(vkBeginCommandBuffer(cmd, &begin), ==, VK_SUCCESS);
@@ -153,14 +158,15 @@ struct Fixture {
         vkCmdCopyBufferToImage(cmd, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
         effect->Record(cmd);
         copy.bufferOffset = pixels * sizeof(Pixel);
-        copy.imageExtent  = { width * scale, height * scale, 1 };
+        copy.imageExtent  = { extent.width, extent.height, 1 };
         vkCmdCopyImageToBuffer(
             cmd, effect->Output(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
         if (mip_levels > 1) {
             copy.bufferOffset              = mip_offset * sizeof(Pixel);
             copy.imageSubresource.mipLevel = mip_levels - 1;
-            copy.imageExtent = { std::max(1u, width * scale >> (mip_levels - 1)),
-                                 std::max(1u, height * scale >> (mip_levels - 1)), 1 };
+            copy.imageExtent               = { std::max(1u, extent.width >> (mip_levels - 1)),
+                                               std::max(1u, extent.height >> (mip_levels - 1)),
+                                               1 };
             vkCmdCopyImageToBuffer(
                 cmd, effect->Output(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
         }
@@ -193,7 +199,8 @@ struct Fixture {
         g_assert_cmpuint(effect->Bytes(), >, 0);
         g_assert_cmpuint(effect->Bytes(), <, bytes);
         auto       out    = mapped + pixels;
-        const auto stride = width * scale;
+        const auto stride = extent.width;
+        const auto scale  = extent.height % height ? 0 : extent.height / height;
         // Ignore the physical image edges. Interior rows see identical
         // input over the full receptive field of both networks. Normalized
         // texture coordinates may differ by one UNORM step after filtering.
@@ -208,14 +215,41 @@ struct Fixture {
         if (! enlarge) {
             for (size_t i = 0; i < pixels; ++i) g_assert_cmpuint(out[i][3], ==, mapped[i][3]);
         }
-        return { out, out + pixels * scale * scale };
+        return { out, out + extent.width * extent.height };
     }
 };
 
 void CheckThreshold() {
-    g_assert_false(Upscale::Needed(100, 100, 120, 121));
-    g_assert_false(Upscale::Needed(100, 100, 121, 120));
-    g_assert_true(Upscale::Needed(100, 100, 121, 121));
+    constexpr VkExtent2D size { 100, 100 };
+    for (int mode = Upscale::Off; mode <= Upscale::CAHQ; ++mode) {
+        g_assert_false(Upscale::Enlarges(size, Upscale::Target(mode, size, 150, 120)));
+        g_assert_false(Upscale::Enlarges(size, Upscale::Target(mode, size, 120, 150)));
+        g_assert_true(Upscale::Enlarges(size, Upscale::Target(mode, size, 121, 121)) ==
+                      (mode != Upscale::Off));
+    }
+    for (int mode = Upscale::C4F16; mode <= Upscale::LastMode; ++mode) {
+        const bool fixed = mode <= Upscale::C4F32 || mode >= Upscale::CunnyVeryFast;
+        g_assert_true(Upscale::RunsAtNativeSize(mode) == ! fixed);
+        const auto small = Upscale::Target(mode, size, 110, 110);
+        g_assert_cmpuint(small.width, ==, fixed ? 200 : 110);
+        g_assert_cmpuint(small.height, ==, fixed ? 200 : 110);
+        const auto shrink = Upscale::Target(mode, size, 90, 90);
+        g_assert_cmpuint(shrink.width, ==, fixed ? 200 : 100);
+        g_assert_cmpuint(shrink.height, ==, fixed ? 200 : 100);
+        const auto vertical = Upscale::Target(mode, size, 90, 101);
+        g_assert_true(Upscale::Enlarges(size, vertical));
+        g_assert_cmpuint(vertical.width, ==, fixed ? 200 : 100);
+        g_assert_cmpuint(vertical.height, ==, fixed ? 200 : 101);
+    }
+    g_assert_false(Upscale::RunsAtNativeSize(Upscale::CHQ));
+    g_assert_true(Upscale::RunsAtNativeSize(Upscale::CAFast));
+    g_assert_cmpuint(Upscale::Target(Upscale::AFast, size, 150, 150).width, ==, 150);
+    g_assert_cmpuint(Upscale::Target(Upscale::AFast, size, 240, 240).width, ==, 200);
+    g_assert_cmpuint(Upscale::Target(Upscale::CHQ, size, 300, 300).width, ==, 300);
+    g_assert_cmpuint(Upscale::Target(Upscale::CAHQ, size, 500, 500).width, ==, 400);
+    g_assert_cmpuint(Upscale::Target(Upscale::C4F32, size, 150, 150).width, ==, 200);
+    g_assert_cmpuint(Upscale::Target(Upscale::Easu, size, 150, 150).width, ==, 150);
+    g_assert_cmpuint(Upscale::Target(Upscale::Nis50, size, 300, 300).width, ==, 200);
 }
 
 void CheckBands() {
@@ -224,38 +258,54 @@ void CheckBands() {
         g_test_skip("Vulkan compute or host-visible staging unavailable");
         return;
     }
-    const auto s = fixture.run(1, true);
-    if (s.empty()) {
-        g_test_skip("Vulkan image formats unavailable");
-        return;
+    std::vector<Frame> frames;
+    for (int mode = Upscale::CFast; mode <= Upscale::LastMode; mode++) {
+        auto frame = fixture.run(mode, true);
+        if (frame.empty()) {
+            g_test_skip("Vulkan image formats unavailable");
+            return;
+        }
+        if (! frames.empty()) {
+            for (size_t i = 0; i < frame.size(); ++i)
+                g_assert_cmpint(std::abs(int(frame[i][3]) - int(frames[0][i][3])), <=, 1);
+        }
+        // Detect unused settings and accidental aliasing between presets.
+        for (const auto& previous : frames) g_assert_true(previous != frame);
+        frames.push_back(std::move(frame));
     }
-    const auto m       = fixture.run(2, true);
-    const auto soft    = fixture.run(Upscale::SoftRestore, true);
-    const auto restore = fixture.run(Upscale::Restore, true);
-    g_assert_true(m != s);
-    g_assert_true(m != soft);
-    g_assert_true(m != restore);
-    g_assert_true(restore != soft);
-    for (size_t i = 0; i < m.size(); ++i) {
-        g_assert_cmpuint(s[i][3], ==, m[i][3]);
-        g_assert_cmpuint(s[i][3], ==, soft[i][3]);
-        g_assert_cmpuint(s[i][3], ==, restore[i][3]);
+    constexpr VkExtent2D full { width, height };
+    const auto x4 = fixture.run(Upscale::AAFast, true, full, 1, { 4 * width, 4 * height });
+    g_assert_cmpuint(x4.size(), ==, 16 * pixels);
+    constexpr VkExtent2D fractional { 57, 1551 };
+    const auto           fractional_anime = fixture.run(Upscale::BBFast, true, full, 1, fractional);
+    const auto           fractional_fsr   = fixture.run(Upscale::Rcas05, true, full, 1, fractional);
+    const auto           fractional_nis   = fixture.run(Upscale::Nis20, true, full, 1, fractional);
+    for (size_t i = 0; i < fractional_anime.size(); i++) {
+        g_assert_cmpint(std::abs(int(fractional_anime[i][3]) - int(fractional_fsr[i][3])), <=, 1);
+        g_assert_cmpint(std::abs(int(fractional_anime[i][3]) - int(fractional_nis[i][3])), <=, 1);
     }
-    const auto native_soft = fixture.run(Upscale::SoftRestore, false);
-    const auto native      = fixture.run(Upscale::Restore, false);
+
+    for (int mode = Upscale::Easu; mode <= Upscale::Nis80; ++mode) {
+        const auto spatial = fixture.run(mode, false);
+        g_assert_cmpuint(spatial.size(), ==, pixels);
+        const auto vertical = fixture.run(mode, true, full, 1, { width, height + 1 });
+        g_assert_cmpuint(vertical.size(), ==, width * (height + 1));
+    }
+
+    const auto native_soft = fixture.run(Upscale::BFast, false);
+    const auto native      = fixture.run(Upscale::AFast, false);
     g_assert_true(native != native_soft);
 
     // A padded image uses the same UV rectangle at either scale.
     constexpr VkExtent2D content { 31, 731 };
-    const auto large  = fixture.run(Upscale::Restore, true, content);
-    for (size_t i = 0; i < large.size(); ++i)
-        g_assert_cmpuint(large[i][3], ==, m[i][3]);
+    const auto           large = fixture.run(Upscale::AFast, true, content);
+    for (size_t i = 0; i < large.size(); ++i) g_assert_cmpuint(large[i][3], ==, frames[0][i][3]);
 
     // A linear alpha ramp survives successive bilinear blits, including
     // across odd extents. Check the last level after four UNORM roundings.
     constexpr uint32_t levels = 5, last_width = width >> (levels - 1);
     for (size_t i = 0; i < pixels; ++i) fixture.mapped[i][3] = uint8_t((i % width) * 6);
-    const auto padded = fixture.run(Upscale::Restore, false, content, levels);
+    const auto padded = fixture.run(Upscale::AFast, false, content, levels);
     for (size_t i = 0; i < last_width * (height >> (levels - 1)); ++i) {
         const double x = (i % last_width + 0.5) * width / last_width - 0.5;
         g_assert_cmpfloat(std::abs(fixture.mapped[mip_offset + i][3] - x * 6), <=, 2.0);
@@ -266,7 +316,7 @@ void CheckBands() {
         g_assert_true(padded[i] == fixture.mapped[i]);
         fixture.mapped[i] = { 255, 0, 255, 0 };
     }
-    const auto changed = fixture.run(Upscale::Restore, false, content);
+    const auto changed = fixture.run(Upscale::AFast, false, content);
     for (uint32_t y = 0; y < content.height; ++y)
         for (uint32_t x = 0; x < content.width; ++x)
             g_assert_true(padded[y * width + x] == changed[y * width + x]);

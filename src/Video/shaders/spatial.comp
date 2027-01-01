@@ -1,0 +1,89 @@
+// RGB-only operations sample the original alpha once at the final resolution.
+// Padded cards use an unpadded working image and retain their material UVs.
+#if defined(PASS_highlights) || defined(PASS_resize)
+layout(binding=1, rgba16f) uniform writeonly image2D dst;
+#else
+layout(binding=1, rgba8) uniform writeonly image2D dst;
+#endif
+
+#if defined(PASS_easu) || defined(PASS_rcas)
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx_a.h"
+#ifdef PASS_easu
+#define FSR_EASU_F 1
+#include "ffx_fsr1.h"
+vec4 FsrEasuRF(vec2 p) { return textureGather(inputs[0], p, 0); }
+vec4 FsrEasuGF(vec2 p) { return textureGather(inputs[0], p, 1); }
+vec4 FsrEasuBF(vec2 p) { return textureGather(inputs[0], p, 2); }
+#else
+#define FSR_RCAS_F 1
+#define FSR_RCAS_PASSTHROUGH_ALPHA 1
+#include "ffx_fsr1.h"
+vec4 FsrRcasLoadF(ivec2 p) {
+    return texelFetch(inputs[0], clamp(p, ivec2(0), imageSize(dst) - 1), 0);
+}
+void FsrRcasInputF(inout float r, inout float g, inout float b) {}
+#endif
+#endif
+
+// Anime4K Clamp Highlights computes a 5x5 maximum on the original luma.
+// Cooperatively loading a two-pixel apron avoids a full-frame intermediate.
+#if defined(PASS_highlights) || defined(PASS_clampHighlights)
+float luma(vec3 rgb) { return dot(rgb, vec3(0.299, 0.587, 0.114)); }
+#endif
+#ifdef PASS_highlights
+shared float tile[12][12];
+void main() {
+    ivec2 lane = ivec2(gl_LocalInvocationID.xy);
+    ivec2 origin = invocation - lane - 2;
+    for (int y = lane.y; y < 12; y += 8)
+        for (int x = lane.x; x < 12; x += 8) {
+            ivec2 p = clamp(origin + ivec2(x, y), ivec2(0), imageSize(dst) - 1);
+            tile[y][x] = luma(texelFetch(inputs[0], p, 0).rgb);
+        }
+    barrier();
+    if (any(greaterThanEqual(invocation, imageSize(dst)))) return;
+    float limit = 0.0;
+    for (int y = 0; y < 5; y++)
+        for (int x = 0; x < 5; x++)
+            limit = max(limit, tile[lane.y + y][lane.x + x]);
+    imageStore(dst, invocation, vec4(limit));
+}
+#else
+void main() {
+    ivec2 p = invocation;
+    if (any(greaterThanEqual(p, imageSize(dst)))) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(imageSize(dst));
+#if defined(PASS_crop)
+    imageStore(dst, p, texelFetch(inputs[0], p, 0));
+#elif defined(PASS_resize)
+    imageStore(dst, p, textureLod(inputs[0], uv, 0));
+#elif defined(PASS_easu)
+    vec2 s = vec2(textureSize(inputs[0], 0));
+    vec2 d = vec2(imageSize(dst));
+    uvec4 c0, c1, c2, c3;
+    FsrEasuCon(c0, c1, c2, c3, s.x, s.y, s.x, s.y, d.x, d.y);
+    vec3 rgb;
+    FsrEasuF(rgb, uvec2(p), c0, c1, c2, c3);
+    imageStore(dst, p, vec4(rgb, textureLod(inputs[0], uv, 0).a));
+#elif defined(PASS_rcas)
+    uvec4 c;
+    FsrRcasCon(c, band.stops);
+    vec4 result;
+    FsrRcasF(result.r, result.g, result.b, result.a, uvec2(p), c);
+    imageStore(dst, p, result);
+#else
+    vec4 result = textureLod(inputs[1], uv, 0);
+    if (all(lessThan(p, contentSize))) {
+        vec2 pos = (vec2(p) + 0.5) / vec2(contentSize);
+        result.rgb = textureLod(inputs[0], pos, 0).rgb;
+#ifdef PASS_clampHighlights
+        float limit = textureLod(inputs[2], pos, 0).r;
+        result.rgb -= max(luma(result.rgb) - limit, 0.0);
+#endif
+    }
+    imageStore(dst, p, result);
+#endif
+}
+#endif

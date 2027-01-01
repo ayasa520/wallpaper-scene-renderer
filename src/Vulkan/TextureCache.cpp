@@ -29,6 +29,7 @@ namespace vulkan
 struct TextureEnhancement {
     VkImageView source {};
     VkExtent2D content {};
+    VkExtent2D target {};
     int mode {};
     bool video {};
     bool enlarge {};
@@ -798,19 +799,20 @@ bool TextureCache::BindUpscale(const std::string& key, ImageParameters& image, i
                                double draw_height) {
     const VkExtent2D size { image.extent.width, image.extent.height };
     if (!mode || !image.view || draw_width <= 0 || draw_height <= 0) return false;
-    const bool enlarge =
-        video::Upscale::Needed(content.width, content.height, draw_width, draw_height);
+    const auto target = video::Upscale::Target(mode, content, draw_width, draw_height);
+    const bool enlarge = video::Upscale::Enlarges(content, target);
     // A restored static layer may be sampled far below its native size.
     // Keep its minification filter working even after the source is replaced.
     const auto levels = !is_video && !enlarge ? image.mipmap_level : 1u;
     // Layers can share a source at different magnifications. Retain the
-    // decision even for a skipped S/M binding so the frame can report it.
+    // decision even for a skipped binding so the frame can report it.
     // A failed allocation can be retried on the next graph refresh.
     auto& binding = image.upscale;
     for (const auto& item : m_enhancements) {
         if (item->source == image.view && item->video == is_video && item->mode == mode &&
             item->content.width == content.width && item->content.height == content.height &&
-            item->enlarge == enlarge && item->status == VK_SUCCESS) {
+            item->target.width == target.width && item->target.height == target.height &&
+            item->status == VK_SUCCESS) {
             binding = item;
             break;
         }
@@ -819,14 +821,15 @@ bool TextureCache::BindUpscale(const std::string& key, ImageParameters& image, i
         binding = std::make_shared<TextureEnhancement>();
         binding->source = image.view;
         binding->content = content;
+        binding->target = target;
         binding->mode = mode;
         binding->video = is_video;
         binding->enlarge = enlarge;
         m_enhancements.push_back(binding);
-        if (enlarge || mode >= video::Upscale::SoftRestore) {
+        if (enlarge || video::Upscale::RunsAtNativeSize(mode)) {
             binding->result = video::Upscale::Create(*m_device.gpu(), *m_device.handle(),
                 m_device.graphics_queue().family_index, mode, enlarge, size,
-                VK_FORMAT_R8G8B8A8_UNORM, binding->status, { image.view, content, levels });
+                VK_FORMAT_R8G8B8A8_UNORM, binding->status, { image.view, content, levels, target });
             if (!binding->result) {
                 LOG_WARN("Texture upscale key='%s' video=%d source=%ux%u requested=%d active=0 "
                          "VkResult=%d, keeping original", key.c_str(), is_video, size.width,
@@ -835,9 +838,9 @@ bool TextureCache::BindUpscale(const std::string& key, ImageParameters& image, i
             }
         }
         LOG_INFO("Texture upscale key='%s' video=%d source=%ux%u storage=%ux%u draw=%.0fx%.0f "
-                 "requested=%d active=%d scale=%u bytes=%zu", key.c_str(), is_video,
+                 "requested=%d active=%d target=%ux%u bytes=%zu", key.c_str(), is_video,
                  content.width, content.height, size.width, size.height, draw_width, draw_height,
-                 mode, binding->result ? mode : 0, enlarge ? 2u : 1u,
+                 mode, binding->result ? mode : 0, target.width, target.height,
                  binding->result ? static_cast<size_t>(binding->result->Bytes()) : 0);
     }
     if (!binding->result) return false;
@@ -912,9 +915,10 @@ void TextureCache::RetireCompletedUploads() {
         result->ReleaseScratch();
         if (trace) {
             const auto retained = result->Bytes();
-            LOG_INFO("TextureUploadTrace: action=retire-image-upscale scale=%u "
+            LOG_INFO("TextureUploadTrace: action=retire-image-upscale output=%ux%u "
                      "released=%zu retained=%zu",
-                     result->Scale(), static_cast<size_t>(bytes - retained),
+                     result->Extent().width, result->Extent().height,
+                     static_cast<size_t>(bytes - retained),
                      static_cast<size_t>(retained));
         }
     }

@@ -829,8 +829,11 @@ void wallpaper::UpdateImageColorUpscaling(Scene& scene) {
         if ((scene.imageUpscale || scene.videoUpscale) && !material.textures.empty() &&
             owner->LayerNode() && owner->LayerNode()->Visible()) {
             const auto plan = ResolveImageColorUpscale(scene, *owner, material, material.Texture(0));
-            enlarge = plan && video::Upscale::Needed(plan->content.width, plan->content.height,
-                                                      plan->width, plan->height);
+            if (plan) {
+                const auto target = video::Upscale::Target(plan->mode, plan->content,
+                                                            plan->width, plan->height);
+                enlarge = video::Upscale::Enlarges(plan->content, target);
+            }
         }
         // Direct draws only need to rebind the sampled color. Effect layers
         // also own destination slots and can change graph identity. Revisit
