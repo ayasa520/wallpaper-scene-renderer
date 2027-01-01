@@ -383,7 +383,7 @@ struct Upscale::Impl {
         // These are the Linux Fast and HQ shader chains. The optional second
         // restoration in A+A precedes AutoDownscalePre. B+B and C+A restore
         // after that resize. A second upscale runs only if still magnified.
-        const bool hq      = mode == CHQ || mode == BHQ || mode == AHQ || mode >= AAHQ;
+        const bool hq      = (mode - AFast) % 2 != 0;
         const bool a       = mode == AFast || mode == AHQ || mode == AAFast || mode == AAHQ;
         const bool b       = mode == BFast || mode == BHQ || mode == BBFast || mode == BBHQ;
         const bool repeat  = mode >= AAFast;

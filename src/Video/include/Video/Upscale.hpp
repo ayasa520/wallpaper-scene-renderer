@@ -21,22 +21,21 @@ struct UpscaleSource {
 // video uses a private upload image for decoder buffers and transfer-only imports.
 class Upscale {
 public:
-    // Persisted IDs. The first four retain the intent of the original S, M,
-    // Soft M and Restore M choices using the corresponding Anime4K presets.
+    // Each Anime4K mode occupies a Fast/HQ pair in the settings menu.
     enum Mode : int
     {
         Off           = 0,
-        CFast         = 1,
-        CHQ           = 2,
+        AFast         = 1,
+        AHQ           = 2,
         BFast         = 3,
-        AFast         = 4,
-        BHQ           = 5,
-        AHQ           = 6,
+        BHQ           = 4,
+        CFast         = 5,
+        CHQ           = 6,
         AAFast        = 7,
-        BBFast        = 8,
-        CAFast        = 9,
-        AAHQ          = 10,
-        BBHQ          = 11,
+        AAHQ          = 8,
+        BBFast        = 9,
+        BBHQ          = 10,
+        CAFast        = 11,
         CAHQ          = 12,
         C4F16         = 13,
         C4F16DS       = 14,
@@ -64,7 +63,8 @@ public:
         return (mode >= C4F16 && mode <= C4F32) || (mode >= CunnyVeryFast && mode <= Cunny8x32);
     }
     static constexpr bool RunsAtNativeSize(int mode) {
-        return (mode >= BFast && mode <= CAHQ) || (mode >= Easu && mode <= Nis80);
+        return (mode >= AFast && mode <= CAHQ && mode != CFast && mode != CHQ) ||
+               (mode >= Easu && mode <= Nis80);
     }
     static constexpr bool Enlarges(VkExtent2D content, VkExtent2D target) {
         return target.width > content.width || target.height > content.height;

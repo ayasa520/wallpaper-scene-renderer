@@ -140,7 +140,7 @@ struct Fixture {
                                           VK_FORMAT_R8G8B8A8_UNORM,
                                           status,
                                           { VK_NULL_HANDLE, content, mip_levels, target });
-        if (mode == Upscale::CFast && ! effect && status == VK_ERROR_FEATURE_NOT_PRESENT) return {};
+        if (mode == Upscale::AFast && ! effect && status == VK_ERROR_FEATURE_NOT_PRESENT) return {};
         g_assert_cmpint(status, ==, VK_SUCCESS);
         g_assert_nonnull(effect.get());
         const auto extent = effect->Extent();
@@ -222,6 +222,9 @@ struct Fixture {
 void CheckThreshold() {
     constexpr VkExtent2D size { 100, 100 };
     for (int mode = Upscale::Off; mode <= Upscale::CAHQ; ++mode) {
+        const bool restore =
+            (mode >= Upscale::AFast && mode <= Upscale::BHQ) || mode >= Upscale::AAFast;
+        g_assert_true(Upscale::RunsAtNativeSize(mode) == restore);
         g_assert_false(Upscale::Enlarges(size, Upscale::Target(mode, size, 150, 120)));
         g_assert_false(Upscale::Enlarges(size, Upscale::Target(mode, size, 120, 150)));
         g_assert_true(Upscale::Enlarges(size, Upscale::Target(mode, size, 121, 121)) ==
@@ -241,8 +244,6 @@ void CheckThreshold() {
         g_assert_cmpuint(vertical.width, ==, fixed ? 200 : 100);
         g_assert_cmpuint(vertical.height, ==, fixed ? 200 : 101);
     }
-    g_assert_false(Upscale::RunsAtNativeSize(Upscale::CHQ));
-    g_assert_true(Upscale::RunsAtNativeSize(Upscale::CAFast));
     g_assert_cmpuint(Upscale::Target(Upscale::AFast, size, 150, 150).width, ==, 150);
     g_assert_cmpuint(Upscale::Target(Upscale::AFast, size, 240, 240).width, ==, 200);
     g_assert_cmpuint(Upscale::Target(Upscale::CHQ, size, 300, 300).width, ==, 300);
@@ -259,7 +260,7 @@ void CheckBands() {
         return;
     }
     std::vector<Frame> frames;
-    for (int mode = Upscale::CFast; mode <= Upscale::LastMode; mode++) {
+    for (int mode = Upscale::AFast; mode <= Upscale::LastMode; mode++) {
         auto frame = fixture.run(mode, true);
         if (frame.empty()) {
             g_test_skip("Vulkan image formats unavailable");
