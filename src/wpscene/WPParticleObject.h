@@ -9,6 +9,7 @@
 #include "Utils/BitFlags.hpp"
 #include "Core/Literals.hpp"
 #include "Particle/ParticleAudioResponse.h"
+#include "WPParticleOrientation.hpp"
 #include "wpscene/WPParallaxDepth.hpp"
 
 namespace wallpaper
@@ -43,7 +44,6 @@ public:
 
 class ParticleRender {
 public:
-    enum class Orientation { Screen, Upright, Fixed };
     bool        FromJson(const nlohmann::json&);
     std::string name;
     float       length { 0.05f };
@@ -51,9 +51,7 @@ public:
     float       minlength { 0.0f };
     float       subdivision { 3.0f };
     i32         segments { 4 };
-    Orientation orientation { Orientation::Screen };
-    bool        use_camera_up { false };
-    std::array<float, 3> axis { 0.0f, 0.0f, 0.0f };
+    ParticleOrientation orientation;
 };
 
 class Initializer {

@@ -11,6 +11,7 @@
 #include "Core/Core.hpp"
 #include "Interface/IShaderValueUpdater.h"
 #include "Core/MapSet.hpp"
+#include "WPParticleOrientation.hpp"
 #include "SkinningShaderContract.hpp"
 #include "SpriteAnimation.hpp"
 #include "WPPuppet.hpp"
@@ -24,8 +25,6 @@ class SceneNode;
 class SceneMesh;
 class SceneImageEffectLayer;
 class WPNodeTransformResolver;
-
-enum class ParticleFacing : uint8_t { Static, EmitterUp, CameraUp };
 
 struct WPUniformInfo {
     bool has_ALPHA { false };
@@ -101,7 +100,7 @@ struct WPUniformInfo {
     bool has_VIEWUP { false };
     bool has_VIEWRIGHT { false };
     bool has_VIEWFORWARD { false };
-    ParticleFacing particle_facing { ParticleFacing::Static };
+    bool has_particle_basis { false };
     std::array<bool, 3> has_audio_spectrum_left { false, false, false };
     std::array<bool, 3> has_audio_spectrum_right { false, false, false };
 
@@ -157,8 +156,8 @@ struct WPShaderValueData {
     // applies the authored root's displacement once; raw object matrices never contain it.
     bool                  suppress_model_parallax { false };
     SpriteSpace           sprite_space { SpriteSpace::None };
-    ParticleFacing        particle_facing { ParticleFacing::Static };
     float                 sprite_probe_scale { 2.0f };
+    std::optional<ParticleOrientation> particle_orientation;
 
     // Volumetric util materials pack g_RenderVar0–4 and the light-volume matrices per light.
     SceneLight*           volumetric_light { nullptr };

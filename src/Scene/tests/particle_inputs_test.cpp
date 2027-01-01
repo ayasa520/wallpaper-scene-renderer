@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 
 using namespace wallpaper;
 
@@ -25,14 +26,24 @@ void check(bool ok, const char* message) {
 }
 
 void test_sprite_facing() {
-    using Render = wpscene::ParticleRender;
-    Render renderer;
+    using Mode = ParticleOrientation::Mode;
+    wpscene::ParticleRender renderer;
     check(renderer.FromJson({ { "name", "sprite" }, { "flags", 1 } }) &&
-              renderer.orientation == Render::Orientation::Screen && renderer.use_camera_up,
+              renderer.orientation.mode == Mode::Screen && renderer.orientation.ignore_emitter_rotation,
           "camera roll flag lost");
+    const auto screen = renderer.orientation;
+    check(screen.UsesDynamicBasis(true) && !screen.UsesDynamicBasis(false),
+          "only perspective screen sprites need a camera basis");
+    check(renderer.FromJson({ { "name", "sprite" }, { "orientation", "fixed" },
+                              { "axis", "4 0 0" } }) &&
+              renderer.orientation.mode == Mode::Fixed && !renderer.orientation.ignore_emitter_rotation,
+          "fixed orientation inherited camera roll");
+    const auto fixed_axis = renderer.orientation;
+    check(fixed_axis.UsesDynamicBasis(true) && fixed_axis.UsesDynamicBasis(false),
+          "fixed orientation was disabled by the projection");
     check(renderer.FromJson({ { "name", "sprite" }, { "orientation", "fixed" } }) &&
-              renderer.orientation == Render::Orientation::Fixed && !renderer.use_camera_up,
-          "fixed orientation or default roll changed");
+              renderer.orientation.axis == std::array<float, 3> {},
+          "fixed emitter inherited a previous axis");
 
     Scene scene;
     scene.cameraOrthographic = false;
@@ -51,9 +62,9 @@ void test_sprite_facing() {
     constexpr std::array<std::string_view, 3> axes {
         G_ORIENTATION_RIGHT, G_ORIENTATION_UP, G_ORIENTATION_FORWARD
     };
-    const auto bind = [&](ParticleFacing facing) {
+    const auto bind = [&](std::optional<ParticleOrientation> orientation) {
         WPShaderValueData data;
-        data.particle_facing = facing;
+        data.particle_orientation = orientation;
         updater.SetNodeData(&node, data);
         updater.InitUniforms(&node, [&](std::string_view name) {
             return std::find(axes.begin(), axes.end(), name) != axes.end();
@@ -78,25 +89,44 @@ void test_sprite_facing() {
                basis.col(2).isApprox(forward);
     };
     const Vec x = Vec::UnitX(), y = Vec::UnitY(), z = Vec::UnitZ();
-    bind(ParticleFacing::EmitterUp);
+    bind(ParticleOrientation {});
     check(axes_match(view(x, y), -z, y, x), "side view collapsed the sprite");
     check(axes_match(view(y, -z), x, -z, y), "top view lost its camera roll fallback");
     check(view(z, x).isIdentity(), "camera roll overrode emitter up");
-    bind(ParticleFacing::CameraUp);
+    bind(screen);
     check(axes_match(view(z, x), -y, x, z), "sprite ignored camera roll");
     check(view(y + z, y - z, true).col(2).isApprox((z - y).normalized()),
           "reflected sprite did not face its own camera");
     updater.InitUniforms(&node, [](std::string_view name) { return name == G_ORIENTATION_UP; });
     check(view(z, x).col(1).isApprox(x), "shader using only the up axis lost camera roll");
-    bind(ParticleFacing::CameraUp);
+    bind(screen);
     node.SetScale({ 2, 1, 3 });
     const Vec normal = (x + y + z).normalized();
     const Basis local = view(normal, y);
     const Basis world = Vec(2, 1, 3).asDiagonal() * local;
     check(local.isUnitary() && std::abs(normal.dot(world.col(0))) < 1e-5f &&
               std::abs(normal.dot(world.col(1))) < 1e-5f, "scaled sprite tilted out of view");
-    bind(ParticleFacing::Static);
-    check(view(x, y).isZero(), "fixed authored axes were overwritten");
+
+    bind(fixed_axis);
+    check(axes_match(view(z, y), -z, y, x), "fixed axis must be the plane normal");
+    node.SetRotation({ 0, 0.7f, 0 });
+    check(axes_match(view(y, x, true), -z, y, x), "fixed plane lost its emitter orientation");
+    const Basis model = node.GetLocalTrans().topLeftCorner<3, 3>().cast<float>();
+    bind(ParticleOrientation { Mode::Fixed, true, { 1, 1, 1 } });
+    const Basis fixed = view(z, y);
+    const Basis transformed = model * fixed;
+    check(fixed.isUnitary() && fixed.isApprox(view(x, y, true)) &&
+              std::abs(normal.dot(transformed.col(0))) < 1e-5f &&
+              std::abs(normal.dot(transformed.col(1))) < 1e-5f,
+          "fixed world plane followed the camera or emitter");
+    bind(renderer.orientation);
+    check(axes_match(view(x, y), x, -z, y), "missing axis lost its default plane");
+    bind(ParticleOrientation { Mode::Fixed, false, { 0, -1, 0 } });
+    check(axes_match(view(z, y), -x, -z, -y), "negative vertical axis flipped texture up");
+    bind(ParticleOrientation { Mode::Fixed, false, { 0, 0, 1 } });
+    check(view(x, y).isIdentity(), "forward axis rotated the texture");
+    bind(std::nullopt);
+    check(view(x, y).isZero(), "static shader constants were overwritten");
 }
 
 void test_size_defaults() {

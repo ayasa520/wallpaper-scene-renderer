@@ -97,56 +97,22 @@ struct ParticleRendererSpec {
     }
 };
 
-struct ParticleOrientationBasis {
-    std::array<float, 3> right { 1.0f, 0.0f, 0.0f };
-    std::array<float, 3> up { 0.0f, 1.0f, 0.0f };
-    std::array<float, 3> forward { 0.0f, 0.0f, 1.0f };
-};
-
-// The stock particle shaders expand a sprite in the authored orientation basis before applying
-// the scene camera. A fixed orientation is a world-space plane: its authored axis is the sprite U
-// direction and a perpendicular world direction is V. Keeping this basis in the parser preserves
-// the shader contract and makes beam textures point along their 3D travel plane instead of using
-// the old screen-space identity basis.
-ParticleOrientationBasis ResolveParticleOrientationBasis(const wpscene::ParticleRender& renderer) {
-    ParticleOrientationBasis basis;
-    if (renderer.orientation != wpscene::ParticleRender::Orientation::Fixed) return basis;
-
-    Eigen::Vector3f axis { renderer.axis[0], renderer.axis[1], renderer.axis[2] };
-    if (axis.squaredNorm() < 1e-12f) axis = Eigen::Vector3f::UnitY();
-    axis.normalize();
-
-    Eigen::Vector3f up;
-    if (std::abs(axis.x()) < 1e-6f && std::abs(axis.z()) < 1e-6f) {
-        up = Eigen::Vector3f(0.0f, 0.0f, axis.y() >= 0.0f ? 1.0f : -1.0f);
-    } else {
-        up = axis.cross(Eigen::Vector3f::UnitY()).normalized();
-    }
-    const Eigen::Vector3f forward = axis.cross(up).normalized();
-    basis.right = { axis.x(), axis.y(), axis.z() };
-    basis.up = { up.x(), up.y(), up.z() };
-    basis.forward = { forward.x(), forward.y(), forward.z() };
-    return basis;
-}
-
 WPShaderInfo ParticleShaderInfo(const ParseContext& context, const ParticleRendererSpec& spec,
                                 const wpscene::ParticleRender& renderer, WPShaderValueData& data) {
     WPShaderInfo shader;
     shader.baseConstSvs = context.global_base_uniforms;
-    shader.combos["ORIENTATION"] = std::to_string(static_cast<int>(renderer.orientation));
-    // Screen sprites in a perspective scene receive their orientation from
-    // the frame updater. It also supplies the live eye for every renderer.
-    if (spec.kind == ParticleRendererKind::Sprite && !context.scene->cameraOrthographic &&
-        renderer.orientation == wpscene::ParticleRender::Orientation::Screen) {
-        data.particle_facing = renderer.use_camera_up
-            ? ParticleFacing::CameraUp : ParticleFacing::EmitterUp;
+    const auto& orientation = renderer.orientation;
+    shader.combos["ORIENTATION"] = std::to_string(static_cast<int>(orientation.mode));
+    const bool perspective_sprite = spec.kind == ParticleRendererKind::Sprite &&
+                                    !context.scene->cameraOrthographic;
+    if (orientation.UsesDynamicBasis(perspective_sprite)) {
+        data.particle_orientation = orientation;
         return shader;
     }
 
-    const auto basis = ResolveParticleOrientationBasis(renderer);
-    shader.baseConstSvs[G_ORIENTATION_UP] = basis.up;
-    shader.baseConstSvs[G_ORIENTATION_RIGHT] = basis.right;
-    shader.baseConstSvs[G_ORIENTATION_FORWARD] = basis.forward;
+    shader.baseConstSvs[G_ORIENTATION_RIGHT] = std::array { 1.f, 0.f, 0.f };
+    shader.baseConstSvs[G_ORIENTATION_UP] = std::array { 0.f, 1.f, 0.f };
+    shader.baseConstSvs[G_ORIENTATION_FORWARD] = std::array { 0.f, 0.f, 1.f };
     return shader;
 }
 

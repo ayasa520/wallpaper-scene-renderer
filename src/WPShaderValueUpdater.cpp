@@ -99,9 +99,26 @@ Matrix4d DestinationViewProjection(const SceneCamera& camera, bool reflected) {
         Affine3d(Eigen::Scaling(1.0, -1.0, 1.0)).matrix();
 }
 
-void UpdateParticleBasis(ParticleFacing facing, const Matrix4d& model, const SceneCamera& camera,
-                         bool reflected, const UpdateUniformOp& write) {
-    // The shader expands each point in emitter space before applying the MVP.
+struct ParticlePlane {
+    Vector3d normal;
+    Vector3d up;
+};
+
+ParticlePlane FixedParticlePlane(const ParticleOrientation& orientation, const Matrix3d& linear) {
+    // A fixed axis is the normal of the sprite plane. Both vertical poles
+    // use -Z for up so the texture has a defined roll even at the default axis.
+    Vector3d normal = Eigen::Map<const Vector3f>(orientation.axis.data()).cast<double>();
+    if (!normal.allFinite() || normal.squaredNorm() == 0.0) normal = Vector3d::UnitY();
+    normal.normalize();
+    const Vector3d right = Vector3d::UnitY().cross(normal);
+    Vector3d up = -Vector3d::UnitZ();
+    if (right.squaredNorm() > 0.0) up = normal.cross(right.normalized());
+    if (orientation.ignore_emitter_rotation) return { normal, up };
+    return { linear * normal, linear * up };
+}
+
+ParticlePlane ScreenParticlePlane(const ParticleOrientation& orientation, const Matrix3d& linear,
+                                  const SceneCamera& camera, bool reflected) {
     // Project the preferred up direction onto the viewing plane so rotating
     // the emitter can roll the sprite without turning it edge-on.
     Vector3d normal = -camera.GetDirection().normalized();
@@ -110,21 +127,30 @@ void UpdateParticleBasis(ParticleFacing facing, const Matrix4d& model, const Sce
         normal.y() = -normal.y();
         camera_up.y() = -camera_up.y();
     }
-    const auto linear = model.topLeftCorner<3, 3>();
     const auto projected = [&](const Vector3d& axis) -> Vector3d {
         return axis - normal * axis.dot(normal);
     };
-    Vector3d up = facing == ParticleFacing::CameraUp ? projected(camera_up)
-                                                    : projected(linear.col(1).normalized());
+    Vector3d up = orientation.ignore_emitter_rotation ? projected(camera_up)
+                                                     : projected(linear.col(1).normalized());
     // A head-on view of the emitter's Y axis has no preferred roll.
     if (up.isZero(Eigen::NumTraits<float>::dummy_precision())) up = projected(camera_up);
     if (up.isZero()) up = normal.unitOrthogonal();
+    return { normal, up };
+}
 
-    // Pull the plane normal back through the model transform. Reconstruct the
-    // two tangents in that plane even when the parent scales its axes unequally.
-    const Vector3d forward = (linear.transpose() * normal).normalized();
-    const Vector3d right = (linear.transpose() * up).cross(forward).normalized();
-    up = forward.cross(right);
+void UpdateParticleBasis(const ParticleOrientation& orientation, const Matrix4d& model,
+                         const SceneCamera& camera, bool reflected, const UpdateUniformOp& write) {
+    const Matrix3d linear = model.topLeftCorner<3, 3>();
+    const auto plane = orientation.mode == ParticleOrientation::Mode::Fixed
+        ? FixedParticlePlane(orientation, linear)
+        : ScreenParticlePlane(orientation, linear, camera, reflected);
+
+    // The shader expands each point in emitter space. Pull the world plane
+    // back through the model transform and keep both tangents in that plane
+    // even when the parent scales its axes unequally.
+    const Vector3d forward = (linear.transpose() * plane.normal).normalized();
+    const Vector3d right = (linear.transpose() * plane.up).cross(forward).normalized();
+    const Vector3d up = forward.cross(right);
     const auto upload = [&](std::string_view name, const Vector3d& axis) {
         const Vector3f value = axis.cast<float>();
         write(name, std::span<const float>(value.data(), 3));
@@ -621,9 +647,9 @@ void WPShaderValueUpdater::InitUniforms(const SceneDraw& draw, const ExistsUnifo
     info.has_VIEWFORWARD      = follows_scene_camera && existsOp(G_VIEWFORWARD);
     constexpr std::array orientation { G_ORIENTATION_RIGHT, G_ORIENTATION_UP, G_ORIENTATION_FORWARD };
     if (const auto* data = GetNodeData(draw.DataKey());
-        data && data->particle_facing != ParticleFacing::Static &&
+        data && data->particle_orientation &&
         std::ranges::any_of(orientation, std::cref(existsOp))) {
-        info.particle_facing = data->particle_facing;
+        info.has_particle_basis = true;
     }
     for (size_t index = 0; index < kAudioSpectrumResolutions.size(); index++) {
         info.has_audio_spectrum_left[index] = existsOp(kAudioSpectrumLeftUniforms[index]);
@@ -851,7 +877,7 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
 
     if (reqM || reqAM || reqMVP || reqLMM || reqEM || reqEMVP || reqEMVPI || reqMI ||
         reqMVPI || reqETVP || reqETVPI || info.has_VP || info.has_NORMAL_MODEL_MATRIX ||
-        info.particle_facing != ParticleFacing::Static) {
+        info.has_particle_basis) {
         // The model uniform is the object's I transform. Camera parallax belongs to the
         // destination state used for this draw, so VP includes that translation while M does not.
         // Keeping the factors separate also makes shaders that multiply VP and M agree with
@@ -915,9 +941,9 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                 size[0] * 0.5, size[1] * 0.5, 0.0)).matrix()).eval();
         }
         modelTrans = ApplyMeshGeometryTransform(modelTrans, draw.Mesh());
-        if (info.particle_facing != ParticleFacing::Static) {
+        if (info.has_particle_basis && node_data && node_data->particle_orientation) {
             const auto& view = m_scene->activeCamera ? *m_scene->activeCamera : *camera;
-            UpdateParticleBasis(info.particle_facing, modelTrans, view,
+            UpdateParticleBasis(*node_data->particle_orientation, modelTrans, view,
                                 overrides && overrides->reflection_raster, updateOp);
         }
         const Matrix4d destinationTrans =
