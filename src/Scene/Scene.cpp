@@ -796,6 +796,7 @@ void Scene::DestroySceneObject(int32_t layer_id) {
 
     // Parent notifications may immediately acquire this owner's former destination name.
     // Release its slots before hierarchy cleanup so that allocation observes the new lifetime.
+    if (m_layer_destination_targets.contains(layer_id)) MarkRenderGraphTopologyDirty();
     ReleaseLayerDestinationTargets(layer_id);
 
     // Deletion ends one authored owner's lifetime. Its direct children become roots with their
@@ -1271,8 +1272,8 @@ void Scene::UpdateCameraShake() {
 
 Eigen::Vector3f Scene::FrameEyePosition() const {
     // Lighting uniforms and volume containment share the frame eye, independently of any private
-    // raster camera. A node-driven orthographic camera already carries the canvas half-size in
-    // X/Y. A path camera keeps its raw eye for look-at and centers the destination separately, so
+    // raster camera. A node-driven orthographic camera includes its canvas anchor in GetPosition().
+    // A path camera keeps its raw eye for look-at and centers the destination separately, so
     // only that selected path needs the canvas adjustment here. The frame eye's fixed Z never
     // replaces the eye used to construct the actual view matrix.
     constexpr float kOrthographicSceneEyeZ = 2000.0f;
@@ -1285,18 +1286,6 @@ Eigen::Vector3f Scene::FrameEyePosition() const {
         eye.z() = kOrthographicSceneEyeZ;
     }
     return eye;
-}
-
-Eigen::Vector3f Scene::ResolveCameraLayerNodeTranslation(
-    const std::array<float, 3>& authored_origin) const {
-    // WE 2D camera origins are authored around the static camera origin, where 0/0 means the
-    // default centered wallpaper view. Hanabi's orthographic camera node is centered in render
-    // coordinates, so add the canvas half-size before attaching the SceneCamera to this layer.
-    return Eigen::Vector3f {
-        static_cast<float>(ortho[0]) * 0.5f + authored_origin[0],
-        static_cast<float>(ortho[1]) * 0.5f + authored_origin[1],
-        authored_origin[2],
-    };
 }
 
 double Scene::ResolveOrthographicCameraZoom() {
@@ -1376,14 +1365,14 @@ void Scene::UpdateActiveCameraLayer() {
 
         activeCamera = camera_it->second.get();
         if (activeCameraLayerId != next_layer_id) {
+            [[maybe_unused]] const auto origin =
+                camera_layer ? camera_layer->node->Translate() : Eigen::Vector3f::Zero();
             LOG_INFO("SceneCameraLayerActive: previous=%d active=%d camera='%s' perspective=true "
                      "origin=[%.3f, %.3f, %.3f]",
                      activeCameraLayerId,
                      next_layer_id,
                      modelPerspectiveCameraName.c_str(),
-                     camera_layer != nullptr ? camera_layer->origin[0] : 0.0f,
-                     camera_layer != nullptr ? camera_layer->origin[1] : 0.0f,
-                     camera_layer != nullptr ? camera_layer->origin[2] : 0.0f);
+                     origin.x(), origin.y(), origin.z());
             activeCameraLayerId = next_layer_id;
         }
         return;
@@ -1411,6 +1400,7 @@ void Scene::UpdateActiveCameraLayer() {
     if (camera_it == cameras.end() || !camera_it->second || !camera_node) return;
 
     auto& camera = *camera_it->second;
+    const Eigen::Vector3d canvas_center(ortho[0] * 0.5, ortho[1] * 0.5, 0.0);
     if (camera_layer == nullptr && modelCameraPathEnabled) {
         // Orthographic paths use the same sampled look-at as the perspective frame. The
         // symmetric canvas projection additionally needs its anchor in destination space,
@@ -1418,14 +1408,14 @@ void Scene::UpdateActiveCameraLayer() {
         camera.SetExplicitView(ToVector3d(cameraPathPose.eye),
                                ToVector3d(cameraPathPose.center),
                                ToVector3d(cameraPathPose.up),
-                               Eigen::Vector3d(-static_cast<double>(ortho[0]) * 0.5,
-                                               -static_cast<double>(ortho[1]) * 0.5,
-                                               0.0));
+                               -canvas_center);
     } else {
         // Attaching a node retains explicit-view state. Clear the path's view mode when a
         // layer takes over, or its node pose would remain hidden behind the old path sample.
         camera.ClearExplicitView();
-        camera.AttatchNode(camera_node);
+        // Camera layers store offsets in scene units. Only the default camera node is
+        // already centered. Neither output resizing nor zoom changes this authored anchor.
+        camera.AttatchNode(camera_node, camera_layer ? canvas_center : Eigen::Vector3d::Zero());
     }
     ApplyCameraProjectionState(*this,
                                camera_name,
@@ -1438,14 +1428,14 @@ void Scene::UpdateActiveCameraLayer() {
     if (activeCameraLayerId != next_layer_id) {
         // Log camera-layer transitions only. Keyframed zoom/origin animation would flood
         // the log if every frame were recorded.
+        [[maybe_unused]] const auto origin =
+            camera_layer ? camera_node->Translate() : Eigen::Vector3f::Zero();
         LOG_INFO("SceneCameraLayerActive: previous=%d active=%d camera='%s' zoom=%.3f origin=[%.3f, %.3f, %.3f]",
                  activeCameraLayerId,
                  next_layer_id,
                  camera_name.c_str(),
                  zoom,
-                 camera_layer != nullptr ? camera_layer->origin[0] : 0.0f,
-                 camera_layer != nullptr ? camera_layer->origin[1] : 0.0f,
-                 camera_layer != nullptr ? camera_layer->origin[2] : 0.0f);
+                 origin.x(), origin.y(), origin.z());
         activeCameraLayerId = next_layer_id;
     }
 }

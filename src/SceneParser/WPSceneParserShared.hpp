@@ -80,6 +80,7 @@ enum class GeometryStagePolicy {
 
 struct MaterialLoadResult {
     bool geometry_stage_loaded { false };
+    bool uses_color4 { false };
     // Card geometry can still depend on a texture even when the compiled
     // program does not sample it. Keep this independent of descriptor liveness.
     bool primary_sprite { false };
@@ -174,6 +175,8 @@ bool IsCameraLayerRuntimeProperty(std::string_view property_name);
 
 // Defined in WPSceneParserBindings.cpp; the core parser registers layer and effect property
 // bindings after objects and their complete effect chains are materialized.
+void LoadMotionPath(ParseContext& context, const nlohmann::json& object_json);
+void LoadPathDeformation(ParseContext& context, const nlohmann::json& object_json);
 void RegisterSceneScripts(ParseContext& context, const nlohmann::json& json);
 void RegisterSceneScriptsForObject(ParseContext& context, const nlohmann::json& object_json);
 

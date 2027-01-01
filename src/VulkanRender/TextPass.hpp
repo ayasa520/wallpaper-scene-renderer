@@ -85,6 +85,9 @@ public:
     bool prepareComposition(const Device&, CompositionTarget&) const override;
     bool referencesRenderTarget(std::string_view) const override;
     bool referencesTextLayer(int32_t) const override;
+    std::optional<LayerBindings> layerBindings() override {
+        return LayerBindings { m_desc.layer_id, m_desc.output, {}, releaseBindings() };
+    }
 
 private:
     struct MeshBuffers {

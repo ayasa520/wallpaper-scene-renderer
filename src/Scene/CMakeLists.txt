@@ -8,10 +8,12 @@ SceneCamera.cpp
 SceneLight.cpp
 SceneDestinationTarget.cpp
 SceneDraw.cpp
+SceneFrustum.cpp
 SceneImageEffectLayer.cpp
 SceneImageSource.cpp
 SceneIndexArray.cpp
 SceneModelData.cpp
+SceneMotionPath.cpp
 SceneNode.cpp
 SceneResidency.cpp
 SceneTransform.cpp
@@ -50,6 +52,14 @@ if(BUILD_TESTING)
   target_link_libraries(puppet_playback_test PRIVATE wescene-renderer)
   target_include_directories(puppet_playback_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
   add_test(NAME puppet_playback COMMAND puppet_playback_test)
+
+  add_executable(model_animation_test tests/model_animation_test.cpp)
+  target_link_libraries(model_animation_test PRIVATE wescene-renderer wpFs)
+  add_test(NAME model_animation COMMAND model_animation_test)
+
+  add_executable(motion_path_test tests/motion_path_test.cpp)
+  target_link_libraries(motion_path_test PRIVATE wescene-renderer wpScene wpFs wpParticle)
+  add_test(NAME motion_path COMMAND motion_path_test)
 
   add_executable(shader_compat_test tests/shader_compat_test.cpp)
   target_link_libraries(shader_compat_test PRIVATE wescene-renderer ${LIB_NAME} wescene-renderer wpFs wpVulkan wpParticle)

@@ -44,7 +44,7 @@ endif()
 
 # The two Vulkan frontends opt in before adding this directory. A decoder-only
 # client can configure wpVideo and its tests without a shader toolchain or loader.
-option(WP_VIDEO_VULKAN "Build Vulkan video uploads and Anime4K kernels" OFF)
+option(WP_VIDEO_VULKAN "Build Vulkan video uploads and upscaling kernels" OFF)
 if(NOT WP_VIDEO_VULKAN)
     return()
 endif()
@@ -65,12 +65,55 @@ add_custom_command(
     OUTPUT "${upscale_shaders}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compile.py"
             "${WP_GLSLANG}" "${upscale_shaders}"
-    DEPENDS shaders/compile.py shaders/Anime4K_Upscale_CNN_x2_S.glsl
+    DEPENDS shaders/compile.py shaders/shuffle.comp shaders/spatial.comp shaders/nis.comp
+            shaders/resolve.comp
+            shaders/ffx_a.h shaders/ffx_fsr1.h shaders/NIS_Config.h shaders/NIS_Scaler.h
+            shaders/ArtCNN_C4F16.glsl shaders/ArtCNN_C4F16_DS.glsl shaders/ArtCNN_C4F32.glsl
+            shaders/Anime4K_Upscale_CNN_x2_S.glsl
             shaders/Anime4K_Upscale_CNN_x2_M.glsl
+            shaders/Anime4K_Upscale_CNN_x2_VL.glsl
+            shaders/Anime4K_Upscale_Denoise_CNN_x2_M.glsl
+            shaders/Anime4K_Upscale_Denoise_CNN_x2_VL.glsl
+            shaders/Anime4K_Restore_CNN_Soft_S.glsl
             shaders/Anime4K_Restore_CNN_Soft_M.glsl
+            shaders/Anime4K_Restore_CNN_Soft_VL.glsl
+            shaders/Anime4K_Restore_CNN_S.glsl
             shaders/Anime4K_Restore_CNN_M.glsl
+            shaders/Anime4K_Restore_CNN_VL.glsl
     VERBATIM)
-add_library(wpUpscale STATIC Upscale.cpp "${upscale_shaders}")
+# CuNNy models are compiled to separate, replaceable shaders. A packaged
+# renderer can use a shared installation directory for both frontends.
+set(cunny_header "${CMAKE_CURRENT_BINARY_DIR}/CuNNy2.inc")
+set(cunny_dir "${CMAKE_CURRENT_BINARY_DIR}/CuNNy2")
+set(WP_CUNNY_DIR "${cunny_dir}" CACHE PATH "Directory containing CuNNy SPIR-V shaders")
+# This order matches the contiguous CuNNy IDs in Upscale::Mode.
+set(cunny_models
+    veryfast-NVL faster-NVL fast-NVL 3x12-NVL 4x12-NVL 4x16-NVL 4x24-NVL 4x32-NVL 8x32-NVL
+    faster-DS fast-DS 2x12-DS 3x12-DS 4x12-DS 4x16-DS 4x24-DS 4x32-DS 8x32-DS)
+foreach(model IN LISTS cunny_models)
+    if(model MATCHES "-DS$")
+        list(APPEND cunny_inputs "shaders/CuNNyDS/CuNNy-${model}.glsl")
+    else()
+        list(APPEND cunny_inputs "shaders/CuNNy2/${model}.pickle")
+    endif()
+    # The short luma models all have two hidden convolutions.
+    if(model MATCHES "^([0-9]+)x")
+        math(EXPR last_layer "${CMAKE_MATCH_1} + 1")
+    else()
+        set(last_layer 3)
+    endif()
+    foreach(layer RANGE ${last_layer})
+        list(APPEND cunny_shaders "${cunny_dir}/${model}-${layer}.spv")
+    endforeach()
+endforeach()
+add_custom_command(
+    OUTPUT "${cunny_header}" ${cunny_shaders}
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cunny.py"
+            "${WP_GLSLANG}" "${cunny_header}" ${cunny_models}
+    DEPENDS shaders/cunny.py shaders/compile.py shaders/cunny-output.glsl ${cunny_inputs}
+    VERBATIM)
+add_library(wpUpscale STATIC Upscale.cpp "${upscale_shaders}" "${cunny_header}")
+target_compile_definitions(wpUpscale PRIVATE WP_CUNNY_DIR="${WP_CUNNY_DIR}")
 target_include_directories(wpUpscale PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" PUBLIC include)
 target_compile_features(wpUpscale PUBLIC cxx_std_20)
 target_link_libraries(wpUpscale PUBLIC Vulkan::Vulkan)

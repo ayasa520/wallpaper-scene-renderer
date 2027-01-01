@@ -7,6 +7,7 @@ namespace wallpaper
 namespace rg
 {
 
+class Pass;
 class TexNode;
 class PassNode : public DependencyGraph::Node {
 public:
@@ -31,6 +32,8 @@ public:
 
 
 private:
+    friend class RenderGraph;
+    std::shared_ptr<Pass> m_pass;
     Type m_type;
     std::string m_name { "unknown pass" };
 };

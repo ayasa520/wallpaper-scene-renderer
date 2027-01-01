@@ -233,7 +233,8 @@ public:
     auto&       GetEffect(std::size_t index) { return m_effects.at(index); }
     std::size_t SourceSlot() const;
     const std::string& SourceTarget() const;
-    void SetDestinationTargets(std::string first_target, std::string second_target);
+    // Returns whether a destination name used by the current pass sequence changed.
+    bool SetDestinationTargets(std::string first_target, std::string second_target);
     void SetColorUpscale(Scene&, bool enlarge);
     void ResolveColorUpscale(Scene&, bool active) const;
     void RefreshDestinationTargets(

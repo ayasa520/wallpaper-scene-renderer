@@ -108,6 +108,9 @@ constexpr std::string_view G_NORMAL_MODEL_MATRIX { "g_NormalModelMatrix" };
 constexpr std::string_view G_VIEWUP { "g_ViewUp" };
 constexpr std::string_view G_VIEWRIGHT { "g_ViewRight" };
 constexpr std::string_view G_VIEWFORWARD { "g_ViewForward" };
+constexpr char G_ORIENTATION_RIGHT[] = "g_OrientationRight";
+constexpr char G_ORIENTATION_UP[] = "g_OrientationUp";
+constexpr char G_ORIENTATION_FORWARD[] = "g_OrientationForward";
 
 constexpr std::string_view G_TIME { "g_Time" };
 constexpr std::string_view G_DAYTIME { "g_DayTime" };
@@ -120,6 +123,7 @@ constexpr std::string_view G_POINTERPOSITIONLAST { "g_PointerPositionLast" };
 constexpr std::string_view G_POINTERSTATE { "g_PointerState" };
 constexpr std::string_view G_TEXELSIZE { "g_TexelSize" };
 constexpr std::string_view G_TEXELSIZEHALF { "g_TexelSizeHalf" };
+constexpr std::string_view G_TEXTURE_REDUCTION_SCALE { "g_TextureReductionScale" };
 constexpr std::string_view G_BONES { "g_Bones" };
 constexpr std::string_view G_BONES_ALPHA { "g_BonesAlpha" };
 constexpr std::string_view G_SCREEN { "g_Screen" };

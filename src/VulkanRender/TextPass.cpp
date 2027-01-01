@@ -479,8 +479,7 @@ bool TextPass::referencesRenderTarget(std::string_view render_target) const {
     // entries, not render-graph targets. Compose text also writes `_rt_FullFrameBufferMultiSampled`
     // when MSAA is on, so that RT must refresh this pass.
     return m_desc.output == render_target ||
-           (m_desc.output == wallpaper::SpecTex_Default &&
-            render_target == wallpaper::SpecTex_DefaultMS);
+           ColorAttachmentName(m_desc.output, m_desc.sample_count) == render_target;
 }
 
 bool TextPass::referencesTextLayer(int32_t layer_id) const {
@@ -820,15 +819,15 @@ void TextPass::refreshResources(Scene& scene, const Device& device, RenderingRes
     }
     const auto previous_output_view = m_desc.vk_output.view;
     const auto previous_output_extent = m_desc.vk_output.extent;
-    const auto bind_name = ComposeOutputUsesMsaa(scene, m_desc.output)
-                               ? std::string(wallpaper::SpecTex_DefaultMS)
-                               : m_desc.output;
+    const auto& bind_name = ColorAttachmentName(m_desc.output, m_desc.sample_count);
     if (const auto bind_it = scene.renderTargets.find(bind_name);
         bind_it != scene.renderTargets.end() &&
         (previous_output_extent.width != static_cast<uint32_t>(bind_it->second.width) ||
          previous_output_extent.height != static_cast<uint32_t>(bind_it->second.height))) {
         m_desc.framebuffer.reset();
     }
+    if (m_desc.framebuffer && m_desc.vk_output.allocation_owner &&
+        !scene.NeedsRenderTargetRefresh(bind_name)) return;
     if (!BindTextPassOutput(scene, device, m_desc)) {
         setPrepared(false);
         return;

@@ -38,6 +38,7 @@
 #include "WPJson.hpp"
 #include "WPDynamicValue.hpp"
 #include "WPImageAlignment.hpp"
+#include "WPPathProperties.hpp"
 #include "WPSceneParser.hpp"
 #include "WPSceneScriptMedia.hpp"
 #include "WPScriptMat3.hpp"
@@ -218,7 +219,8 @@ JSValue    CreateJSFloat32Array(JSContext* context, const std::vector<float>& va
 bool       UpdateJSFloat32Array(JSContext* context, JSValueConst target,
                                 std::span<const float> values);
 void       UpdateAudioBufferBindings(WPSceneScriptHost::Opaque* opaque);
-void       UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time);
+void       UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time,
+                                    double time_of_day);
 CursorPositionState ComputeCursorPositionState(const WPSceneScriptHost::Opaque* opaque);
 nlohmann::json*     ResolveLocalStorageBucket(WPSceneScriptHost::Opaque* opaque,
                                               LocalStorageLocation       location);
@@ -240,6 +242,10 @@ std::string DescribeScriptInstance(const WPSceneScriptHost::Opaque* opaque, uint
 std::string NormalizeLocaleToWallpaperLanguage(std::string locale_name);
 
 LayerValueHint LayerValueType(std::string_view property_name) {
+    if (property_name == "pathprogress" || FindPathProperty(property_name))
+        return { WPDynamicValue::Type::Float, true };
+    if (property_name == "pathfollow" || property_name == "pathalign")
+        return { WPDynamicValue::Type::Boolean, true };
     if (property_name == "visible") return { WPDynamicValue::Type::Boolean, true };
     if (property_name == "perspective") return { WPDynamicValue::Type::Boolean, true };
     if (property_name == "origin") return { WPDynamicValue::Type::Float3, true };
@@ -281,6 +287,14 @@ LayerValueHint CameraLayerValueType(std::string_view property_name) {
     if (property_name == "zoom") return { WPDynamicValue::Type::Float, true };
     if (property_name == "fov") return { WPDynamicValue::Type::Float, true };
     return {};
+}
+
+LayerValueHint DirectLayerValueType(const WPSceneScriptHost::Opaque* opaque, int32_t layer_id,
+                                    std::string_view property_name) {
+    const auto hint = LayerValueType(property_name);
+    if (hint.supported || opaque == nullptr || opaque->scene == nullptr) return hint;
+    // Zoom and FOV belong only to camera layers. Use the same test for writes and JS "in".
+    return opaque->scene->FindCameraLayerState(layer_id) ? CameraLayerValueType(property_name) : hint;
 }
 
 LayerValueHint AnimationLayerValueType(std::string_view property_name) {
@@ -1029,6 +1043,8 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "          if (!particleInstance) particleInstance = createParticleInstance(nodeId);\n"
         << "          return prop === 'instance' ? particleInstance : () => particleInstance;\n"
         << "        }\n"
+        << "        if (prop === 'emitParticles') return __native.hasLayerMember(nodeId, prop)\n"
+        << "          ? (count = 1) => __native.layerCall(nodeId, prop, count) : undefined;\n"
         << "        if (prop === 'getTextureAnimation') return (slot = 0) => "
            "createTextureAnimation(slot, nodeId);\n"
         << "        if (prop === 'getVideoTexture') return () => createVideoTexture(nodeId);\n"
@@ -1263,6 +1279,11 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "      const id = __native.getSceneLayer(nameOrIndex);\n"
         << "      return id > 0 ? createLayerProxy(id) : null;\n"
         << "    },\n"
+        << "    getLayerByID(value) {\n"
+        << "      if (!arguments.length) return undefined;\n"
+        << "      const id = __native.getSceneLayerById(value);\n"
+        << "      return id > 0 ? createLayerProxy(id) : null;\n"
+        << "    },\n"
         << "    destroyLayer(layer) {\n"
         << "      return !!__native.destroySceneLayer(layer);\n"
         << "    },\n"
@@ -1347,6 +1368,7 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "      for (const key of Object.keys(values)) __setOption(key, values[key]);\n"
         << "    },\n"
         << "    init: typeof init === 'function' ? init : undefined,\n"
+        << "    animationEvent: typeof animationEvent === 'function' ? animationEvent : undefined,\n"
         << "    update: (__exportedUpdate || __sceneUpdateCallbacks.length > 0) ? __dispatchUpdate "
            ": undefined,\n"
         << "    applyUserProperties: typeof applyUserProperties === 'function' ? "
@@ -4718,8 +4740,21 @@ std::optional<WPDynamicValue> ReadLayerPropertyValue(const WPSceneScriptHost::Op
 
     if (property_name == "name") return WPDynamicValue(object->Name());
     if (property_name == "visible") return WPDynamicValue(object->LocalVisible());
+    if (const auto* camera = object->CameraRuntimeState()) {
+        if (property_name == "zoom") return WPDynamicValue(static_cast<float>(camera->zoom));
+        if (property_name == "fov") return WPDynamicValue(camera->fov);
+    }
+    if (property_name == "pathprogress") return WPDynamicValue(object->Path().progress);
+    if (const auto* property = FindPathProperty(property_name); property && object->Path().deformation)
+        return WPDynamicValue(property->Value(*object->Path().deformation));
+    if (property_name == "pathfollow") return WPDynamicValue(object->Path().follow);
+    if (property_name == "pathalign") return WPDynamicValue(object->Path().align);
     if (property_name == "perspective" && object->Kind() == SceneObjectKind::Model) {
         return WPDynamicValue(object->ModelPerspective());
+    }
+    if (property_name == "color" && !object->RuntimeLights().empty()) {
+        const auto color = object->RuntimeLights().front()->color();
+        return WPDynamicValue(std::array { color.x(), color.y(), color.z() });
     }
     if (const auto* modulation = object->ModulationState()) {
         // A property's value is retained on the owner; neither an empty effect list nor a private
@@ -4854,11 +4889,95 @@ std::optional<WPDynamicValue> ReadLayerPropertyValue(const WPSceneScriptHost::Op
     return std::nullopt;
 }
 
+void ResizeImageCameras(Scene& scene, const SceneImageEffectLayer& layer,
+                        const std::array<float, 2>& size) {
+    for (const auto& name : layer.RuntimeCameraNames()) {
+        const auto it = scene.cameras.find(name);
+        if (it == scene.cameras.end() || IsCameraLinkedFromScene(scene, name)) continue;
+        auto& camera = *it->second;
+        if (name == layer.BridgeCameraName() && layer.GetPrelightingSource()) {
+            // Active prelighting uses its fixed texture extent. The ordinary
+            // source projects the card around its local origin.
+            if (!layer.UsesPrelightingSource())
+                camera.SetOrthographicViewRect(-size[0] * 0.5, size[0] * 0.5,
+                                               -size[1] * 0.5, size[1] * 0.5);
+            continue;
+        }
+        camera.SetWidth(size[0]);
+        camera.SetHeight(size[1]);
+        camera.Update();
+    }
+}
+
+bool ResizeImageLayer(WPSceneScriptHost::Opaque* opaque, SceneObject& object,
+                      const WPDynamicValue& value) {
+    auto* image = object.ImageRuntimeState();
+    std::array<float, 2> size {};
+    if (!image || !value.tryGet(&size)) return false;
+    for (auto& axis : size) {
+        if (!std::isfinite(axis)) return false;
+        axis = std::max(axis, 1.f);
+    }
+    constexpr float kSizeTolerance = 0.001f;
+    if (std::abs(image->size[0] - size[0]) < kSizeTolerance &&
+        std::abs(image->size[1] - size[1]) < kSizeTolerance) return true;
+
+    auto& scene = *opaque->scene;
+    const auto& layer = object.ImageEffectLayer();
+    auto* node = object.LayerNode();
+    bool updated = false;
+    ForEachBaseLayerMaterial(opaque, object.Id(), [&](SceneMaterial&, SceneNode* draw) {
+        // Resize the retained card independently of any imported mesh or
+        // texture-space source currently selected by the effect layer.
+        auto* card = layer && draw == node ? &layer->SourceMesh() : draw->Mesh();
+        updated |= UpdateQuadMeshSize(card, size);
+    });
+    if (!object.Path().deformation) RefreshAlignedLayerPivot(node, image->alignment, size);
+    if (layer) {
+        layer->SetCardSize(size);
+        ResizeImageCameras(scene, *layer, size);
+        if (!object.Path().deformation) UpdateQuadMeshSize(&layer->FinalMesh(), size);
+        layer->SyncResolvedOutputMesh();
+    }
+
+    // The layer's destination textures retain their original allocation
+    // sizes. Only the projected card and the cameras that frame it change.
+    image->size = size;
+    scene.MarkRenderGraphResourcesDirty();
+    return updated || layer != nullptr;
+}
+
 bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id,
                              std::string_view property_name, const WPDynamicValue& value) {
     auto* object = opaque->scene->FindSceneObject(layer_id);
     if (object == nullptr || object->RuntimeTransform() == nullptr) return false;
     auto* node = object->LayerNode();
+
+    if (property_name == "pathprogress") {
+        float progress;
+        if (!value.tryGet(&progress) || !std::isfinite(progress)) return false;
+        object->Path().progress = progress;
+        return true;
+    }
+    if (const auto* property = FindPathProperty(property_name)) {
+        auto& strip = object->Path().deformation;
+        float updated;
+        if (!strip || !value.tryGet(&updated) || !std::isfinite(updated)) return false;
+        auto& target = property->Value(*strip);
+        if (target == updated) return true;
+        target = updated;
+        if (auto& layer = object->ImageEffectLayer()) layer->SyncResolvedOutputMesh();
+        return true;
+    }
+    if (property_name == "pathfollow") return value.tryGet(&object->Path().follow);
+    if (property_name == "pathalign") return value.tryGet(&object->Path().align);
+
+    if (property_name == "color" && !object->RuntimeLights().empty()) {
+        std::array<float, 3> color {};
+        if (!value.tryGet(&color)) return false;
+        for (auto* light : object->RuntimeLights()) light->setColor(Eigen::Vector3f(color.data()));
+        return true;
+    }
 
     if (property_name == "perspective" && object->Kind() == SceneObjectKind::Model) {
         bool perspective = false;
@@ -4883,6 +5002,18 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
         if (! value.tryGet(&visible)) return false;
         opaque->scene->SetLayerLocalVisibility(layer_id, visible);
         opaque->scene->ApplyLayerVisibility(layer_id);
+        return true;
+    }
+
+    if (property_name == "zoom" || property_name == "fov") {
+        auto* camera = object->CameraRuntimeState();
+        float scalar = 0.0f;
+        if (!camera || !value.tryGet(&scalar) || !std::isfinite(scalar)) return false;
+        if (property_name == "zoom") camera->zoom = scalar;
+        else camera->fov = scalar;
+        // Keep inactive layers current too. Selection alone decides which pose and
+        // projection are published when a script changes visibility in the same callback.
+        opaque->scene->UpdateActiveCameraLayer();
         return true;
     }
 
@@ -4948,96 +5079,11 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
         return true;
     }
 
-    if (opaque != nullptr) {
-        if (property_name == "size") {
-            // `size` is ambiguous: image/text layers use a 2D quad size, while particle
-            // instanceoverride.size is a scalar emitter multiplier. Let the particle subsystem
-            // consume its own property before resolving the drawable owner's two-component size.
-            if (ApplyParticlePropertyValue(opaque, layer_id, property_name, value)) return true;
-
-            auto* image_layer = FindImageLayerById(opaque, layer_id);
-            if (image_layer == nullptr) return false;
-
-            std::array<float, 2> new_size {};
-            if (! value.tryGet(&new_size)) return false;
-            new_size[0] = std::max(new_size[0], 1.0f);
-            new_size[1] = std::max(new_size[1], 1.0f);
-
-            const auto old_size = image_layer->size;
-            if (std::abs(old_size[0] - new_size[0]) < 0.001f &&
-                std::abs(old_size[1] - new_size[1]) < 0.001f) {
-                return true;
-            }
-
-            bool updated_mesh = false;
-            ForEachBaseLayerMaterial(opaque, layer_id, [&](SceneMaterial&, SceneNode* mesh_node) {
-                if (mesh_node == nullptr || mesh_node->Mesh() == nullptr) return;
-                const auto& effect_layer = object->ImageEffectLayer();
-                // The bridge retains its ordinary card independently of the current draw. A
-                // private source can select texture-space geometry, while a destination draw can
-                // select an imported static mesh. Resize the retained card so later visibility
-                // changes observe the new size without stretching either of those currently
-                // selected streams.
-                auto* card_mesh = effect_layer != nullptr &&
-                    mesh_node == node
-                    ? &effect_layer->SourceMesh() : mesh_node->Mesh();
-                updated_mesh = UpdateQuadMeshSize(card_mesh, new_size) || updated_mesh;
-            });
-
-            if (opaque->scene->HasLayerNodeSlot(layer_id)) {
-                RefreshAlignedLayerPivot(
-                    opaque->scene->GetLayerNode(layer_id), image_layer->alignment, new_size);
-            }
-
-            if (const auto* resized_object = opaque->scene->FindSceneObject(layer_id);
-                const auto effect_layer_ref =
-                    resized_object != nullptr ? resized_object->ImageEffectLayer() : nullptr) {
-                effect_layer_ref->SetCardSize(new_size);
-                for (const auto& camera_name : effect_layer_ref->RuntimeCameraNames()) {
-                    auto camera_it = opaque->scene->cameras.find(camera_name);
-                    if (camera_it == opaque->scene->cameras.end()) continue;
-
-                    if (! IsCameraLinkedFromScene(*opaque->scene, camera_name)) {
-                        if (camera_name == effect_layer_ref->BridgeCameraName() &&
-                            effect_layer_ref->GetPrelightingSource() != nullptr) {
-                            // The active prelighting source projection follows its fixed
-                            // destination extent; only the ordinary source camera follows size.
-                            if (!effect_layer_ref->UsesPrelightingSource()) {
-                                camera_it->second->SetOrthographicViewRect(
-                                    -new_size[0] * 0.5, new_size[0] * 0.5,
-                                    -new_size[1] * 0.5, new_size[1] * 0.5);
-                            }
-                        } else {
-                            camera_it->second->SetWidth(
-                                std::max(1.0, static_cast<double>(new_size[0])));
-                            camera_it->second->SetHeight(
-                                std::max(1.0, static_cast<double>(new_size[1])));
-                            camera_it->second->Update();
-                        }
-                    }
-                    if (camera_name == effect_layer_ref->BridgeCameraName()) {
-                        updated_mesh =
-                            UpdateQuadMeshSize(&effect_layer_ref->FinalMesh(), new_size) ||
-                            updated_mesh;
-                        // Image-layer size edits also run through the resource-only rebuild path,
-                        // which means the resolved effect output node keeps rendering until a full
-                        // topology rebuild happens. Synchronizing the live output mesh here keeps
-                        // runtime-resized effect quads visually consistent immediately.
-                        effect_layer_ref->SyncResolvedOutputMesh();
-                    }
-                }
-            }
-
-            // A script-driven size change only moves the card. The layer's destination targets and
-            // effect FBOs keep the extent they were interned with at load; they are sized from the
-            // source texture, not from the card, and a registered target is never resized.
-            image_layer->size = new_size;
-            // Image-layer size edits keep the same scene nodes and pass topology. Marking this as
-            // a resource-only rebuild lets the renderer recreate effect targets/cameras without
-            // discarding the static scene mesh uploads that are unrelated to the resize itself.
-            opaque->scene->MarkRenderGraphResourcesDirty();
-            return updated_mesh || opaque->scene->FindImageEffectLayer(layer_id) != nullptr;
-        }
+    if (property_name == "size") {
+        // Particle instance sizes are scalar multipliers. Only drawable cards
+        // take the two-component size handled by ResizeImageLayer.
+        if (ApplyParticlePropertyValue(opaque, layer_id, property_name, value)) return true;
+        return ResizeImageLayer(opaque, *object, value);
     }
 
     if (opaque != nullptr) {
@@ -5208,6 +5254,7 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
 
         LayerRuntimeTransform(*opaque, layer_id).SetTranslate(
             Eigen::Vector3f { vector[0], vector[1], vector[2] });
+        if (object->CameraRuntimeState()) opaque->scene->UpdateActiveCameraLayer();
         return true;
     }
     if (property_name == "angles") {
@@ -5216,6 +5263,7 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
 
         LayerRuntimeTransform(*opaque, layer_id).SetRotation(
             Eigen::Vector3f { vector[0], vector[1], vector[2] });
+        if (object->CameraRuntimeState()) opaque->scene->UpdateActiveCameraLayer();
         return true;
     }
     if (property_name == "scale") {
@@ -5239,98 +5287,6 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
             data->parallaxDepth = parallax;
             return true;
         }
-    }
-
-    return false;
-}
-
-const Scene::CameraLayerRuntimeState*
-FindCameraLayerState(const WPSceneScriptHost::Opaque* opaque, int32_t layer_id) {
-    if (opaque == nullptr || opaque->scene == nullptr) return nullptr;
-    return static_cast<const Scene*>(opaque->scene)->FindCameraLayerState(layer_id);
-}
-
-Scene::CameraLayerRuntimeState*
-FindCameraLayerState(WPSceneScriptHost::Opaque* opaque, int32_t layer_id) {
-    return const_cast<Scene::CameraLayerRuntimeState*>(
-        FindCameraLayerState(static_cast<const WPSceneScriptHost::Opaque*>(opaque), layer_id));
-}
-
-std::optional<WPDynamicValue>
-ReadCameraLayerPropertyValue(const WPSceneScriptHost::Opaque* opaque,
-                             const WPSceneScriptRegistration& registration) {
-    const auto* camera_layer = FindCameraLayerState(opaque, registration.object_id);
-    if (camera_layer == nullptr || opaque == nullptr || opaque->scene == nullptr) {
-        return std::nullopt;
-    }
-
-    if (registration.property_name == "visible") {
-        return WPDynamicValue(opaque->scene->GetLayerLocalVisibility(registration.object_id));
-    }
-    if (registration.property_name == "origin") return WPDynamicValue(camera_layer->origin);
-    if (registration.property_name == "angles") return WPDynamicValue(camera_layer->angles);
-    if (registration.property_name == "zoom") {
-        return WPDynamicValue(static_cast<float>(camera_layer->zoom));
-    }
-    if (registration.property_name == "fov") return WPDynamicValue(camera_layer->fov);
-
-    return std::nullopt;
-}
-
-bool ApplyCameraLayerPropertyValue(WPSceneScriptHost::Opaque*       opaque,
-                                   const WPSceneScriptRegistration& registration,
-                                   const WPDynamicValue&            value) {
-    auto* camera_layer = FindCameraLayerState(opaque, registration.object_id);
-    if (camera_layer == nullptr || opaque == nullptr || opaque->scene == nullptr) return false;
-
-    if (registration.property_name == "visible") {
-        bool visible = false;
-        if (! value.tryGet(&visible)) return false;
-        // Camera visibility is still authored as layer visibility, but changing it must also
-        // reselect the active camera immediately because Wallpaper Engine falls back to the next
-        // visible camera layer as soon as this property changes.
-        opaque->scene->SetLayerLocalVisibility(registration.object_id, visible);
-        opaque->scene->ApplyLayerVisibility(registration.object_id);
-        return true;
-    }
-
-    if (registration.property_name == "origin") {
-        std::array<float, 3> origin {};
-        if (! value.tryGet(&origin)) return false;
-        camera_layer->origin = origin;
-        if (camera_layer->node) {
-            camera_layer->node->SetTranslate(
-                opaque->scene->ResolveCameraLayerNodeTranslation(origin));
-        }
-        opaque->scene->UpdateActiveCameraLayer();
-        return true;
-    }
-
-    if (registration.property_name == "angles") {
-        std::array<float, 3> angles {};
-        if (! value.tryGet(&angles)) return false;
-        camera_layer->angles = angles;
-        if (camera_layer->node) {
-            camera_layer->node->SetRotation(Eigen::Vector3f { angles[0], angles[1], angles[2] });
-        }
-        opaque->scene->UpdateActiveCameraLayer();
-        return true;
-    }
-
-    float scalar = 0.0f;
-    if (! value.tryGet(&scalar) || !std::isfinite(scalar)) return false;
-    if (registration.property_name == "zoom") {
-        // Store the authored zoom even when the layer is inactive. UpdateActiveCameraLayer() will
-        // apply it only if this camera layer currently owns the view, matching WE's visibility
-        // driven camera selection without throwing away offscreen camera animation state.
-        camera_layer->zoom = scalar;
-        opaque->scene->UpdateActiveCameraLayer();
-        return true;
-    }
-    if (registration.property_name == "fov") {
-        camera_layer->fov = scalar;
-        opaque->scene->UpdateActiveCameraLayer();
-        return true;
     }
 
     return false;
@@ -5774,9 +5730,6 @@ std::optional<WPDynamicValue> ReadRegistrationValue(const WPSceneScriptHost::Opa
     if (registration.target_kind == WPSceneScriptTargetKind::Sound) {
         return ReadSoundPropertyValue(opaque, registration.object_id, registration.property_name);
     }
-    if (registration.target_kind == WPSceneScriptTargetKind::Camera) {
-        return ReadCameraLayerPropertyValue(opaque, registration);
-    }
     if (registration.target_kind == WPSceneScriptTargetKind::Layer) {
         if (const auto text_value = ReadTextLayerPropertyValue(
                 opaque, registration.object_id, registration.property_name);
@@ -5839,9 +5792,6 @@ bool ApplyRegistrationValue(WPSceneScriptHost::Opaque*       opaque,
     if (registration.target_kind == WPSceneScriptTargetKind::Sound) {
         return ApplySoundPropertyValue(
             opaque, registration.object_id, registration.property_name, runtime_value);
-    }
-    if (registration.target_kind == WPSceneScriptTargetKind::Camera) {
-        return ApplyCameraLayerPropertyValue(opaque, registration, runtime_value);
     }
     if (registration.target_kind == WPSceneScriptTargetKind::MaterialUniform) {
         return ApplyMaterialUniformPropertyValue(opaque, registration, runtime_value);
@@ -6028,7 +5978,7 @@ JSValue NativeSetLayerProperty(JSContext* context, JSValueConst, int argc, JSVal
                               opaque, node_id, property_name, runtime_value));
     }
 
-    auto hint = LayerValueType(property_name);
+    auto hint = DirectLayerValueType(opaque, node_id, property_name);
     if (! hint.supported) return JS_FALSE;
     if (IsParticleSizeProperty(property_name) &&
         !opaque->scene->GetLayerRuntimeParticleSubsystems(node_id).empty()) {
@@ -6729,6 +6679,7 @@ JSValue NativeHasLayerMember(JSContext* context, JSValueConst, int argc, JSValue
 
     if (opaque != nullptr) {
         if ((member_name == "instance" || member_name == "getParticleSystem" ||
+             member_name == "emitParticles" ||
              IsPlaybackMethod(member_name)) && opaque->scene != nullptr &&
             !opaque->scene->GetLayerRuntimeParticleSubsystems(node_id).empty()) {
             return JS_TRUE;
@@ -6747,7 +6698,8 @@ JSValue NativeHasLayerMember(JSContext* context, JSValueConst, int argc, JSValue
     }
 
     if (member_name == "getTransformMatrix") return JS_TRUE;
-    return JS_NewBool(context, LayerValueType(member_name).supported || member_name == "name");
+    return JS_NewBool(context, DirectLayerValueType(opaque, node_id, member_name).supported ||
+                                   member_name == "name");
 }
 
 JSValue NativeGetLayerRelation(JSContext* context, JSValueConst, int argc, JSValueConst* argv) {
@@ -6790,7 +6742,11 @@ JSValue NativeGetLayerChildren(JSContext* context, JSValueConst, int argc, JSVal
     if (node == nullptr || opaque->scene == nullptr) return array;
 
     uint32_t index = 0;
-    for (const auto layer_id : opaque->scene->GetLayerChildren(node_id)) {
+    // Scripts address sibling roles by index. Match scene enumeration even when
+    // the underlying object registry is rehashed or drawing uses proxy nodes.
+    for (const auto layer_id : opaque->scene->layerOrder) {
+        const auto* child = opaque->scene->FindSceneObject(layer_id);
+        if (!child || child->ParentId() != node_id) continue;
         JS_SetPropertyUint32(context, array, index++, JS_NewInt32(context, layer_id));
     }
     return array;
@@ -6869,6 +6825,23 @@ JSValue NativeGetSceneLayer(JSContext* context, JSValueConst, int argc, JSValueC
 
     auto it = opaque->scene->layerNameToId.find(layer_name);
     return JS_NewInt32(context, it == opaque->scene->layerNameToId.end() ? 0 : it->second);
+}
+
+JSValue NativeGetSceneLayerById(JSContext* context, JSValueConst, int argc, JSValueConst* argv) {
+    const auto* opaque = GetOpaque(context);
+    if (!opaque || !opaque->scene || argc < 1 || !JS_IsString(argv[0]))
+        return JS_NewInt32(context, 0);
+
+    // IDs use the decimal prefix of a string, independent of names and draw order. Check the
+    // range before narrowing so a large ID cannot wrap to a different live layer.
+    const char* text = JS_ToCString(context, argv[0]);
+    if (!text) return JS_EXCEPTION;
+    const auto id = std::strtoll(text, nullptr, 10);
+    JS_FreeCString(context, text);
+    if (id <= 0 || id > std::numeric_limits<int32_t>::max()) return JS_NewInt32(context, 0);
+
+    const auto layer_id = static_cast<int32_t>(id);
+    return JS_NewInt32(context, opaque->scene->HasLayerNodeSlot(layer_id) ? layer_id : 0);
 }
 
 JSValue NativeGetSceneLayerIndex(JSContext* context, JSValueConst, int argc, JSValueConst* argv) {
@@ -7147,7 +7120,7 @@ JSValue NativeSetPropertyAnimationProperty(JSContext* context, JSValueConst, int
 
     if (property_name == "rate") {
         double rate = 1.0;
-        if (JS_ToFloat64(context, &rate, argv[2]) != 0) return JS_FALSE;
+        if (JS_ToFloat64(context, &rate, argv[2]) != 0 || !std::isfinite(rate)) return JS_FALSE;
         animation->state.rate = rate;
         return JS_TRUE;
     }
@@ -7171,12 +7144,14 @@ JSValue NativePropertyAnimationCall(JSContext* context, JSValueConst, int argc,
 
     const auto frame_count = std::max(animation->registration.animation->frame_count, 0.0);
     if (command == "play") {
-        // Single-shot WE timelines are commonly triggered from cursorClick handlers. Once such an
-        // animation has reached its terminal frame, a later play() call should start a new pulse
-        // instead of resuming from the already-finished boundary and stopping again immediately.
-        if (animation->registration.animation->mode == WPPropertyAnimationMode::Single &&
-            animation->state.frame >= frame_count) {
-            animation->state.frame = 0.0;
+        // The terminal boundary depends on playback direction. Reversing a
+        // completed pulse must resume from the pose that is already visible.
+        const bool reverse = animation->state.rate < 0.0;
+        const bool finished = reverse ? animation->state.frame <= 0.0
+                                      : animation->state.frame >= frame_count;
+        if (animation->registration.animation->mode == WPPropertyAnimationMode::Single && finished) {
+            animation->state.frame = reverse ? frame_count : 0.0;
+            animation->state.include_start = true;
             ApplyPropertyAnimationInstance(opaque, *animation);
         }
         animation->state.playing = true;
@@ -7185,6 +7160,8 @@ JSValue NativePropertyAnimationCall(JSContext* context, JSValueConst, int argc,
     if (command == "stop") {
         animation->state.playing = false;
         animation->state.frame   = 0.0;
+        animation->state.include_start = true;
+        animation->state.reflected = false;
         ApplyPropertyAnimationInstance(opaque, *animation);
         return JS_UNDEFINED;
     }
@@ -7201,8 +7178,12 @@ JSValue NativePropertyAnimationCall(JSContext* context, JSValueConst, int argc,
     if (command == "setFrame") {
         if (argc < 3) return JS_UNDEFINED;
         double frame = 0.0;
-        if (JS_ToFloat64(context, &frame, argv[2]) == 0) {
+        if (JS_ToFloat64(context, &frame, argv[2]) == 0 && std::isfinite(frame)) {
             animation->state.frame = std::clamp(frame, 0.0, frame_count);
+            animation->state.include_start = false;
+            animation->state.reflected =
+                animation->registration.animation->mode == WPPropertyAnimationMode::Mirror &&
+                frame_count > 0.0 && animation->state.frame == frame_count;
             ApplyPropertyAnimationInstance(opaque, *animation);
         }
         return JS_UNDEFINED;
@@ -7272,6 +7253,16 @@ JSValue NativeLayerCall(JSContext* context, JSValueConst, int argc, JSValueConst
             context,
             RebindLayerParent(
                 opaque, node, new_parent, std::move(attachment_binding), adjust_transforms));
+    }
+
+    if (opaque->scene != nullptr && command == "emitParticles") {
+        int32_t count = 0;
+        if (argc > 2 && JS_ToInt32(context, &count, argv[2]) != 0) return JS_EXCEPTION;
+        if (count < 0) return JS_UNDEFINED;
+        ApplyParticleSubsystemValue(*opaque->scene, layer_id, [count](ParticleSubSystem& subsystem) {
+            subsystem.EmitParticles(count == 0 ? 1u : static_cast<uint32_t>(count));
+        });
+        return JS_UNDEFINED;
     }
 
     if (opaque->scene != nullptr && IsPlaybackMethod(command)) {
@@ -8543,15 +8534,73 @@ bool ApplyPropertyAnimationInstance(WPSceneScriptHost::Opaque* opaque,
     return ApplyRegistrationValue(opaque, animation.registration, *raw_value);
 }
 
-void UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time) {
+void DispatchAnimationEvent(WPSceneScriptHost::Opaque* opaque,
+                            const WPPropertyAnimationTrigger& trigger) {
+    const auto* animation = FindPropertyAnimation(opaque, trigger.animation_id);
+    if (!animation) return;
+    const auto& registration = animation->registration;
+    if (!registration.animation || trigger.event_index >= registration.animation->events.size())
+        return;
+
+    const auto found = std::ranges::find_if(opaque->instances, [&](const auto& instance) {
+        return instance->initialized &&
+               instance->registration.property_name == registration.property_name &&
+               SameRegistrationTarget(instance->registration, registration);
+    });
+    if (found == opaque->instances.end()) return;
+    auto& instance = **found;
+    auto* context = opaque->runtime.context;
+    JSValue callback = JS_GetPropertyStr(context, instance.exports, "animationEvent");
+    if (!JS_IsFunction(context, callback)) {
+        JS_FreeValue(context, callback);
+        return;
+    }
+
+    const auto instance_id = instance.instance_id;
+    const auto current = ReadRegistrationValue(opaque, registration).value_or(instance.current_value);
+    const auto value = ToScriptFacingRegistrationValue(registration, current).toScriptValue();
+    const auto& marker = registration.animation->events[trigger.event_index];
+    JSValue event = JS_NewObject(context);
+    JS_SetPropertyStr(context, event, "name",
+                      JS_NewStringLen(context, marker.name.data(), marker.name.size()));
+    JS_SetPropertyStr(context, event, "frame", JS_NewFloat64(context, marker.frame));
+    JSValue args[] { event, value ? ScriptValueToJS(context, *value) : JS_UNDEFINED };
+    const auto previous = opaque->current_running_instance;
+    opaque->current_running_instance = instance_id;
+    JSValue result = JS_Call(context, callback, JS_UNDEFINED, 2, args);
+    opaque->current_running_instance = previous;
+    JS_FreeValue(context, args[0]);
+    JS_FreeValue(context, args[1]);
+    JS_FreeValue(context, callback);
+
+    // The event can remove its own layer or create new timelines. None of the
+    // earlier references to the instance or registration are valid across JS_Call.
+    if (JS_IsException(result)) {
+        LogQuickJSException(context, "animationEvent");
+    } else if (auto* live = FindInstance(opaque, instance_id); live && !JS_IsUndefined(result)) {
+        if (const auto updated = ReadRegistrationResult(
+                context, live->registration, result, current.type())) {
+            const auto runtime = FromScriptFacingRegistrationValue(live->registration, *updated);
+            ApplyRegistrationValue(opaque, live->registration, runtime);
+        }
+    }
+    JS_FreeValue(context, result);
+}
+
+void UpdatePropertyAnimations(WPSceneScriptHost::Opaque* opaque, double frame_time,
+                              double time_of_day) {
     if (opaque == nullptr) return;
 
+    std::vector<WPPropertyAnimationTrigger> triggers;
     for (auto& animation : opaque->property_animations) {
         if (animation.registration.animation == nullptr) continue;
         AdvancePropertyAnimationState(
-            *animation.registration.animation, animation.state, frame_time);
+            *animation.registration.animation, animation.state, frame_time, time_of_day, &triggers);
         ApplyPropertyAnimationInstance(opaque, animation);
     }
+    // Finish advancing all clocks before allowing callbacks to seek, pause or
+    // destroy them. A callback that starts another timeline takes effect next tick.
+    for (const auto& trigger : triggers) DispatchAnimationEvent(opaque, trigger);
 }
 
 CursorPositionState ComputeCursorPositionState(const WPSceneScriptHost::Opaque* opaque) {
@@ -9263,6 +9312,10 @@ WPSceneScriptHost::WPSceneScriptHost(Scene* scene, int32_t output_width, int32_t
                       JS_NewCFunction(context, NativeGetSceneLayer, "getSceneLayer", 1));
     JS_SetPropertyStr(context,
                       m_impl->native_bridge,
+                      "getSceneLayerById",
+                      JS_NewCFunction(context, NativeGetSceneLayerById, "getSceneLayerById", 1));
+    JS_SetPropertyStr(context,
+                      m_impl->native_bridge,
                       "destroySceneLayer",
                       JS_NewCFunction(context, NativeDestroySceneLayer, "destroySceneLayer", 1));
     JS_SetPropertyStr(context,
@@ -9653,7 +9706,10 @@ bool WPSceneScriptHost::RegisterPropertyAnimation(WPSceneScriptRegistration regi
     animation.registration       = std::move(registration);
     animation.animation_id       = m_impl->next_property_animation_id++;
     animation.state.animation_id = animation.animation_id;
-    InitializePropertyAnimationState(*animation.registration.animation, animation.state);
+    const auto& definition = *animation.registration.animation;
+    const double time_of_day = definition.mode == WPPropertyAnimationMode::TimeOfDay
+        ? ComputeTimeOfDay(m_impl->runtime_seconds) : 0.0;
+    InitializePropertyAnimationState(definition, animation.state, time_of_day);
     m_impl->property_animations.push_back(std::move(animation));
     ApplyPropertyAnimationInstance(m_impl, m_impl->property_animations.back());
     return true;
@@ -9706,10 +9762,8 @@ void WPSceneScriptHost::FrameBegin(double frame_time) {
         context, m_impl->engine_base, "frametime", JS_NewFloat64(context, frame_time));
     JS_SetPropertyStr(
         context, m_impl->engine_base, "runtime", JS_NewFloat64(context, m_impl->runtime_seconds));
-    JS_SetPropertyStr(context,
-                      m_impl->engine_base,
-                      "timeOfDay",
-                      JS_NewFloat64(context, ComputeTimeOfDay(m_impl->runtime_seconds)));
+    const double time_of_day = ComputeTimeOfDay(m_impl->runtime_seconds);
+    JS_SetPropertyStr(context, m_impl->engine_base, "timeOfDay", JS_NewFloat64(context, time_of_day));
     if (determinism::FixedEpoch()) {
         // Feed the pinned Date/performance replacements installed by the deterministic prelude.
         JSValue global = JS_GetGlobalObject(context);
@@ -9721,7 +9775,7 @@ void WPSceneScriptHost::FrameBegin(double frame_time) {
     }
     UpdateInputState(m_impl);
     UpdateAudioBufferBindings(m_impl);
-    UpdatePropertyAnimations(m_impl, frame_time);
+    UpdatePropertyAnimations(m_impl, frame_time, time_of_day);
     DispatchVideoTextureCallbacks(*m_impl);
 
     const double             frame_ms = std::max(0.0, frame_time * 1000.0);

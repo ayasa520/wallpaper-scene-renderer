@@ -2,6 +2,7 @@
 
 #include "Scene/Scene.h"
 #include "Scene/SceneImageEffectLayer.h"
+#include "Scene/SceneMotionPath.h"
 #include "Scene/SceneNode.h"
 #include "WPImageAlignment.hpp"
 
@@ -62,6 +63,27 @@ const WPShaderValueData* WPNodeTransformResolver::FindNodeData(const SceneDraw& 
     return it == m_node_data_map.end() ? nullptr : std::addressof(it->second);
 }
 
+namespace
+{
+const SceneObject* PathSource(const Scene& scene, const SceneObject& object) {
+    const int32_t id = object.Path().TransformSource();
+    if (!id) return nullptr;
+    const auto* source = scene.FindSceneObject(id);
+    if (!source || !source->MotionPath() || !source->RuntimeTransform()) return nullptr;
+
+    // The path is a transform dependency, separate from the visibility hierarchy.
+    // A script can reparent a path under its own follower after the scene was loaded.
+    const auto* ancestor = source;
+    for (size_t i = 0; ancestor; ++i) {
+        if (ancestor == &object || i >= scene.sceneObjects.size()) return nullptr;
+        const int32_t next_id = ancestor->Path().TransformSource();
+        const auto* next = next_id ? scene.FindSceneObject(next_id) : nullptr;
+        ancestor = next && next->MotionPath() ? next : scene.FindSceneObject(ancestor->ParentId());
+    }
+    return source;
+}
+} // namespace
+
 Matrix4d WPNodeTransformResolver::ResolveObjectTransform(const SceneObject& object) {
     // Authored TRS is input to matrix evaluation, never its output. In particular, a live bone
     // must not decompose its result back into the owner's origin/angles/scale or freeze a copy of
@@ -72,12 +94,19 @@ Matrix4d WPNodeTransformResolver::ResolveObjectTransform(const SceneObject& obje
     const auto& transform = object.RuntimeTransform();
     if (transform == nullptr) return Matrix4d::Identity();
     Matrix4d local = transform->LocalMatrix();
-    const auto* parent = m_scene.FindSceneObject(object.ParentId());
+    const auto* path_source = PathSource(m_scene, object);
+    const auto* parent = path_source ? path_source : m_scene.FindSceneObject(object.ParentId());
     Matrix4d model = local;
     if (parent != nullptr && parent->RuntimeTransform() != nullptr) {
         const Matrix4d parent_world = ResolveObjectTransform(*parent);
         const auto* data = FindNodeData(object.LayerNode());
-        if (data != nullptr && data->IsBoneAttached()) {
+        if (path_source) {
+            const auto& path = object.Path();
+            // A strip's vertices already span the curve. A follower instead needs
+            // a single sampled pose in the same path-local coordinate system.
+            if (!path.deformation)
+                local = path_source->MotionPath()->Transform(path.progress, path.align) * local;
+        } else if (data != nullptr && data->IsBoneAttached()) {
             const auto it = m_node_data_map.find(parent->LayerNode());
             if (it != m_node_data_map.end() && it->second.puppet_layer.hasPuppet()) {
                 auto& parent_pose = it->second.puppet_layer;

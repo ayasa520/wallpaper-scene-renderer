@@ -536,8 +536,18 @@ static void AddDrawPassImpl(SceneDraw draw, std::string_view output, i32 imgId, 
     // this pass share one runtime gate. This is especially important for framebuffer self-reads:
     // copying `_rt_default` for an invisible layer would still consume bandwidth and mutate its
     // snapshot target even though the subsequent shader is correctly skipped.
+    const bool check_model_view = is_model_pass && !options.clear_before_draw &&
+        (output_key == SpecTex_Default || output_key == SpecTex_Reflection) &&
+        options.model_space == ShaderModelSpace::Object && options.camera_override.empty() &&
+        !options.suppress_destination_parallax;
     auto pass_execution_gate =
-        [draw, &scene, output_key, inner = std::move(should_execute)]() {
+        [draw, &scene, output_key, inner = std::move(should_execute),
+         check_model_view, reflected = options.reflection_raster]() {
+            if (check_model_view) {
+                const auto* owner = scene.FindSceneObject(draw.LayerId(scene));
+                if (const auto* views = owner ? owner->ModelVisibility() : nullptr;
+                    views && !(reflected ? views->reflection : views->main)) return false;
+            }
             if (inner && !inner()) return false;
             return ShouldExecuteLayerDestination(scene, draw, output_key);
         };
@@ -1476,6 +1486,31 @@ static std::unique_ptr<rg::RenderGraph> SceneToRenderGraphImpl(Scene& scene) {
         }
     }
     return rgraph;
+}
+
+bool wallpaper::RetargetLayerDestinations(const Scene& scene, rg::RenderGraph& graph) {
+    if (scene.pendingDestinationChanges.empty()) return true;
+    const auto names = scene.DestinationRenames();
+    if (!names) return false;
+
+    // A copy, feedback pass or foreign sampler vetoes the whole exchange. Each
+    // pass may occur on several edges, but its bindings must move exactly once.
+    std::unordered_map<rg::Pass*, vulkan::VulkanPass::LayerBindings> affected;
+    const auto accept = [&](rg::Pass& candidate, const std::string& from) {
+        auto* pass = dynamic_cast<vulkan::VulkanPass*>(&candidate);
+        if (!pass) return false;
+        const auto bindings = pass->layerBindings();
+        if (!bindings) return false;
+        const auto owner = scene.pendingDestinationChanges.find(bindings->layer_id);
+        if (owner == scene.pendingDestinationChanges.end()) return false;
+        const auto& slots = owner->second.previous;
+        if (std::ranges::find(slots, from) == slots.end()) return false;
+        affected.try_emplace(pass, *bindings);
+        return true;
+    };
+    if (!graph.renameTextures(*names, accept)) return false;
+    for (const auto& [_, bindings] : affected) bindings.rename(*names);
+    return true;
 }
 
 std::unique_ptr<rg::RenderGraph> wallpaper::sceneToRenderGraph(Scene& scene) {

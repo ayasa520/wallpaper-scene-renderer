@@ -58,8 +58,7 @@ public:
     // const Node& GetNode(NodeID i) const { return *m_nodes[i]; }
     Node* GetNode(NodeID i) const { return m_nodes[i].get(); }
 
-    std::vector<NodeID> GetNodeOut(NodeID) const;
-    std::vector<NodeID> GetNodeIn(NodeID) const;
+    const std::unordered_set<NodeID>& GetNodeOut(NodeID i) const { return m_nodeNext[i]; }
 
     NodeID AddNode(std::unique_ptr<Node>&&);
     void   Connect(NodeID, NodeID);

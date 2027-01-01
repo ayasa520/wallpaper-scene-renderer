@@ -80,14 +80,12 @@ std::mutex& VulkanInitMutex() {
     return mutex;
 }
 
-std::string MakeResidencyInstanceKey(
-    const VulkanPass& pass, std::unordered_map<std::string, std::size_t>& occurrence_counts) {
-    const auto base_key = pass.residencyKey();
-    if (base_key.empty()) return {};
-
-    const auto instance = occurrence_counts[base_key]++;
-    return base_key + "|instance=" + std::to_string(instance);
-}
+// A destination may invoke the same pass more than once. Match the nth invocation
+// to the nth old pass even when an earlier invocation cannot keep its pipeline.
+struct ResidentPassGroup {
+    std::vector<std::shared_ptr<VulkanPass>> passes;
+    size_t next { 0 };
+};
 
 void DestroyPassOnce(VulkanPass* pass, const Device& device, RenderingResources& resources,
                      std::unordered_set<VulkanPass*>& destroyed) {
@@ -149,7 +147,9 @@ struct VulkanRender::Impl {
     void DestroyRenderingResource(RenderingResources&);
 
     void clearLastRenderGraph(bool clear_scene_caches);
-    void clearRenderGraphResources();
+    void forgetCompiledPasses();
+    void finishSubmission();
+    void prepareInitialPasses(const Scene&, const rg::RenderGraph&, std::span<const rg::NodeID>);
     void releasePendingSceneResources(Scene&);
     void compileRenderGraph(Scene&, rg::RenderGraph&, bool refresh_resources_only);
     void warmupRenderGraphPipelines(Scene&, rg::RenderGraph&);
@@ -201,7 +201,11 @@ struct VulkanRender::Impl {
     OffscreenFrameReleaseCallback      m_offscreen_frame_release_cb;
     OffscreenFrameReadyCallback        m_offscreen_frame_ready_cb;
 
+    const auto& recordingPasses() const {
+        return m_initial_passes.empty() ? m_passes : m_initial_passes;
+    }
     std::vector<VulkanPass*> m_passes;
+    std::vector<VulkanPass*> m_initial_passes;
     std::vector<std::shared_ptr<rg::Pass>> m_compiled_pass_refs;
     std::vector<std::function<void()>> m_frame_submitted_callbacks;
 
@@ -245,7 +249,6 @@ bool VulkanRender::reconfigureOffscreenExport(
 void VulkanRender::clearLastRenderGraph(bool clear_scene_caches) {
     pImpl->clearLastRenderGraph(clear_scene_caches);
 };
-void VulkanRender::clearRenderGraphResources() { pImpl->clearRenderGraphResources(); };
 void VulkanRender::compileRenderGraph(Scene& scene, rg::RenderGraph& rg, bool refresh_resources_only) {
     pImpl->compileRenderGraph(scene, rg, refresh_resources_only);
 };
@@ -473,9 +476,7 @@ void VulkanRender::Impl::abandonDeviceOwnedResourcesAfterFault() {
 
     m_render_cmd.abandon();
     m_cmds.abandon();
-    m_compiled_pass_refs.clear();
-    m_passes.clear();
-    m_frame_submitted_callbacks.clear();
+    forgetCompiledPasses();
     (void)m_finpass.release();
     (void)m_vertex_buf.release();
     (void)m_dyn_buf.release();
@@ -502,9 +503,7 @@ void VulkanRender::Impl::destroy() {
         for (auto& p : m_passes) {
             p->destory(*m_device, m_rendering_resources);
         }
-        m_compiled_pass_refs.clear();
-        m_passes.clear();
-        m_frame_submitted_callbacks.clear();
+        forgetCompiledPasses();
         if (m_rendering_resources.pipeline_cache) {
             m_rendering_resources.pipeline_cache->clear();
         }
@@ -758,7 +757,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
     m_device->tex_cache().RecordUploads(rr.command);
     m_device->video_tex_cache().RecordUploads(rr.command);
     m_device->tex_cache().RecordUpscales(rr.command, 0, 0);
-    for (auto* p : m_passes) {
+    for (auto* p : recordingPasses()) {
         if (p->prepared()) {
             p->execute(*m_device, rr);
         }
@@ -786,7 +785,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
         EndRenderCommandTrace(rr, m_device->out_extent().width, m_device->out_extent().height,
                               m_device->tex_cache().GetTrackedImageCount());
     }
-    for (const auto& callback : m_frame_submitted_callbacks) callback();
+    finishSubmission();
     VkPresentInfoKHR present_info {
         .sType              = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
         .pNext              = nullptr,
@@ -908,8 +907,9 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
     m_gpu_profiler.afterUploads(rr.command);
 
     const char* trace_present_after = wallpaper::diagnostics::Options().present_after;
-    for (std::size_t pass_index = 0; pass_index < m_passes.size(); pass_index++) {
-        auto* p = m_passes[pass_index];
+    const auto& passes = recordingPasses();
+    for (std::size_t pass_index = 0; pass_index < passes.size(); pass_index++) {
+        auto* p = passes[pass_index];
         if (! p->prepared()) continue;
         std::string pass_name;
         if (trace_frame || trace_present_after != nullptr) {
@@ -984,7 +984,7 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
         EndRenderCommandTrace(rr, m_device->out_extent().width, m_device->out_extent().height,
                               m_device->tex_cache().GetTrackedImageCount());
     }
-    for (const auto& callback : m_frame_submitted_callbacks) callback();
+    finishSubmission();
     if (trace_frame) LOG_INFO("OffscreenFirstFrameTrace: stage=submit-complete");
     m_gpu_profiler.submitted();
 
@@ -1281,6 +1281,18 @@ void VulkanRender::Impl::UpdateCameraFillMode(wallpaper::Scene&   scene,
     UpdateAllTextLayerBridgeBackings(scene);
 }
 
+void VulkanRender::Impl::finishSubmission() {
+    m_initial_passes.clear();
+    for (const auto& callback : m_frame_submitted_callbacks) callback();
+}
+
+void VulkanRender::Impl::forgetCompiledPasses() {
+    m_initial_passes.clear();
+    m_passes.clear();
+    m_compiled_pass_refs.clear();
+    m_frame_submitted_callbacks.clear();
+}
+
 void VulkanRender::Impl::clearLastRenderGraph(bool clear_scene_caches) {
     m_frame_submitted_callbacks.clear();
     if (m_device_faulted) {
@@ -1307,8 +1319,7 @@ void VulkanRender::Impl::clearLastRenderGraph(bool clear_scene_caches) {
     for (auto& p : m_passes) {
         p->destory(*m_device, m_rendering_resources);
     }
-    m_passes.clear();
-    m_compiled_pass_refs.clear();
+    forgetCompiledPasses();
     if (clear_scene_caches) {
         // Scene switches and renderer shutdown own a full cache teardown. Structural graph rebuilds
         // keep scene-level caches alive; dynamic layer destruction releases only keys that no
@@ -1430,14 +1441,6 @@ void VulkanRender::Impl::releasePendingSceneResources(Scene& scene) {
     scene.pendingRenderTargetReleaseKeys.clear();
 }
 
-void VulkanRender::Impl::clearRenderGraphResources() {
-    // Resource-only rebuilds are hot resource refreshes, not a miniature full rebuild. Particle
-    // effects already update every frame without clearing global caches; effect-backed text must
-    // follow the same rule. TextureCache::Query now detects per-key TextureKey changes and
-    // reallocates only the resized render target, so clearing the entire cache here would recreate
-    // unrelated offscreen images and reintroduce the minute-rollover hitch.
-}
-
 void VulkanRender::Impl::dropCompiledPassFramebuffers() {
     for (auto& pass_ref : m_compiled_pass_refs) {
         if (auto* pass = dynamic_cast<VulkanPass*>(pass_ref.get())) {
@@ -1447,6 +1450,28 @@ void VulkanRender::Impl::dropCompiledPassFramebuffers() {
     for (auto* pass : m_passes) {
         if (pass != nullptr) pass->dropOutputFramebuffers();
     }
+}
+
+void VulkanRender::Impl::prepareInitialPasses(const Scene& scene, const rg::RenderGraph& graph,
+                                               std::span<const rg::NodeID> nodes) {
+    // Keep preparation, residency and subsequent submissions in normal order.
+    // A private layer image cannot alias another writer's transient storage.
+    m_initial_passes.clear();
+    if (scene.first_frame_ok) return;
+    const auto initial = graph.initialOrder(nodes, [&](const rg::TexNode& target) {
+        if (!IsImageLayerCompositeTex(target.key())) return false;
+        const auto output = scene.renderTargets.find(target.key());
+        if (output == scene.renderTargets.end() || output->second.allowReuse) return false;
+        auto* pass = static_cast<VulkanPass*>(graph.getPass(target.writer()->ID()));
+        const auto bindings = pass->layerBindings();
+        return bindings && scene.IsLayerOffscreenDependencySource(bindings->layer_id) &&
+               target.key() == GenImageLayerCompositeTex(bindings->layer_id);
+    });
+    if (initial.empty()) return;
+    m_initial_passes.reserve(m_passes.size());
+    for (const auto id : initial)
+        m_initial_passes.push_back(static_cast<VulkanPass*>(graph.getPass(id)));
+    m_initial_passes.push_back(m_finpass.get());
 }
 
 void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
@@ -1468,60 +1493,30 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
     m_pass_loaded = false;
 
     if (refresh_resources_only && !m_passes.empty()) {
+        // A private text image can be replaced under the same name while its
+        // passes remain compiled. Retire the previous generation after draining
+        // the frame and before a writer or sampler queries the replacement.
+        if (!scene.pendingRenderTargetRetirementKeys.empty()) releasePendingSceneResources(scene);
         setRenderTargetSize(scene);
 
-        const auto dirty_render_targets = scene.dirtyRenderTargetKeys;
-        const auto dirty_imported_textures = scene.dirtyImportedTextureResourceKeys;
-        const auto dirty_text_layers = scene.dirtyTextLayerIds;
-        // Resource refreshes can be targeted by output dependency, imported descriptor input, or
-        // direct text-layer ownership. Treating one empty set as "refresh everything" would turn
-        // every media or clock update back into a full pass walk.
-        const bool has_targeted_dirty_resources =
-            !dirty_render_targets.empty() || !dirty_imported_textures.empty() ||
-            !dirty_text_layers.empty();
-        const bool refresh_all =
-            scene.renderGraphAllResourcesDirty || !has_targeted_dirty_resources;
-        std::size_t refreshed_passes = 0;
-        std::size_t prepared_passes = 0;
+        const bool refresh_all = !scene.HasTargetedResourceRefresh();
+        for (auto* pass : m_passes) {
+            if (!pass) continue;
+            const bool refresh_pass = refresh_all ||
+                pass->referencesAnyRenderTarget(scene.dirtyRenderTargetKeys) ||
+                pass->referencesAnyTextLayer(scene.dirtyTextLayerIds);
+            if (!refresh_pass &&
+                !pass->referencesAnyImportedTexture(scene.dirtyImportedTextureResourceKeys))
+                continue;
 
-        for (size_t pass_index = 0; pass_index < m_passes.size(); ++pass_index) {
-            auto* p = m_passes[pass_index];
-            if (p == nullptr) continue;
-
-            const bool broader_resource_refresh =
-                refresh_all || p->referencesAnyRenderTarget(dirty_render_targets) ||
-                p->referencesAnyTextLayer(dirty_text_layers);
-            const bool imported_binding_refresh =
-                p->referencesAnyImportedTexture(dirty_imported_textures);
-            const bool affected = broader_resource_refresh || imported_binding_refresh;
-            if (!affected) continue;
-
-            if (p->prepared()) {
-                if (broader_resource_refresh) {
-                    // Text bridge updates are now target-scoped like particle resources: refresh
-                    // only passes that touch resized targets. The broad hook may recreate output
-                    // resources, so it is reserved for changes that actually affect those outputs.
-                    p->refreshResources(scene, *m_device, m_rendering_resources);
-                } else {
-                    // Imported media replacement changes sampled image descriptors only. Rebinding
-                    // through the broad hook also re-queries effect ping-pong outputs, which can
-                    // disturb an otherwise resident transition chain and make its overlay vanish.
-                    p->refreshImportedTextureBindings(scene, *m_device);
-                }
-                refreshed_passes++;
+            // Imported-only updates leave transient output bindings and framebuffers alone.
+            // A pass that cannot refresh its current pipeline requests preparation instead.
+            if (pass->prepared()) {
+                if (refresh_pass) pass->refreshResources(scene, *m_device, m_rendering_resources);
+                else pass->refreshImportedTextureBindings(scene, *m_device);
             }
-            if (!p->prepared()) {
-                p->prepare(scene, *m_device, m_rendering_resources);
-                prepared_passes++;
-            }
+            if (!pass->prepared()) pass->prepare(scene, *m_device, m_rendering_resources);
         }
-
-        // Resource-only refreshes are intentionally silent in production; the counters stay local
-        // so the branch preserves targeted text-bridge behavior without making minute rollovers
-        // spend time formatting render-graph diagnostics.
-        (void)refresh_all;
-        (void)refreshed_passes;
-        (void)prepared_passes;
         m_device->tex_cache().RetireUnusedRenderTargets();
         // Mature renderers do not submit a separate upload command and idle the whole device while
         // rebuilding resource bindings. The next draw command records all dirty vertex, dynamic,
@@ -1538,17 +1533,16 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
     m_passes.clear();
     m_passes.resize(nodes.size());
 
-    std::unordered_map<std::string, std::shared_ptr<rg::Pass>> reusable_passes;
-    std::unordered_map<std::string, std::size_t> old_key_counts;
+    std::unordered_map<std::string, ResidentPassGroup> reusable_passes;
+    reusable_passes.reserve(m_compiled_pass_refs.size());
     for (const auto& old_pass_ref : m_compiled_pass_refs) {
         auto old_pass = std::dynamic_pointer_cast<VulkanPass>(old_pass_ref);
         if (!old_pass) continue;
-        const auto key = MakeResidencyInstanceKey(*old_pass, old_key_counts);
-        if (!key.empty()) reusable_passes.emplace(key, old_pass_ref);
+        auto key = old_pass->residencyKey();
+        if (!key.empty()) reusable_passes[std::move(key)].passes.push_back(std::move(old_pass));
     }
 
-    std::unordered_map<std::string, std::size_t> new_key_counts;
-    std::unordered_set<VulkanPass*> reused_passes;
+    std::vector<bool> reused(nodes.size(), false);
     std::vector<std::shared_ptr<rg::Pass>> next_compiled_pass_refs;
     next_compiled_pass_refs.reserve(nodes.size());
     std::size_t reused_count = 0;
@@ -1561,28 +1555,24 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
         auto*      vpass = dynamic_cast<VulkanPass*>(pass_ref.get());
         assert(vpass != nullptr);
 
-        const auto key = MakeResidencyInstanceKey(*vpass, new_key_counts);
-        if (!key.empty()) {
-            if (auto reusable_it = reusable_passes.find(key);
-                reusable_it != reusable_passes.end()) {
-                auto reusable_vpass = std::dynamic_pointer_cast<VulkanPass>(reusable_it->second);
-                if (reusable_vpass && reusable_vpass->canReuseForResidency(*vpass)) {
-                    // Structural graph changes can preserve passes whose residency identity is
-                    // unchanged. The handoff updates graph-local gates and texture declarations;
-                    // only removed passes are retired below.
-                    reusable_vpass->absorbResidencyGraphState(*vpass);
-                    pass_ref = reusable_it->second;
-                    vpass = reusable_vpass.get();
+        auto it = reusable_passes.find(vpass->residencyKey());
+        if (it != reusable_passes.end()) {
+            auto& group = it->second;
+            if (group.next < group.passes.size()) {
+                auto& candidate = group.passes[group.next++];
+                if (candidate->canReuseForResidency(*vpass)) {
+                    // Transfer the retained pass to the new graph, leaving only stale
+                    // invocations in the group for retirement after matching finishes.
+                    candidate->absorbResidencyGraphState(*vpass);
+                    vpass = candidate.get();
+                    pass_ref = std::move(candidate);
                     rg.replacePass(node_id, pass_ref);
-                    reused_passes.insert(vpass);
-                    reused_count++;
-                    reusable_passes.erase(reusable_it);
+                    reused[index] = true;
+                    ++reused_count;
                 }
             }
         }
-        if (reused_passes.count(vpass) == 0) {
-            new_count++;
-        }
+        if (!reused[index]) ++new_count;
 
         // Release ownership is compiled from the current render graph topology, not from pass
         // construction. Clear stale metadata before assigning this graph's final-reader keys so
@@ -1596,14 +1586,13 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
     }
 
     std::unordered_set<VulkanPass*> destroyed_passes;
-    std::size_t retired_count = 0;
-    for (const auto& [_, stale_pass_ref] : reusable_passes) {
-        auto stale_pass = std::dynamic_pointer_cast<VulkanPass>(stale_pass_ref);
-        if (!stale_pass) continue;
-        const auto before_destroy_count = destroyed_passes.size();
-        DestroyPassOnce(stale_pass.get(), *m_device, m_rendering_resources, destroyed_passes);
-        if (destroyed_passes.size() != before_destroy_count) retired_count++;
+    for (const auto& [_, group] : reusable_passes) {
+        for (const auto& stale_pass : group.passes) {
+            if (stale_pass)
+                DestroyPassOnce(stale_pass.get(), *m_device, m_rendering_resources, destroyed_passes);
+        }
     }
+    const auto retired_count = destroyed_passes.size();
     m_compiled_pass_refs = std::move(next_compiled_pass_refs);
     // Drop the temporary references to retired pass objects before checking allocation owners.
     // Reused passes are already retained by the new graph and keep their image references.
@@ -1617,6 +1606,7 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
              nodes.size());
 
     m_passes.push_back(m_finpass.get());
+    prepareInitialPasses(scene, rg, nodes);
 
     setRenderTargetSize(scene);
 
@@ -1646,7 +1636,7 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
         // reused graph passes. It must bind the current scene result image while preserving its
         // fullscreen pipeline and mesh, even when every graph-owned pass is newly constructed.
         if (p != nullptr && p->prepared() &&
-            (reused_passes.count(p) != 0 || p == m_finpass.get())) {
+            (p == m_finpass.get() || (pass_index < reused.size() && reused[pass_index]))) {
             p->refreshResources(scene, *m_device, m_rendering_resources);
             reused_refreshed_count++;
         }

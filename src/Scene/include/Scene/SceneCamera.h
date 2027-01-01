@@ -27,7 +27,8 @@ public:
 
     void Update();
 
-    void AttatchNode(std::shared_ptr<SceneNode>);
+    void AttatchNode(std::shared_ptr<SceneNode>,
+                     const Eigen::Vector3d& canvas_center = Eigen::Vector3d::Zero());
 
     bool   IsPerspective() const { return m_perspective; }
     double Aspect() const { return m_aspect; }
@@ -134,5 +135,8 @@ private:
     Eigen::Matrix4d m_viewProjectionMat { Eigen::Matrix4d::Identity() };
 
     std::shared_ptr<SceneNode> m_node;
+    // An orthographic camera layer moves relative to the canvas center. Keep that anchor
+    // on the attachment so it cannot enter the layer transform or be inherited by children.
+    Eigen::Vector3d m_nodeCanvasCenter { Eigen::Vector3d::Zero() };
 };
 } // namespace wallpaper

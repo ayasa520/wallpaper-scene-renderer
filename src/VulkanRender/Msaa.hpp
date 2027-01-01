@@ -62,6 +62,12 @@ inline bool ComposeOutputUsesMsaa(const Scene& scene, std::string_view output) {
     return scene.MsaaSampleCount() > 1 && output == SpecTex_Default;
 }
 
+inline const std::string& ColorAttachmentName(const std::string& output,
+                                              VkSampleCountFlagBits samples) {
+    static const std::string multisampled(SpecTex_DefaultMS);
+    return samples != VK_SAMPLE_COUNT_1_BIT && output == SpecTex_Default ? multisampled : output;
+}
+
 // Bloom/HDR combine sample `_rt_default` and replace it. Those posts stay 1x on
 // the resolved color. Layer draws that sample the framebuffer still write the
 // MS compose target; they read the resolved image, which is a different RT.

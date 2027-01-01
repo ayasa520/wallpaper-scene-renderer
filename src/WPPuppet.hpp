@@ -176,6 +176,16 @@ public:
         PlayMode    mode;
         std::string name;
 
+        // The final interval can end at a stored key, wrap to the first key, or hold the
+        // last one. This is a property of the sampled data, independent of playback mode.
+        enum class TerminalSample { Authored, First, Last };
+        TerminalSample terminal_sample { TerminalSample::Authored };
+        struct TrackRange {
+            uint16_t animation_index;
+            uint32_t first_frame;
+        };
+        std::optional<TrackRange> source_range;
+
         struct BoneFrames {
             bool enabled { true };
             bool opacity_enabled { true };
@@ -201,6 +211,7 @@ public:
             idx    frame_b;
             double t;
         };
+        idx SampleIndex(idx frame) const noexcept;
         // Single-shot puppet animations must stop on their authored last frame instead of
         // wrapping back to frame zero like a looped idle layer.
         double            EndTime() const noexcept;
@@ -286,6 +297,7 @@ private:
     struct Layer {
         AnimationLayer                         anim_layer;
         const WPPuppet::Animation*             anim { nullptr };
+        const WPPuppet::Animation*             tracks { nullptr };
         WPPuppet::Animation::InterpolationInfo interp_info {};
 
         operator bool() const noexcept { return anim != nullptr; };

@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "Core/NoCopyMove.hpp"
+#include "SceneFrustum.h"
+#include "SceneMotionPath.h"
 #include "SceneTransform.h"
 
 namespace wallpaper
@@ -65,16 +67,11 @@ struct SceneLayerModulationState {
     float               brightness { 1.0f };
 };
 
-// Wallpaper Engine camera layers are represented in scene.json as transform-only objects with
-// camera-specific properties. Keep the authored values beside the render node so scripts and
-// keyframe animations can round-trip the WE-facing origin/zoom values while Hanabi stores the
-// attached SceneCamera node in renderer coordinates. Like the image runtime state, the record
-// lives on the owning SceneObject; the scene-wide camera-layer precedence order stays on Scene.
+// Camera scripts, animation and transform queries share the layer's live transform.
+// Only the projection settings and camera selection need additional state.
 struct SceneCameraLayerRuntimeState {
     std::string                camera_name { "global" };
     std::shared_ptr<SceneNode> node;
-    std::array<float, 3>       origin { 0.0f, 0.0f, 0.0f };
-    std::array<float, 3>       angles { 0.0f, 0.0f, 0.0f };
     double                     zoom { 1.0 };
     float                      fov { 50.0f };
 };
@@ -110,6 +107,23 @@ public:
     // of a drawing handle. Registration adopts the canonical handle's existing record without a
     // transform copy; scripts and attachment/layout writers subsequently share this single state.
     const std::shared_ptr<SceneTransform>& RuntimeTransform() const { return m_runtime_transform; }
+    struct PathBinding {
+        int32_t source_id { 0 };
+        float   progress { 0 };
+        bool    follow { false };
+        bool    align { false };
+        std::unique_ptr<ScenePathDeformation> deformation;
+        int32_t TransformSource() const {
+            if (deformation) return deformation->source_id;
+            return follow ? source_id : 0;
+        }
+    };
+    const SceneMotionPath* MotionPath() const { return m_motion_path.get(); }
+    const auto& SharedMotionPath() const { return m_motion_path; }
+    void SetMotionPath(std::shared_ptr<const SceneMotionPath> path) { m_motion_path = std::move(path); }
+    PathBinding&       Path() { return m_path; }
+    const PathBinding& Path() const { return m_path; }
+
     void SetAuthoredTransform(const std::array<float, 3>& origin, const std::array<float, 3>& scale,
                               const std::array<float, 3>& angles) {
         m_origin = origin;
@@ -302,6 +316,12 @@ public:
     bool ModelPerspective() const { return m_model_perspective; }
     void SetModelPerspective(bool perspective) { m_model_perspective = perspective; }
 
+    SceneModelVisibility* ModelVisibility() { return m_model_visibility.get(); }
+    const SceneModelVisibility* ModelVisibility() const { return m_model_visibility.get(); }
+    void SetModelVisibility(std::unique_ptr<SceneModelVisibility> visibility) {
+        m_model_visibility = std::move(visibility);
+    }
+
 private:
     int32_t         m_id { 0 };
     SceneObjectKind m_kind { SceneObjectKind::Empty };
@@ -311,6 +331,8 @@ private:
     std::array<float, 3> m_scale { 1.0f, 1.0f, 1.0f };
     std::array<float, 3> m_angles { 0.0f, 0.0f, 0.0f };
     std::shared_ptr<SceneTransform> m_runtime_transform;
+    std::shared_ptr<const SceneMotionPath> m_motion_path;
+    PathBinding m_path;
 
     bool        m_local_visible { true };
     int32_t     m_parent_id { 0 };
@@ -345,6 +367,7 @@ private:
     SceneImageLayerRuntimeState m_image_runtime_state;
     std::optional<SceneLayerModulationState> m_modulation_state;
     std::shared_ptr<SceneModelData> m_model_data;
+    std::unique_ptr<SceneModelVisibility> m_model_visibility;
     uint64_t m_model_data_revision { 0 };
     bool                          m_model_perspective { false };
 };

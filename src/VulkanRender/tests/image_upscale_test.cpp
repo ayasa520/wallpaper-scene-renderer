@@ -4,6 +4,8 @@
 #include "Scene/SceneImageEffectLayer.h"
 #include "Scene/SceneImageSource.h"
 #include "Scene/SceneNode.h"
+#include "SpriteAnimation.hpp"
+#include "Video/Upscale.hpp"
 #include "WPShaderValueUpdater.hpp"
 
 #include <cstdlib>
@@ -13,7 +15,7 @@ using namespace wallpaper;
 
 int main() {
     Scene scene;
-    scene.imageUpscale = 1;
+    scene.imageUpscale = video::Upscale::CFast;
     scene.physicalOutputExtent = { 640, 360 };
     scene.shaderValueUpdater = std::make_unique<WPShaderValueUpdater>(&scene);
     auto& camera = scene.cameras["global"];
@@ -71,6 +73,33 @@ int main() {
     parent->SetScale({ 1, 1, 1 });
     frame("parent restored", true);
 
+    // The graph must select the same target as the texture binding. A small
+    // stretch can affect just one axis. Fixed 2x models stay active even on
+    // a shrinking layer, and a video uses its own independent selection.
+    scene.imageUpscale = video::Upscale::Easu;
+    child->SetScale({ 1, 1.1f, 1 });
+    frame("vertical FSR", true);
+    child->SetScale({ .9f, .9f, 1 });
+    frame("native FSR", true);
+    scene.imageUpscale = video::Upscale::Cunny3x12;
+    texture.sample.minFilter = TextureFilter::LINEAR;
+    frame("fixed image reconstruction", true);
+    if (!texture.upscaleMips) return EXIT_FAILURE;
+    child->SetScale({ 1.5f, 1.5f, 1 });
+    frame("shared reconstruction at a larger size", false);
+    child->SetScale({ .9f, .9f, 1 });
+    frame("reuse mip chain after zoom", false);
+    scene.videoUpscale = video::Upscale::Nis20;
+    texture.isVideo = true;
+    frame("native NIS", true);
+    child->SetScale({ 1.1f, 1, 1 });
+    frame("horizontal NIS", true);
+    child->SetScale({ 1, 1, 1 });
+    texture.isVideo = false;
+    scene.videoUpscale = video::Upscale::Off;
+    scene.imageUpscale = video::Upscale::CFast;
+    frame("native Anime4K", true);
+
     const SceneRenderTarget target {
         .width = 128, .height = 128, .mapWidth = 128, .mapHeight = 128, .allowReuse = true
     };
@@ -86,4 +115,37 @@ int main() {
     camera->SetCanvasFrame(640, 360, 1);
     camera->Update();
     frame("zoom out of effect", true, true);
+
+    // An effect gets a 2x color target. Mips on its input would never be
+    // sampled, even when that target eventually covers a very small card.
+    texture.upscaleMips = false;
+    scene.imageUpscale = video::Upscale::CunnyDS3x12;
+    child->SetScale({ .5f, .5f, 1 });
+    frame("effect with reduced output", true, true);
+    if (texture.upscaleMips) return EXIT_FAILURE;
+
+    // The reduction scale follows scene settings even for a draw without mipmapped
+    // inputs. A zero value would make transformed blend coordinates undefined.
+    scene.activeCamera = camera.get();
+    const SceneDraw draw(child.get());
+    auto& updater = *scene.shaderValueUpdater;
+    updater.InitUniforms(draw, [](std::string_view name) {
+        return name == "g_TextureReductionScale";
+    });
+    sprite_map_t sprites;
+    const auto verify_scale = [&](int quality, uint32_t width, uint32_t height, float expected) {
+        scene.ApplyTextureResolution(quality, width, height);
+        float scale = 0.0f;
+        updater.UpdateUniforms(draw, sprites, [&](std::string_view name, std::span<const float> v) {
+            if (name == "g_TextureReductionScale" && v.size() == 1) scale = v.front();
+        });
+        if (scale != expected) {
+            std::cerr << "Unexpected texture scale " << scale << " for quality " << quality << '\n';
+            std::exit(EXIT_FAILURE);
+        }
+    };
+    verify_scale(0, 640, 360, 1);
+    verify_scale(1, 3200, 2000, 2);
+    verify_scale(2, 640, 360, 2);
+    verify_scale(2, 3200, 2000, 1);
 }

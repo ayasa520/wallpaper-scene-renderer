@@ -11,6 +11,7 @@
 #include "Core/Core.hpp"
 #include "Interface/IShaderValueUpdater.h"
 #include "Core/MapSet.hpp"
+#include "WPParticleOrientation.hpp"
 #include "SkinningShaderContract.hpp"
 #include "SpriteAnimation.hpp"
 #include "WPPuppet.hpp"
@@ -68,6 +69,7 @@ struct WPUniformInfo {
     bool has_PARALLAXPOSITION { false };
     bool has_TEXELSIZE { false };
     bool has_TEXELSIZEHALF { false };
+    bool has_TEXTURE_REDUCTION_SCALE { false };
     bool has_SCREEN { false };
     bool has_LP { false };
     // These extra light payloads and the camera basis uniforms are part of the 3D model shader
@@ -98,6 +100,7 @@ struct WPUniformInfo {
     bool has_VIEWUP { false };
     bool has_VIEWRIGHT { false };
     bool has_VIEWFORWARD { false };
+    bool has_particle_basis { false };
     std::array<bool, 3> has_audio_spectrum_left { false, false, false };
     std::array<bool, 3> has_audio_spectrum_right { false, false, false };
 
@@ -154,6 +157,7 @@ struct WPShaderValueData {
     bool                  suppress_model_parallax { false };
     SpriteSpace           sprite_space { SpriteSpace::None };
     float                 sprite_probe_scale { 2.0f };
+    std::optional<ParticleOrientation> particle_orientation;
 
     // Volumetric util materials pack g_RenderVar0–4 and the light-volume matrices per light.
     SceneLight*           volumetric_light { nullptr };

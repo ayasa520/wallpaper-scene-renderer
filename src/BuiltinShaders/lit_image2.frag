@@ -14,8 +14,9 @@ varying vec4 v_LampB;
 varying vec4 v_LampC;
 #include "layers/packed_light.h"
 
+#include "vivid_resample.h"
 void main() {
-    vec4 base = texSample2D(g_Texture0, v_Uv.xy);
+    vec4 base = vividSampleColor(v_Uv.xy);
 #ifdef VERSION
     base *= g_Color4;
 #else

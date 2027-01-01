@@ -270,18 +270,21 @@ public:
                 node_data.morph_chunk_index = chunk.morph_chunk_index;
             }
         }
-        if (! LoadMaterial(*context_.vfs,
-                           effective_material,
-                           context_.scene.get(),
-                           &material,
-                           &node_data,
-                           context_.user_properties,
-                           &shader_info)) {
+        const auto loaded = LoadMaterial(*context_.vfs, effective_material, context_.scene.get(),
+                                         &material, &node_data, context_.user_properties, &shader_info);
+        if (!loaded) {
             LOG_ERROR("ModelMaterialLoad: shader load failed layer=%d name='%s' material='%s'",
                       model_obj_.id,
                       model_obj_.name.c_str(),
                       source->path.c_str());
             return false;
+        }
+
+        // Model chunks can use image shaders without an image layer providing tint and opacity.
+        // Keep texture and vertex colors intact unless the program or material supplies a value.
+        if (loaded->uses_color4) {
+            material.customShader.shader->default_uniforms.try_emplace(
+                "g_Color4", std::array { 1.0f, 1.0f, 1.0f, 1.0f });
         }
 
         const auto version = shader_info.combos.find("SHADERVERSION");
@@ -453,9 +456,26 @@ public:
     }
 
 private:
+    std::unique_ptr<SceneModelVisibility> CreateModelVisibility() const {
+        // File bounds describe rigid geometry. Generated buffers may be rewritten by
+        // scripts, and a skinned pose can leave its bind-pose box.
+        if (!file_model_ || file_model_->puppet || chunks_.empty()) return {};
+        auto visibility = std::make_unique<SceneModelVisibility>();
+        for (const auto& chunk : chunks_) {
+            const auto& mesh = chunk.geometry;
+            if (!mesh || !mesh->HasBounds() || !mesh->BoundsMin().allFinite() ||
+                !mesh->BoundsMax().allFinite() ||
+                (mesh->BoundsMin().array() > mesh->BoundsMax().array()).any()) return {};
+            const AlignedBox3f box(mesh->BoundsMin(), mesh->BoundsMax());
+            visibility->local_bounds.extend(box.transformed(mesh->GeometryTransform()));
+        }
+        return visibility;
+    }
+
     void MaterializeChunks() {
         auto& owner = context_.scene->EnsureSceneObject(model_obj_.id);
         owner.SetReceivesReflection(false);
+        owner.SetModelVisibility(CreateModelVisibility());
         const auto order = ModelChunkOrder::Build(chunks_, material_loader_, model_obj_);
         AppendChunks(order);
         if (owner.ReceivesReflection()) EnsureModelReflectionTarget(context_);
@@ -500,6 +520,11 @@ private:
         }
 
         context_.object_nodes[model_obj_.id] = root_;
+        if (shared_puppet_pose_.hasPuppet()) {
+            // Child models and particles resolve named attachments against the owning
+            // layer while parsing. The root's node data keeps this pose alive.
+            context_.object_puppets[model_obj_.id] = shared_puppet_pose_.Puppet();
+        }
         context_.scene->AddLayerRuntimeNode(model_obj_.id, root_.get());
         context_.shader_updater->SetNodeData(root_.get(), root_data);
         RegisterLayerSceneState(

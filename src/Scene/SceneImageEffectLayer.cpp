@@ -189,8 +189,15 @@ void SceneImageEffectLayer::QueueSetupClears(Scene& scene) const {
     for (const auto& effect : m_effects) effect->QueueSetupClears(scene);
 }
 
-void SceneImageEffectLayer::SetDestinationTargets(std::string first_target,
+bool SceneImageEffectLayer::SetDestinationTargets(std::string first_target,
                                                   std::string second_target) {
+    if (first_target == m_pingpong_a && second_target == m_pingpong_b) return false;
+    // A direct draw bypasses both slots. A source-only publisher uses slot zero,
+    // even if a hidden effect owns a scratch slot. Its activation will rebuild
+    // the sequence using the updated templates below.
+    const bool bindings_changed = !UsesDirectDraw() &&
+        (first_target != m_pingpong_a || VisibleCompositionStepCount() != 0);
+
     // Re-layout selects shared images by extent and recreates a private slot under its owner
     // name, while the authored effect chain retains its input/output roles. Update both the
     // parsed templates and the resolved bindings: graph reconstruction starts from the former,
@@ -219,6 +226,7 @@ void SceneImageEffectLayer::SetDestinationTargets(std::string first_target,
     for (auto& name : m_runtime_render_target_names) rebind(name);
     m_pingpong_a = std::move(first_target);
     m_pingpong_b = std::move(second_target);
+    return bindings_changed;
 }
 
 void SceneImageEffectLayer::SetColorUpscale(Scene& scene, bool enlarge) {
@@ -656,12 +664,21 @@ void SceneImageEffectLayer::SetFinalCompositeSource(std::string source) {
 }
 
 void SceneImageEffectLayer::SyncResolvedOutputMesh() {
+    // Only the final draw follows the curve. Private source and intermediate
+    // effect passes still cover their complete rectangular texture allocations.
+    if (const auto& strip = m_owner.Path().deformation) {
+        strip->path->BuildStrip(*m_final_mesh, *strip, m_card_size);
+    }
     // Source/direct image draws share the retained card or imported mesh data. A size update
     // writes that retained resource, so also invalidate the active owner's GPU mesh handle.
     // Cold dynamic creation completes forward-reference dimensions before publishing its handle;
     // the retained effect meshes are already available at that point.
     if (auto* owner_node = m_owner.LayerNode(); owner_node != nullptr) {
-        if (auto* owner_mesh = owner_node->Mesh(); owner_mesh != nullptr) owner_mesh->SetDirty();
+        if (auto* owner_mesh = owner_node->Mesh(); owner_mesh != nullptr) {
+            if (m_owner.Path().deformation && UsesDirectDraw())
+                owner_mesh->ChangeMeshDataFrom(*m_final_mesh);
+            owner_mesh->SetDirty();
+        }
     }
     for (auto& effect : m_effects) {
         for (auto& node : effect->nodes) {

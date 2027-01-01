@@ -105,6 +105,7 @@ public:
     void Pause();
     void Stop();
     bool IsPlaying() const;
+    void EmitParticles(u32 count);
     void Emitt();
     // Advance the subsystem (and its children) by the particle-system starttime so the first
     // displayed frame already contains the accumulated live set. The step size follows authored
@@ -142,6 +143,8 @@ private:
     enum class Playback { Playing, Paused, Stopped };
 
     void Step(bool emitting);
+    void EnsureStaticInstance();
+    void RunEmitters(ParticleInstance& instance, double elapsed, u32 requested_count);
     void ResetPlayback();
     bool HasActivity(bool emitting) const;
     void UpdateLinkedControlpoints();

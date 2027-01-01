@@ -155,6 +155,9 @@ public:
     void               DestroySceneObject(int32_t layer_id);
     void RetainLayerDestinationTargets(int32_t layer_id, std::array<std::string, 2> targets);
     void ReleaseLayerDestinationTargets(int32_t layer_id);
+    void QueueDestinationChange(int32_t layer_id, const std::array<std::string, 2>& previous);
+    // A missing result means the set of layers sharing a destination changed.
+    std::optional<StringMap<std::string>> DestinationRenames() const;
 
     // Resolve any draw handle to its owning authored layer id. The node id is the single
     // back-reference: layer handles carry their authored id from parse, drawing-phase nodes
@@ -265,8 +268,6 @@ public:
         view.orthographic = cameraOrthographic;
         return view;
     }
-    Eigen::Vector3f ResolveCameraLayerNodeTranslation(
-        const std::array<float, 3>& authored_origin) const;
     void UpdateActiveCameraLayer();
 
     // User msaa.quality is remembered, but multisampling is enabled only when scene.json
@@ -353,6 +354,11 @@ public:
     UserPropertyMap                      userProperties;
     std::set<std::string>                dirtyImportedTextureKeys;
     std::unordered_set<std::string>      dirtyRenderTargetKeys;
+    struct DestinationChange {
+        std::array<std::string, 2> previous;
+        std::array<std::string, 2> current;
+    };
+    std::unordered_map<int32_t, DestinationChange> pendingDestinationChanges;
     // Runtime imported images can replace their TextureCache allocation when dimensions or slot
     // layout change. Prepared passes keep copied Vulkan image/view handles, so they must rebind any
     // imported key whose CPU image changed before the next draw records uploads and executes.
@@ -607,6 +613,20 @@ public:
           elapsingTime += t;
     }
 
+    bool HasTargetedResourceRefresh() const {
+        return renderGraphResourcesDirty && !renderGraphTopologyDirty &&
+               !renderGraphAllResourcesDirty &&
+               (!dirtyRenderTargetKeys.empty() || !dirtyImportedTextureResourceKeys.empty() ||
+                !dirtyTextLayerIds.empty());
+    }
+
+    // Render targets can be transient. After the last reader releases a name,
+    // a new lookup may return another image from the same effect chain. During
+    // a partial refresh keep every unaffected binding on its compiled image.
+    bool NeedsRenderTargetRefresh(const std::string& key) const {
+        return !HasTargetedResourceRefresh() || dirtyRenderTargetKeys.contains(key);
+    }
+
     void MarkRenderGraphResourcesDirty() {
         // Global resource refreshes are still available for broad image-layer edits whose affected
         // render-target set is not known locally. Clearing the selective target set here makes the
@@ -668,6 +688,7 @@ public:
         renderGraphResourcesDirty = false;
         renderGraphTopologyDirty = false;
         renderGraphAllResourcesDirty = false;
+        pendingDestinationChanges.clear();
         dirtyRenderTargetKeys.clear();
         dirtyImportedTextureResourceKeys.clear();
         dirtyTextLayerIds.clear();

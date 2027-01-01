@@ -103,7 +103,8 @@ enum class TextureType
 enum class MeshPrimitive
 {
     POINT,
-    TRIANGLE
+    TRIANGLE,
+    TRIANGLE_STRIP
 };
 
 enum class FillMode

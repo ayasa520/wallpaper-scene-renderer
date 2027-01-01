@@ -1,12 +1,19 @@
 #include "WPParticleParser.hpp"
+#include "WPShaderValueUpdater.hpp"
 #include "Particle/ParticleSystem.h"
 #include "Scene/Scene.h"
+#include "Scene/SceneCamera.h"
+#include "Scene/SceneNode.h"
+#include "SpecTexs.hpp"
+#include "wpscene/WPParticleObject.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 
 using namespace wallpaper;
 
@@ -16,6 +23,126 @@ void check(bool ok, const char* message) {
     if (ok) return;
     std::cerr << message << '\n';
     std::abort();
+}
+
+void test_sprite_facing() {
+    using Mode = ParticleOrientation::Mode;
+    wpscene::ParticleRender renderer;
+    check(renderer.FromJson({ { "name", "sprite" }, { "flags", 1 } }) &&
+              renderer.orientation.mode == Mode::Screen && renderer.orientation.ignore_emitter_rotation,
+          "camera roll flag lost");
+    const auto screen = renderer.orientation;
+    check(screen.UsesDynamicBasis(true) && !screen.UsesDynamicBasis(false),
+          "only perspective screen sprites need a camera basis");
+    check(renderer.FromJson({ { "name", "sprite" }, { "orientation", "fixed" },
+                              { "axis", "4 0 0" } }) &&
+              renderer.orientation.mode == Mode::Fixed && !renderer.orientation.ignore_emitter_rotation,
+          "fixed orientation inherited camera roll");
+    const auto fixed_axis = renderer.orientation;
+    check(fixed_axis.UsesDynamicBasis(true) && fixed_axis.UsesDynamicBasis(false),
+          "fixed orientation was disabled by the projection");
+    check(renderer.FromJson({ { "name", "sprite" }, { "orientation", "fixed" } }) &&
+              renderer.orientation.axis == std::array<float, 3> {},
+          "fixed emitter inherited a previous axis");
+
+    Scene scene;
+    scene.cameraOrthographic = false;
+    scene.modelPerspectiveCameraName = "view";
+    auto& camera = scene.cameras["view"];
+    camera = std::make_shared<SceneCamera>(1.0f, 0.01f, 100.0f, 60.0f);
+    scene.activeCamera = camera.get();
+    SceneNode node;
+    node.ID() = 1;
+    node.SetCamera("view");
+    scene.SetLayerNode(1, &node);
+    WPShaderValueUpdater updater(&scene);
+    sprite_map_t sprites;
+    using Vec = Eigen::Vector3f;
+    using Basis = Eigen::Matrix3f;
+    constexpr std::array<std::string_view, 3> axes {
+        G_ORIENTATION_RIGHT, G_ORIENTATION_UP, G_ORIENTATION_FORWARD
+    };
+    const auto bind = [&](std::optional<ParticleOrientation> orientation) {
+        WPShaderValueData data;
+        data.particle_orientation = orientation;
+        updater.SetNodeData(&node, data);
+        updater.InitUniforms(&node, [&](std::string_view name) {
+            return std::find(axes.begin(), axes.end(), name) != axes.end();
+        });
+    };
+    const auto view = [&](Vec eye, Vec up, bool mirror = false) {
+        updater.PrepareFrame();
+        camera->SetExplicitView(eye.cast<double>(), Eigen::Vector3d::Zero(), up.cast<double>());
+        ShaderUniformOverrides pass;
+        pass.reflection_raster = pass.reflection_pass = mirror;
+        Basis basis = Basis::Zero();
+        updater.UpdateUniforms(&node, sprites, [&](std::string_view name, std::span<const float> v) {
+            auto axis = std::find(axes.begin(), axes.end(), name);
+            if (axis == axes.end()) return;
+            check(v.size() == 3, "wrong sprite basis size");
+            basis.col(axis - axes.begin()) = Eigen::Map<const Vec>(v.data());
+        }, &pass);
+        return basis;
+    };
+    const auto axes_match = [](const Basis& basis, Vec right, Vec up, Vec forward) {
+        return basis.col(0).isApprox(right) && basis.col(1).isApprox(up) &&
+               basis.col(2).isApprox(forward);
+    };
+    const Vec x = Vec::UnitX(), y = Vec::UnitY(), z = Vec::UnitZ();
+    bind(ParticleOrientation {});
+    check(axes_match(view(x, y), -z, y, x), "side view collapsed the sprite");
+    check(axes_match(view(y, -z), x, -z, y), "top view lost its camera roll fallback");
+    check(view(z, x).isIdentity(), "camera roll overrode emitter up");
+    bind(screen);
+    check(axes_match(view(z, x), -y, x, z), "sprite ignored camera roll");
+    check(view(y + z, y - z, true).col(2).isApprox((z - y).normalized()),
+          "reflected sprite did not face its own camera");
+    updater.InitUniforms(&node, [](std::string_view name) { return name == G_ORIENTATION_UP; });
+    check(view(z, x).col(1).isApprox(x), "shader using only the up axis lost camera roll");
+    bind(screen);
+    node.SetScale({ 2, 1, 3 });
+    const Vec normal = (x + y + z).normalized();
+    const Basis local = view(normal, y);
+    const Basis world = Vec(2, 1, 3).asDiagonal() * local;
+    check(local.isUnitary() && std::abs(normal.dot(world.col(0))) < 1e-5f &&
+              std::abs(normal.dot(world.col(1))) < 1e-5f, "scaled sprite tilted out of view");
+
+    bind(fixed_axis);
+    check(axes_match(view(z, y), -z, y, x), "fixed axis must be the plane normal");
+    node.SetRotation({ 0, 0.7f, 0 });
+    check(axes_match(view(y, x, true), -z, y, x), "fixed plane lost its emitter orientation");
+    const Basis model = node.GetLocalTrans().topLeftCorner<3, 3>().cast<float>();
+    bind(ParticleOrientation { Mode::Fixed, true, { 1, 1, 1 } });
+    const Basis fixed = view(z, y);
+    const Basis transformed = model * fixed;
+    check(fixed.isUnitary() && fixed.isApprox(view(x, y, true)) &&
+              std::abs(normal.dot(transformed.col(0))) < 1e-5f &&
+              std::abs(normal.dot(transformed.col(1))) < 1e-5f,
+          "fixed world plane followed the camera or emitter");
+    bind(renderer.orientation);
+    check(axes_match(view(x, y), x, -z, y), "missing axis lost its default plane");
+    bind(ParticleOrientation { Mode::Fixed, false, { 0, -1, 0 } });
+    check(axes_match(view(z, y), -x, -z, -y), "negative vertical axis flipped texture up");
+    bind(ParticleOrientation { Mode::Fixed, false, { 0, 0, 1 } });
+    check(view(x, y).isIdentity(), "forward axis rotated the texture");
+    bind(std::nullopt);
+    check(view(x, y).isZero(), "static shader constants were overwritten");
+}
+
+void test_size_defaults() {
+    const auto sample = [](nlohmann::json settings, bool orthographic) {
+        settings["name"] = "sizerandom";
+        auto op = WPParticleParser::genParticleInitOp(settings, orthographic);
+        Particle p {};
+        op(p, {});
+        check(p.init.size == p.size, "size initializer did not retain the birth size");
+        return p.size;
+    };
+    check(sample({ { "min", 1.0f } }, false) == 1.0f, "perspective maximum size");
+    check(sample({ { "max", 0.001f } }, false) == 0.001f, "perspective minimum size");
+    check(sample({ { "min", 50.0f } }, true) == 50.0f, "orthographic maximum size");
+    check(sample({ { "max", 5.0f } }, true) == 5.0f, "orthographic minimum size");
+    check(sample({ { "min", 2.0f }, { "max", 2.0f } }, false) == 2.0f, "explicit size");
 }
 
 Particle sample_operator(nlohmann::json settings, float age, float duration = 4.0f) {
@@ -136,7 +263,8 @@ void test_script_playback() {
         let modifiers;
         export function init() {
             const image = thisScene.getLayer('background');
-            if ('instance' in image || image.getParticleSystem || image.play || image.stop) return;
+            if ('instance' in image || image.getParticleSystem || image.emitParticles ||
+                image.play || image.stop) return;
             modifiers = thisLayer.getParticleSystem();
             modifiers.rate = thisLayer.instance.rate * 2;
             thisScene.getLayer('mist').stop();
@@ -180,11 +308,65 @@ void test_script_playback() {
     host.FrameBegin(scene.frameTime);
     check(system.Rate() == 0.5, "fractional speed was truncated to the option's default type");
 }
+
+void test_script_burst() {
+    Scene scene;
+    SceneNode node, parent, sibling;
+    parent.ID() = 2;
+    sibling.ID() = 3;
+    node.ID() = 1;
+    scene.SetLayerNode(2, &parent);
+    scene.SetLayerNode(3, &sibling);
+    scene.SetLayerNode(1, &node);
+    scene.SetLayerParentBinding(3, 2, "");
+    scene.SetLayerParentBinding(1, 2, "");
+    scene.layerOrder = { 2, 3, 1 };
+    scene.EnsureSceneObject(1).SetKind(SceneObjectKind::Particle);
+    ParticleSubSystem system(*scene.paritileSys, 8, 1.0, 1, 1.0,
+                             ParticleSubSystem::SpawnType::STATIC, {});
+    scene.AddLayerRuntimeParticleSubsystem(1, &system);
+    wpscene::Emitter emitter;
+    emitter.name = "sphererandom";
+    emitter.rate = 0;
+    ParticleEmitterTiming timing;
+    auto emit = WPParticleParser::genParticleEmittOp(emitter, {}, timing);
+    system.AddEmitter(std::move(emit), timing);
+    int spawned = 0;
+    system.AddInitializer([&](Particle&, const ParticleInitInfo&) { ++spawned; });
+
+    WPSceneScriptHost host(&scene, 640, 360);
+    WPSceneScriptRegistration script;
+    script.object_id = 1;
+    script.property_name = "alpha";
+    script.value_type = WPDynamicValue::Type::Float;
+    script.setting.value = WPDynamicValue(1.0f);
+    script.setting.script = R"(
+        export function init() {
+            const children = thisLayer.getParent().getChildren();
+            if (children.length !== 2 || children[0].emitParticles) return;
+            children[1].emitParticles(-1);
+            children[1].emitParticles(0);
+            thisLayer.emitParticles();
+            children[1].emitParticles(3);
+        }
+    )";
+    check(host.RegisterPropertyScript(std::move(script)), "burst script registration failed");
+    host.Initialize();
+    check(spawned == 5, "unexpected burst count before the first simulation step");
+    scene.frameTime = 0.01;
+    system.Emitt();
+    check(spawned == 5, "manual burst repeated during normal emission");
+    system.EmitParticles(10);
+    check(spawned == 8, "manual burst did not respect particle capacity");
+}
 } // namespace
 
 int main() {
+    test_sprite_facing();
+    test_size_defaults();
     test_oscillation();
     test_spawn_oscillation();
     test_attraction();
     test_script_playback();
+    test_script_burst();
 }

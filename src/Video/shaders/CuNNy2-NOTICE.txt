@@ -1,0 +1,16 @@
+CuNNy NVL models and DS shaders
+Copyright (c) 2024 funnyplanter
+https://github.com/funnyplanter/CuNNy/tree/906031b/pretrained
+https://github.com/funnyplanter/CuNNy/tree/906031b/mpv/ds
+
+The nine NVL checkpoints are distributed under GNU LGPL version 3.
+The nine DS shaders are distributed under GNU LGPL version 3 or later.
+See CuNNy2-LICENSE.txt and CuNNy2-GPL.txt.
+
+Vivid compiles these inputs to separate, replaceable Vulkan shaders.
+The DS adapter replaces the mpv texture layout and luma hooks with
+banded Vulkan images, BT.709 luma extraction and RGBA reconstruction.
+The model inputs and generator are in src/Video/shaders in the
+wallpaper-scene-renderer source tree. Build wpUpscale to reproduce the
+CuNNy2 directory and replace the corresponding files before starting
+the renderer.

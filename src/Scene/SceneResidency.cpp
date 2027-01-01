@@ -12,12 +12,6 @@ namespace wallpaper
 {
 namespace
 {
-void MergeResources(LayerResidencyResources& target, const LayerResidencyResources& source) {
-    target.static_textures.insert(source.static_textures.begin(), source.static_textures.end());
-    target.video_textures.insert(source.video_textures.begin(), source.video_textures.end());
-    target.render_targets.insert(source.render_targets.begin(), source.render_targets.end());
-}
-
 void CollectTexture(const Scene& scene, const std::string& key,
                     LayerResidencyResources& resources) {
     if (key.empty() || key == SpecTex_Default) return;
@@ -66,23 +60,19 @@ void CollectNode(const Scene& scene, const SceneNode* node, LayerResidencyResour
         }
     }
 }
-} // namespace
 
-LayerResidencyResources CollectLayerResidencyResources(const Scene& scene, int32_t layer_id) {
-    LayerResidencyResources resources;
-    const auto* owner = scene.FindSceneObject(layer_id);
-    if (owner == nullptr) return resources;
-    for (const auto* node : owner->RuntimeNodes()) CollectNode(scene, node, resources);
+void CollectLayer(const Scene& scene, const SceneObject& owner, LayerResidencyResources& resources) {
+    for (const auto* node : owner.RuntimeNodes()) CollectNode(scene, node, resources);
 
     // Image setup retains the authored material separately from the active draw mesh. Private
     // publication, prelighting and effect visibility can replace that mesh without ending the
     // source's lifetime. Enumerate all owned variants instead of inferring ownership from the
     // visible command list or requiring a live node on the owner.
-    if (const auto& source = owner->ImageSource()) {
+    if (const auto& source = owner.ImageSource()) {
         CollectMaterial(scene, source->Material(), resources);
         CollectMesh(scene, &source->SourceMesh(), resources);
     }
-    if (const auto& layer = owner->ImageEffectLayer()) {
+    if (const auto& layer = owner.ImageEffectLayer()) {
         CollectMesh(scene, &layer->SourceMesh(), resources);
         CollectMesh(scene, &layer->FinalMesh(), resources);
         CollectMesh(scene, layer->FinalCompositeDraw().Mesh(), resources);
@@ -98,6 +88,12 @@ LayerResidencyResources CollectLayerResidencyResources(const Scene& scene, int32
             if (!key.empty() && key != SpecTex_Default) resources.render_targets.insert(key);
         }
     }
+}
+} // namespace
+
+LayerResidencyResources CollectLayerResidencyResources(const Scene& scene, int32_t layer_id) {
+    LayerResidencyResources resources;
+    if (const auto* owner = scene.FindSceneObject(layer_id)) CollectLayer(scene, *owner, resources);
     return resources;
 }
 
@@ -106,7 +102,7 @@ LayerResidencyResources CollectRetainedResidencyResources(
     LayerResidencyResources resources;
     for (const auto& [layer_id, owner] : scene.sceneObjects) {
         if (owner == nullptr || excluded_layers.contains(layer_id)) continue;
-        MergeResources(resources, CollectLayerResidencyResources(scene, layer_id));
+        CollectLayer(scene, *owner, resources);
     }
     for (const auto& node : scene.bloom.nodes) CollectNode(scene, node.get(), resources);
     CollectNode(scene, scene.bloom.node.get(), resources);

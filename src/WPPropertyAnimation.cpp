@@ -143,7 +143,7 @@ double EvaluateChannel(const WPPropertyAnimationDefinition& definition,
     const auto& first = channel.keyframes.front();
     const auto& last  = channel.keyframes.back();
 
-    if (definition.mode == WPPropertyAnimationMode::Loop && definition.wrap_loop) {
+    if (definition.cyclic() && definition.wrap_loop) {
         const double frame_count = std::max(definition.frame_count, 0.0);
 
         if (frame < first.frame) {
@@ -248,34 +248,86 @@ std::array<double, 4> BaseNumericVector(const WPDynamicValue& value, WPDynamicVa
     return result;
 }
 
-double NormalizeFrame(const WPPropertyAnimationDefinition& definition, double frame) {
-    const double frame_count = std::max(definition.frame_count, 0.0);
-    if (frame_count <= std::numeric_limits<double>::epsilon()) return 0.0;
+struct PlaybackPosition {
+    double frame {};
+    bool reflected {};
+};
 
-    switch (definition.mode) {
-        case WPPropertyAnimationMode::Loop: {
-            double wrapped = std::fmod(frame, frame_count);
-            if (wrapped < 0.0) wrapped += frame_count;
-            return wrapped;
-        }
-        case WPPropertyAnimationMode::Mirror: {
-            const double period = frame_count * 2.0;
-            if (period <= std::numeric_limits<double>::epsilon()) return 0.0;
-            double wrapped = std::fmod(frame, period);
-            if (wrapped < 0.0) wrapped += period;
-            return wrapped <= frame_count ? wrapped : (period - wrapped);
-        }
-        case WPPropertyAnimationMode::Single:
-        default:
-            return std::clamp(frame, 0.0, frame_count);
-    }
+PlaybackPosition ResolveFrame(const WPPropertyAnimationDefinition& definition,
+                              double next_frame, bool reflected) {
+    const double end = definition.frame_count;
+    if (end <= std::numeric_limits<double>::epsilon()) return {};
+    if (definition.mode == WPPropertyAnimationMode::Single)
+        return { std::clamp(next_frame, 0.0, end) };
+
+    const bool mirror = definition.mode == WPPropertyAnimationMode::Mirror;
+    const double period = mirror ? end * 2.0 : end;
+    double phase = std::fmod(next_frame, period);
+    if (phase < 0.0) phase += period;
+    if (!mirror || phase == 0.0) return { phase };
+
+    // Endpoints have an unambiguous outgoing direction. Inside the interval
+    // retain the incoming direction unless an odd number of turns was crossed.
+    if (phase == end) return { end, true };
+    if (phase > end) return { period - phase, !reflected };
+    return { phase, reflected };
 }
 
-bool ShouldStopAtBoundary(const WPPropertyAnimationDefinition& definition, double next_frame) {
-    if (definition.mode != WPPropertyAnimationMode::Single) return false;
+void CollectEvents(const WPPropertyAnimationDefinition& definition,
+                   const WPPropertyAnimationState& state, double next_frame,
+                   double final_frame,
+                   std::vector<WPPropertyAnimationTrigger>& triggers) {
+    const auto& events = definition.events;
+    const double end = definition.frame_count;
+    if (events.empty() || end <= 0.0 || state.frame == next_frame) return;
 
-    const double frame_count = std::max(definition.frame_count, 0.0);
-    return next_frame < 0.0 || next_frame > frame_count;
+    // Test intervals, not rounded frame numbers. A slow render can cross several
+    // markers, and an exact hit belongs to the advancing tick only. On a loop the
+    // end and start markers are distinct, even when they share a playback instant.
+    const auto collect = [&](double from, double to, bool include_start) {
+        const bool forward = to >= from;
+        for (size_t i = 0; i < events.size(); ++i) {
+            const auto index = forward ? i : events.size() - 1 - i;
+            const double frame = events[index].frame;
+            if (frame == from && !include_start) continue;
+            if (frame >= std::min(from, to) && frame <= std::max(from, to))
+                triggers.push_back({ state.animation_id, index });
+        }
+    };
+    const bool forward = next_frame > state.frame;
+    const double boundary = forward ? end : 0.0;
+    const double opposite = forward ? 0.0 : end;
+    if (definition.mode == WPPropertyAnimationMode::Single ||
+        (forward ? next_frame < end : next_frame > 0.0)) {
+        collect(state.frame, std::clamp(next_frame, 0.0, end), state.include_start);
+        return;
+    }
+
+    collect(state.frame, boundary, state.include_start);
+    const double remaining = std::abs(next_frame - boundary);
+    if (definition.mode == WPPropertyAnimationMode::Mirror) {
+        // Keep at most one whole round trip plus the final partial trip.
+        // The final interval can approach the same frame from either end.
+        const double period = 2.0 * end;
+        if (remaining >= period) {
+            collect(boundary, opposite, false);
+            collect(opposite, boundary, false);
+        }
+        const bool returning = std::fmod(remaining, period) >= end;
+        if (returning) collect(boundary, opposite, false);
+        collect(returning ? opposite : boundary, final_frame, false);
+        return;
+    }
+
+    // A reverse step landing on zero already delivered the end marker of
+    // the previous cycle. Starting the following step at zero must not
+    // deliver it again. Coalesce wholly skipped cycles so a large scripted
+    // playback rate cannot enqueue an unbounded number of callbacks.
+    const bool include_wrap = forward || state.frame != 0.0 || state.include_start;
+    const bool crossed_interval = remaining >= end;
+    if (crossed_interval) collect(opposite, boundary, include_wrap);
+    const double last = !forward && final_frame == 0.0 ? end : final_frame;
+    collect(opposite, last, include_wrap || crossed_interval);
 }
 
 } // namespace
@@ -323,6 +375,19 @@ bool ParsePropertyAnimationDefinition(const nlohmann::json&      json,
         if (options.contains("name") && options.at("name").is_string()) {
             out_definition.name = options.at("name").get<std::string>();
         }
+        if (const auto markers = options.find("events"); markers != options.end() && markers->is_array()) {
+            for (const auto& marker : *markers) {
+                const auto name = marker.find("name");
+                const auto frame = marker.find("frame");
+                if (name == marker.end() || !name->is_string() ||
+                    frame == marker.end() || !frame->is_number()) continue;
+                const auto position = frame->get<double>();
+                if (position >= 0.0 && position <= out_definition.frame_count)
+                    out_definition.events.push_back({ position, name->get<std::string>() });
+            }
+            std::stable_sort(out_definition.events.begin(), out_definition.events.end(),
+                             [](const auto& a, const auto& b) { return a.frame < b.frame; });
+        }
         if (options.contains("wraploop") && options.at("wraploop").is_boolean()) {
             out_definition.wrap_loop = options.at("wraploop").get<bool>();
         }
@@ -335,6 +400,8 @@ bool ParsePropertyAnimationDefinition(const nlohmann::json&      json,
                 out_definition.mode = WPPropertyAnimationMode::Loop;
             } else if (mode == "mirror") {
                 out_definition.mode = WPPropertyAnimationMode::Mirror;
+            } else if (mode == "timeofday") {
+                out_definition.mode = WPPropertyAnimationMode::TimeOfDay;
             } else {
                 out_definition.mode = WPPropertyAnimationMode::Single;
             }
@@ -384,25 +451,49 @@ bool ParsePropertyAnimationDefinition(const nlohmann::json&      json,
 }
 
 void InitializePropertyAnimationState(const WPPropertyAnimationDefinition& definition,
-                                      WPPropertyAnimationState&            state) {
-    state.frame   = 0.0;
+                                      WPPropertyAnimationState&            state,
+                                      double                               time_of_day) {
+    const bool calendar = definition.mode == WPPropertyAnimationMode::TimeOfDay;
+    state.frame   = calendar ? time_of_day * definition.frame_count : 0.0;
     state.rate    = 1.0;
     state.playing = !definition.start_paused;
+    state.include_start = !calendar;
+    state.reflected = false;
 }
 
 bool AdvancePropertyAnimationState(const WPPropertyAnimationDefinition& definition,
                                    WPPropertyAnimationState&            state,
-                                   double                               frame_time) {
+                                   double                               frame_time,
+                                   double                               time_of_day,
+                                   std::vector<WPPropertyAnimationTrigger>* triggers) {
     if (!state.playing || !definition.valid()) return false;
 
-    const double next_frame = state.frame + (frame_time * definition.fps * state.rate);
-    const bool   reached_boundary = ShouldStopAtBoundary(definition, next_frame);
-
-    state.frame = NormalizeFrame(definition, next_frame);
-    if (reached_boundary) {
-        state.playing = false;
+    if (definition.mode == WPPropertyAnimationMode::TimeOfDay) {
+        // Sample the same local clock as SceneScript. Seeking across midnight
+        // traverses the short interval so a clock adjustment cannot fire every
+        // marker on the opposite side of the calendar day.
+        const double length = definition.frame_count;
+        const double frame = time_of_day * length;
+        double delta = frame - state.frame;
+        if (delta < -0.5 * length) delta += length;
+        if (delta > 0.5 * length) delta -= length;
+        if (triggers) CollectEvents(definition, state, state.frame + delta, frame, *triggers);
+        state.frame = frame;
+        state.include_start = false;
+        return false;
     }
 
+    const double delta = frame_time * definition.fps * state.rate;
+    const double next_frame = state.frame + (state.reflected ? -delta : delta);
+    if (!std::isfinite(next_frame) || next_frame == state.frame) return false;
+    const auto position = ResolveFrame(definition, next_frame, state.reflected);
+    if (triggers) CollectEvents(definition, state, next_frame, position.frame, *triggers);
+    state.include_start = false;
+    state.frame = position.frame;
+    state.reflected = position.reflected;
+    const bool reached_boundary = definition.mode == WPPropertyAnimationMode::Single &&
+        (next_frame <= 0.0 || next_frame >= definition.frame_count);
+    if (reached_boundary) state.playing = false;
     return reached_boundary;
 }
 

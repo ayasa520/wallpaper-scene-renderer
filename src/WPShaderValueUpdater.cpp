@@ -99,6 +99,67 @@ Matrix4d DestinationViewProjection(const SceneCamera& camera, bool reflected) {
         Affine3d(Eigen::Scaling(1.0, -1.0, 1.0)).matrix();
 }
 
+struct ParticlePlane {
+    Vector3d normal;
+    Vector3d up;
+};
+
+ParticlePlane FixedParticlePlane(const ParticleOrientation& orientation, const Matrix3d& linear) {
+    // A fixed axis is the normal of the sprite plane. Both vertical poles
+    // use -Z for up so the texture has a defined roll even at the default axis.
+    Vector3d normal = Eigen::Map<const Vector3f>(orientation.axis.data()).cast<double>();
+    if (!normal.allFinite() || normal.squaredNorm() == 0.0) normal = Vector3d::UnitY();
+    normal.normalize();
+    const Vector3d right = Vector3d::UnitY().cross(normal);
+    Vector3d up = -Vector3d::UnitZ();
+    if (right.squaredNorm() > 0.0) up = normal.cross(right.normalized());
+    if (orientation.ignore_emitter_rotation) return { normal, up };
+    return { linear * normal, linear * up };
+}
+
+ParticlePlane ScreenParticlePlane(const ParticleOrientation& orientation, const Matrix3d& linear,
+                                  const SceneCamera& camera, bool reflected) {
+    // Project the preferred up direction onto the viewing plane so rotating
+    // the emitter can roll the sprite without turning it edge-on.
+    Vector3d normal = -camera.GetDirection().normalized();
+    Vector3d camera_up = camera.GetUp();
+    if (reflected) {
+        normal.y() = -normal.y();
+        camera_up.y() = -camera_up.y();
+    }
+    const auto projected = [&](const Vector3d& axis) -> Vector3d {
+        return axis - normal * axis.dot(normal);
+    };
+    Vector3d up = orientation.ignore_emitter_rotation ? projected(camera_up)
+                                                     : projected(linear.col(1).normalized());
+    // A head-on view of the emitter's Y axis has no preferred roll.
+    if (up.isZero(Eigen::NumTraits<float>::dummy_precision())) up = projected(camera_up);
+    if (up.isZero()) up = normal.unitOrthogonal();
+    return { normal, up };
+}
+
+void UpdateParticleBasis(const ParticleOrientation& orientation, const Matrix4d& model,
+                         const SceneCamera& camera, bool reflected, const UpdateUniformOp& write) {
+    const Matrix3d linear = model.topLeftCorner<3, 3>();
+    const auto plane = orientation.mode == ParticleOrientation::Mode::Fixed
+        ? FixedParticlePlane(orientation, linear)
+        : ScreenParticlePlane(orientation, linear, camera, reflected);
+
+    // The shader expands each point in emitter space. Pull the world plane
+    // back through the model transform and keep both tangents in that plane
+    // even when the parent scales its axes unequally.
+    const Vector3d forward = (linear.transpose() * plane.normal).normalized();
+    const Vector3d right = (linear.transpose() * plane.up).cross(forward).normalized();
+    const Vector3d up = forward.cross(right);
+    const auto upload = [&](std::string_view name, const Vector3d& axis) {
+        const Vector3f value = axis.cast<float>();
+        write(name, std::span<const float>(value.data(), 3));
+    };
+    upload(G_ORIENTATION_RIGHT, right);
+    upload(G_ORIENTATION_UP, up);
+    upload(G_ORIENTATION_FORWARD, forward);
+}
+
 Matrix4d ModelPerspectiveViewProjection(const Scene& scene, const Matrix4d& incoming_projection,
                                         Matrix4d destination, bool centered_destination, int32_t layer_id,
                                         uint64_t frame_serial, bool reflected, bool trace = true) {
@@ -350,7 +411,33 @@ void WPShaderValueUpdater::PrepareFrame() {
     AdvanceAllPuppets();
 }
 
-void WPShaderValueUpdater::FrameBegin() {}
+void WPShaderValueUpdater::FrameBegin() {
+    if (!m_scene || !m_scene->has3dModels || !m_scene->activeCamera) return;
+    const auto& camera = *m_scene->activeCamera;
+    const SceneFrustum main_view(DestinationViewProjection(camera, false));
+    const SceneFrustum reflected_view(DestinationViewProjection(camera, true));
+    auto resolver = CreateTransformResolver(&m_frameTransforms);
+    for (const auto& [id, owner] : m_scene->sceneObjects) {
+        auto* visibility = owner->ModelVisibility();
+        if (!visibility) continue;
+        visibility->main = visibility->reflection = true;
+        visibility->world = {};
+        auto* root = owner->LayerNode();
+        if (!root) continue;
+        visibility->world = SceneBoundingSphere::FromBox(
+            visibility->local_bounds, resolver.ResolveRawModelTransform(root));
+        // Auxiliary and named cameras can have different framing. Never change authored
+        // visibility here: scripts, children and light views still need the full scene.
+        if (!camera.IsPerspective() || owner->ModelPerspective() ||
+            !ResolveEffectiveDrawCameraName(root).empty()) continue;
+        auto displaced = visibility->world;
+        if (m_parallax.enable) {
+            displaced.center += resolver.ResolveParallaxOffset(root, &camera).cast<double>();
+        }
+        visibility->main = main_view.Intersects(displaced);
+        visibility->reflection = reflected_view.Intersects(displaced);
+    }
+}
 
 void WPShaderValueUpdater::UpdatePointerState() {
     m_pointerPosLast = m_pointerPos;
@@ -522,6 +609,7 @@ void WPShaderValueUpdater::InitUniforms(const SceneDraw& draw, const ExistsUnifo
     info.has_PARALLAXPOSITION = existsOp(G_PARALLAXPOSITION);
     info.has_TEXELSIZE        = existsOp(G_TEXELSIZE);
     info.has_TEXELSIZEHALF    = existsOp(G_TEXELSIZEHALF);
+    info.has_TEXTURE_REDUCTION_SCALE = existsOp(G_TEXTURE_REDUCTION_SCALE);
     info.has_SCREEN           = existsOp(G_SCREEN);
     info.has_LP               = existsOp(G_LP);
     info.has_model_LCP        = IsModelMaterial(draw) && existsOp(G_LCP);
@@ -557,6 +645,12 @@ void WPShaderValueUpdater::InitUniforms(const SceneDraw& draw, const ExistsUnifo
     info.has_VIEWUP           = follows_scene_camera && existsOp(G_VIEWUP);
     info.has_VIEWRIGHT        = follows_scene_camera && existsOp(G_VIEWRIGHT);
     info.has_VIEWFORWARD      = follows_scene_camera && existsOp(G_VIEWFORWARD);
+    constexpr std::array orientation { G_ORIENTATION_RIGHT, G_ORIENTATION_UP, G_ORIENTATION_FORWARD };
+    if (const auto* data = GetNodeData(draw.DataKey());
+        data && data->particle_orientation &&
+        std::ranges::any_of(orientation, std::cref(existsOp))) {
+        info.has_particle_basis = true;
+    }
     for (size_t index = 0; index < kAudioSpectrumResolutions.size(); index++) {
         info.has_audio_spectrum_left[index] = existsOp(kAudioSpectrumLeftUniforms[index]);
         info.has_audio_spectrum_right[index] = existsOp(kAudioSpectrumRightUniforms[index]);
@@ -782,7 +876,8 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
     const bool reflection_pass = overrides != nullptr && overrides->reflection_pass;
 
     if (reqM || reqAM || reqMVP || reqLMM || reqEM || reqEMVP || reqEMVPI || reqMI ||
-        reqMVPI || reqETVP || reqETVPI || info.has_VP || info.has_NORMAL_MODEL_MATRIX) {
+        reqMVPI || reqETVP || reqETVPI || info.has_VP || info.has_NORMAL_MODEL_MATRIX ||
+        info.has_particle_basis) {
         // The model uniform is the object's I transform. Camera parallax belongs to the
         // destination state used for this draw, so VP includes that translation while M does not.
         // Keeping the factors separate also makes shaders that multiply VP and M agree with
@@ -846,6 +941,11 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
                 size[0] * 0.5, size[1] * 0.5, 0.0)).matrix()).eval();
         }
         modelTrans = ApplyMeshGeometryTransform(modelTrans, draw.Mesh());
+        if (info.has_particle_basis && node_data && node_data->particle_orientation) {
+            const auto& view = m_scene->activeCamera ? *m_scene->activeCamera : *camera;
+            UpdateParticleBasis(*node_data->particle_orientation, modelTrans, view,
+                                overrides && overrides->reflection_raster, updateOp);
+        }
         const Matrix4d destinationTrans =
             Affine3d(Eigen::Translation3d(destinationOffset)).matrix();
         viewProTrans = layer_snapshot ? layer_snapshot->incoming_view_projection
@@ -1337,6 +1437,12 @@ void WPShaderValueUpdater::UpdateUniforms(const SceneDraw& draw, sprite_map_t& s
 
     if (info.has_TEXELSIZEHALF)
         updateOp(G_TEXELSIZEHALF, std::array { m_texelSize[0] / 2.0f, m_texelSize[1] / 2.0f });
+
+    // Effects divide authored pixel offsets by the scene-wide texture scale. This also
+    // applies when a particular input is a render target and has no mip level to drop.
+    if (info.has_TEXTURE_REDUCTION_SCALE)
+        updateOp(G_TEXTURE_REDUCTION_SCALE,
+                 std::array { m_scene->textureResolution.drop_mip0 ? 2.0f : 1.0f });
 
     if (info.has_SCREEN)
         updateOp(G_SCREEN,

@@ -14,6 +14,12 @@ Vector3d SceneCamera::GetPosition() const {
 		position = m_explicitEye;
 	} else if(m_node) {
 		position = Affine3d(m_node->GetLocalTrans()) * Vector3d::Zero();
+		if (!m_nodeCanvasCenter.isZero(0.0)) {
+			// Publish the centered eye at scene precision. Cursor-driven particles use this
+			// position between draws, so retaining extra bits here changes their motion.
+			const Vector3f eye = position.cast<float>() + m_nodeCanvasCenter.cast<float>();
+			position = eye.cast<double>();
+		}
 	}
 	return position + m_shakeOffset;
 }
@@ -64,6 +70,8 @@ void SceneCamera::CalculateViewProjectionMatrix() {
 			Vector3d center = nodeTrans * (-Vector3d::UnitZ()) + m_shakeOffset;
 			Vector3d up = Vector3d::UnitY();
 			m_viewMat = LookAt(eye, center, up);
+			// Center the destination after constructing the view, just as for camera paths.
+			m_viewMat.block<3, 1>(0, 3) -= m_nodeCanvasCenter;
 		} else 
 			m_viewMat = Matrix4d::Identity();
 	};
@@ -129,12 +137,13 @@ void SceneCamera::Update() {
 }
 
 
-void SceneCamera::AttatchNode(std::shared_ptr<SceneNode> node) {
+void SceneCamera::AttatchNode(std::shared_ptr<SceneNode> node, const Vector3d& canvas_center) {
 	if(!node) {
 		LOG_ERROR("Attach a null node to camera");		
 		return;
 	}
 	m_node = node;
+	m_nodeCanvasCenter = canvas_center;
 	Update();
 }
 

@@ -1476,6 +1476,7 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         materialShader.constValues[el.first] = el.second;
     }
     SelectCompiledMaterialDescriptors(materialShader, *pWPShaderInfo, accessed_uniforms);
+    result.uses_color4 = accessed_uniforms.contains("g_Color4");
     material.customShader = materialShader;
     material.name         = wpmat.shader;
     // Runtime proxies, cold constants and dynamic registrations share the selected descriptor
@@ -2852,6 +2853,8 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
         context.scene != nullptr &&
         context.scene->IsLayerOffscreenDependencySource(wpimgobj.id);
     const bool has_shader_color_blend = UsesShaderColorBlendMode(wpimgobj.colorBlendMode);
+    const bool has_path_deformation =
+        context.scene->EnsureSceneObject(wpimgobj.id).Path().deformation != nullptr;
     // Wallpaper Engine `dependencies` expose a layer through `_rt_imageLayerComposite_<id>_a`
     // even when the source layer has no authored effects. Such layers still need a private source
     // render target because a consumer samples that source independently of the owner's
@@ -2863,7 +2866,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
     // the owner or reset script-written properties. An empty non-private zero-step owner still
     // emits no graph passes. The scene target table only declares resources; GPU images are
     // queried by the emitted draw passes.
-    bool hasEffect = hasAuthoredEffect || has_shader_color_blend ||
+    bool hasEffect = hasAuthoredEffect || has_shader_color_blend || has_path_deformation ||
         is_offscreen_dependency_source || wpimgobj.config.passthrough;
     const bool uses_routed_parent = LayerUsesRoutedParent(wpimgobj.parent, wpimgobj.attachment);
     const ImageDestinationPolicy destination_policy {
@@ -2986,7 +2989,8 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
         wpimgobj.size = display_size;
         context.scene->FindSceneObject(wpimgobj.id)->ImageRuntimeState()->size = wpimgobj.size;
     }
-    LoadAlignment(*spImgNode, wpimgobj.alignment, { wpimgobj.size[0], wpimgobj.size[1] });
+    if (!has_path_deformation)
+        LoadAlignment(*spImgNode, wpimgobj.alignment, { wpimgobj.size[0], wpimgobj.size[1] });
     // Card/compose-camera size is independent of the source texture's destination extent.
     const std::array<float, 2> effect_source_size = wpimgobj.size;
     std::optional<SceneImageEffectLayer::DirectPuppetSource> direct_puppet_source;
@@ -3312,8 +3316,10 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
             // Draw the authored image mesh when all effects are hidden. Imported meshes retain
             // their crop geometry and bone attributes; ordinary cards retain source-file UVs
             // instead of a resolved effect texture's full UVs.
-            imgEffectLayer->SetDirectDrawMesh(hasStaticImageMesh || hasAnimatedPuppetMesh
-                ? imgEffectLayer->FinalMesh() : imgEffectLayer->SourceMesh());
+            const bool custom_geometry = hasStaticImageMesh || hasAnimatedPuppetMesh ||
+                                         has_path_deformation;
+            imgEffectLayer->SetDirectDrawMesh(custom_geometry ? imgEffectLayer->FinalMesh()
+                                                              : imgEffectLayer->SourceMesh());
             // The owning SceneObject owns the effect bridge; the private effect camera is a pure
             // projection resource with no back-reference. The bridge records that camera's name so
             // source passes select it explicitly. It never becomes an inherited object camera;
@@ -3388,6 +3394,7 @@ void ParseImageObj(ParseContext& context, wpscene::WPImageObject& img_obj) {
             imgEffectLayer->SetFinalOutputCapability(FinalOutputCapability::SceneAuthoredWriter);
         }
         imgEffectLayer->RefreshPuppetPublicationState();
+        if (has_path_deformation) imgEffectLayer->SyncResolvedOutputMesh();
         LOG_INFO("SceneEffectOutputCapability: layer=%d name='%s' capability=%.*s "
                  "dependency=%s puppet=%s source-policy=%.*s",
                  wpimgobj.id,
@@ -3533,7 +3540,7 @@ static bool CanUseTextCompositionScratch(const wpscene::WPTextObject& text,
     // overwrites it, and the second samples it while publishing to the enclosing destination.
     // A shared intermediate would instead pick up the last layout's extent, even when that
     // layout belongs to a hidden horizontal variant of a tall vertical label.
-    if (contract.uses_private_dependency_bridge || contract.uses_shader_color_blend_bridge ||
+    if (contract.UsesPrivateDestination() ||
         text.nointerpolation || !text.clampuvs || text.effects.size() != 1) return false;
     const auto& effect = text.effects.front();
     if (effect.fbos.size() != 1 || effect.passes.size() != 2 || effect.materials.size() != 2 ||
@@ -3573,6 +3580,8 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
         context.scene->IsLayerOffscreenDependencySource(text_obj.id);
     render_contract.uses_shader_color_blend_bridge =
         UsesShaderColorBlendMode(text_obj.colorBlendMode);
+    render_contract.uses_path_deformation_bridge =
+        context.scene->EnsureSceneObject(text_obj.id).Path().deformation != nullptr;
 
     // Bridge ownership is resolved before materialization and remains stable. The visible-effect
     // part of the contract can later change padding and destination extent without discarding the
@@ -3642,8 +3651,7 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
             scene,
             text_obj.id,
             text_obj.parent,
-            render_contract.uses_private_dependency_bridge ||
-                render_contract.uses_shader_color_blend_bridge,
+            render_contract.UsesPrivateDestination(),
             text_pingpong_target);
         primitive->bridge.pingpong_a = bridge_destination_names[0];
         primitive->bridge.pingpong_b = bridge_destination_names[1];
@@ -3918,13 +3926,8 @@ void ParseTextObj(ParseContext& context, wpscene::WPTextObject& text_obj) {
         // Text uses the same final-pass selection as images. A normal effect publishes the
         // shaped card with its object transform; framebuffer color blending retains the separate
         // blend stage, and dependency sources remain sampleable by their consuming layers.
-        if (scene.IsLayerOffscreenDependencySource(text_obj.id)) {
-            imgEffectLayer->SetFinalOutputCapability(FinalOutputCapability::PrivateDependency);
-        } else if (render_contract.uses_shader_color_blend_bridge) {
-            imgEffectLayer->SetFinalOutputCapability(FinalOutputCapability::PrivateThenPublish);
-        } else {
-            imgEffectLayer->SetFinalOutputCapability(FinalOutputCapability::SceneAuthoredWriter);
-        }
+        imgEffectLayer->SetFinalOutputCapability(render_contract.OutputCapability());
+        if (render_contract.uses_path_deformation_bridge) imgEffectLayer->SyncResolvedOutputMesh();
         LOG_INFO("SceneTextEffectOutputCapability: layer=%d name='%s' capability=%.*s "
                  "dependency=%s",
                  text_obj.id,
@@ -4037,17 +4040,10 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
 }
 
 void ParseEmptyObj(ParseContext& context, WPEmptyObject& empty_obj) {
-    // 2D camera layers are authored around the centered canvas view, so their node gains the
-    // canvas half-size. Perspective scenes keep the authored origin verbatim: the camera layer's
-    // world translation is the eye position of the scene view.
-    const auto node_origin =
-        empty_obj.is_camera_layer && context.scene->cameraOrthographic
-            ? context.scene->ResolveCameraLayerNodeTranslation(empty_obj.origin)
-            : Vector3f(empty_obj.origin.data());
-    auto node  = std::make_shared<SceneNode>(node_origin,
-                                             Vector3f(empty_obj.scale.data()),
-                                             Vector3f(empty_obj.angles.data()),
-                                             empty_obj.name);
+    auto node = std::make_shared<SceneNode>(Vector3f(empty_obj.origin.data()),
+                                            Vector3f(empty_obj.scale.data()),
+                                            Vector3f(empty_obj.angles.data()),
+                                            empty_obj.name);
     node->ID() = empty_obj.id;
 
     WPShaderValueData svData;
@@ -4083,8 +4079,6 @@ void ParseEmptyObj(ParseContext& context, WPEmptyObject& empty_obj) {
                 ? "global"
                 : empty_obj.camera_name;
         camera_layer.node                    = node;
-        camera_layer.origin                  = empty_obj.origin;
-        camera_layer.angles                  = empty_obj.angles;
         camera_layer.zoom                    = empty_obj.zoom;
         camera_layer.fov                     = empty_obj.fov;
         const bool first_camera_registration =
@@ -4471,6 +4465,7 @@ bool ParseDynamicSceneObject(ParseContext& context, const nlohmann::json& object
         resolve_visibility(object);
 
         FillSceneObjectIdentityFor(*context.scene, object);
+        LoadPathDeformation(context, object_json);
         ParseImageObj(context, object);
         context.scene->SetLayerLocalVisibility(object.id, object.visible);
         context.scene->ApplyLayerVisibility(object.id);
@@ -4522,6 +4517,7 @@ bool ParseDynamicSceneObject(ParseContext& context, const nlohmann::json& object
         if (! object.FromJson(object_json, *context.vfs)) return false;
         resolve_visibility(object);
         FillSceneObjectIdentityFor(*context.scene, object);
+        LoadPathDeformation(context, object_json);
         ParseTextObj(context, object);
         context.scene->SetLayerLocalVisibility(object.id, object.visible);
         context.scene->ApplyLayerVisibility(object.id);
@@ -4565,6 +4561,7 @@ bool ParseDynamicSceneObject(ParseContext& context, const nlohmann::json& object
     if (! object.FromJson(object_json, *context.vfs)) return false;
     resolve_visibility(object);
     FillSceneObjectIdentityFor(*context.scene, object);
+    LoadMotionPath(context, object_json);
     ParseEmptyObj(context, object);
     context.scene->SetLayerLocalVisibility(object.id, object.visible);
     context.scene->ApplyLayerVisibility(object.id);
@@ -4830,6 +4827,10 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
         // materialization runs. Visibility only controls draw execution.
         FillSceneObjectIdentity(*context.scene, obj);
     }
+    // A path can appear after the image or text that uses it. Determine the
+    // geometry before constructing the layer's private source and publication.
+    for (const auto& obj : *objects) LoadMotionPath(context, obj);
+    for (const auto& obj : *objects) LoadPathDeformation(context, obj);
     context.scene->has3dModels  = has_3d_models;
     context.scene->soundManager = &sm;
     context.scene->soundPlayback = std::make_shared<audio::ScenePlaybackState>();

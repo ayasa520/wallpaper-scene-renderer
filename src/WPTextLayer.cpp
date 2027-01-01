@@ -2057,6 +2057,9 @@ Eigen::Vector3f ResolveTextPlacementLocalOffset(std::string_view     alignment,
 
 Eigen::Vector3f ResolveTextLayerPlacementLocalOffset(const TextLayerRuntimeState& state,
                                                      std::string_view             alignment) {
+    // Text alignment is already applied within the private glyph surface. The
+    // path places that surface in scene units, independent of its pixel width.
+    if (state.render_contract.uses_path_deformation_bridge) return Eigen::Vector3f::Zero();
     return ResolveTextPlacementLocalOffset(alignment, ResolveTextPlacementDisplaySize(state));
 }
 
@@ -2113,6 +2116,7 @@ void RebuildTextMesh(SceneMesh* mesh, std::array<float, 2> size,
         4);
     vertex.SetVertex(WE_IN_POSITION, pos);
     vertex.SetVertex(WE_IN_TEXCOORD, texcoord);
+    rebuilt.SetPrimitive(MeshPrimitive::TRIANGLE_STRIP);
     rebuilt.AddVertexArray(std::move(vertex));
     mesh->ChangeMeshDataFrom(rebuilt);
     mesh->SetDirty();
@@ -2188,13 +2192,12 @@ bool UpdateTextLayerBridgeBackingInternal(Scene& scene,
     target.width = target.mapWidth = static_cast<int32_t>(next_backing_extent[0]);
     target.height = target.mapHeight = static_cast<int32_t>(next_backing_extent[1]);
     target.reference_extent = { target.width, target.height };
-    const auto& render_contract = state.render_contract;
     const auto next_names = ResolveSceneDestinationRenderTargets(
         scene, layer_id, effect_layer.Owner().ParentId(),
-        render_contract.uses_private_dependency_bridge ||
-            render_contract.uses_shader_color_blend_bridge,
-        target);
-    effect_layer.SetDestinationTargets(next_names[0], next_names[1]);
+        state.render_contract.UsesPrivateDestination(), target);
+    if (effect_layer.SetDestinationTargets(next_names[0], next_names[1])) {
+        scene.QueueDestinationChange(layer_id, previous_names);
+    }
     bridge.pingpong_a = next_names[0];
     bridge.pingpong_b = next_names[1];
     // Shared named FBOs also rerun setup when this text's own extent is unchanged: another owner
@@ -2203,7 +2206,6 @@ bool UpdateTextLayerBridgeBackingInternal(Scene& scene,
         scene, { static_cast<float>(next_backing_extent[0]),
                  static_cast<float>(next_backing_extent[1]) });
     const bool destination_changed = extent_changed || previous_names != next_names;
-    if (destination_changed) scene.MarkRenderGraphTopologyDirty();
     LOG_INFO("SceneTextDestinationIntern: layer=%d name='%s' destination='%s' partner='%s' "
                  "previous-target='%s' previous=[%u %u] extent=[%u %u] parent=%d setup=%s",
                  layer_id,
@@ -3006,35 +3008,22 @@ bool ApplyTextLayerSceneGeometry(Scene&                         scene,
     if (bridge_ref != nullptr) {
         const auto camera_size = next_geometry.visible_display_size;
         bridge_ref->SetCardSize(camera_size);
-        const bool local_bridge_geometry_changed =
-            visible_display_size_changed || visible_local_center_changed;
-        for (const auto& camera_name : bridge_ref->RuntimeCameraNames()) {
-            auto camera_it = scene.cameras.find(camera_name);
-            if (camera_it == scene.cameras.end()) continue;
-
-            if (local_bridge_geometry_changed && !IsCameraLinkedFromScene(scene, camera_name)) {
+        if (visible_display_size_changed || visible_local_center_changed) {
+            for (const auto& camera_name : bridge_ref->RuntimeCameraNames()) {
+                auto camera_it = scene.cameras.find(camera_name);
+                if (camera_it == scene.cameras.end() || IsCameraLinkedFromScene(scene, camera_name))
+                    continue;
                 camera_it->second->SetWidth(std::max(1.0, static_cast<double>(camera_size[0])));
                 camera_it->second->SetHeight(std::max(1.0, static_cast<double>(camera_size[1])));
                 camera_it->second->Update();
             }
-
-            if (camera_name != bridge_ref->BridgeCameraName()) continue;
-
-            if (local_bridge_geometry_changed) {
-                // Local text-box changes rebuild the final quad and bridge camera. Transform-only
-                // scripts leave this geometry intact; drawing reads the current owner placement.
-                RebuildTextMesh(&bridge_ref->FinalMesh(),
-                                camera_size,
-                                next_geometry.visible_local_center);
-                bridge_ref->SyncResolvedOutputMesh();
-            }
-        }
-        if (local_bridge_geometry_changed && state.primitive->bridge.framebuffer_source) {
-            // The initializer and publisher use the same logical card, but retain independent
-            // materials and GPU allocations. A layout replacement changes the shared payload
-            // identity, so reconnect the initializer before its next dynamic upload.
-            state.primitive->bridge.framebuffer_source->Mesh()->ChangeMeshDataFrom(
-                bridge_ref->FinalMesh());
+            // Capture the full rectangular UV range for the framebuffer initializer
+            // before the publisher clips or bends its own mesh along a path.
+            auto& card = bridge_ref->FinalMesh();
+            RebuildTextMesh(&card, camera_size, next_geometry.visible_local_center);
+            if (auto& source = state.primitive->bridge.framebuffer_source)
+                source->Mesh()->ChangeMeshDataFrom(card);
+            bridge_ref->SyncResolvedOutputMesh();
         }
     }
 
@@ -3285,10 +3274,8 @@ bool wallpaper::ApplyTextLayerNodePlacement(SceneNode*                   node,
     if (node == nullptr) return false;
 
     const auto alignment = ResolveTextLayerSceneAlignment(state.object);
-    const auto placement_display_size = ResolveTextPlacementDisplaySize(state);
     const Eigen::Vector3f next_translation { origin[0], origin[1], origin[2] };
-    const auto next_alignment_offset =
-        ResolveTextPlacementLocalOffset(alignment, placement_display_size);
+    const auto next_alignment_offset = ResolveTextLayerPlacementLocalOffset(state, alignment);
     const bool changed = !NearlyEqual(node->Translate(), next_translation) ||
                          !NearlyEqual(node->AlignmentOffset(), next_alignment_offset);
 

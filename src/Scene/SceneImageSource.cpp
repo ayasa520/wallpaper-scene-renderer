@@ -152,10 +152,11 @@ void SceneImageSource::ApplyAutosize(Scene& scene, const Metadata& metadata) {
     // image drawing its old GPU vertices. Dynamic consumers still use the shared revision.
     m_node->Mesh()->SetDirty();
     state.size = size;
-    m_node->SetAlignmentOffset(ResolveImageAlignmentOffset(state.alignment, size));
+    if (!m_owner.Path().deformation)
+        m_node->SetAlignmentOffset(ResolveImageAlignmentOffset(state.alignment, size));
     if (const auto& layer = m_owner.ImageEffectLayer()) {
         layer->SetCardSize(size);
-        resize_card(layer->FinalMesh());
+        if (!m_owner.Path().deformation) resize_card(layer->FinalMesh());
         layer->SyncResolvedOutputMesh();
         // The private prelighting projection is refreshed from destination resources by the
         // effect bridge. An ordinary source projection instead spans the resized display card.

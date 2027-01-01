@@ -29,8 +29,6 @@ public:
     void            markVirtualWrite(TexNode*);
 
 private:
-    TexNode* createNewTexNode(const TexNode::Desc&);
-
     RenderGraph& m_rg;
     PassNode*    m_passnode_wip { nullptr };
 };
@@ -44,6 +42,8 @@ public:
     Pass*     getPass(NodeID) const;
     std::shared_ptr<Pass> getPassShared(NodeID) const;
     bool                  replacePass(NodeID, std::shared_ptr<Pass>);
+    bool renameTextures(const StringMap<std::string>& names,
+                        const std::function<bool(Pass&, const std::string&)>& accept);
 
     // Feedback index changes belong to submitted frames. Graph construction and pipeline
     // warm-up may run repeatedly without drawing, so they only describe these state commits.
@@ -57,6 +57,9 @@ public:
 
     // all render pass
     std::vector<NodeID>                topologicalOrder() const;
+    // Returns an empty override when the ordinary schedule also works without history.
+    std::vector<NodeID> initialOrder(std::span<const NodeID> nodes,
+                                     const std::function<bool(const TexNode&)>& can_seed) const;
     std::vector<std::vector<TexNode*>> getLastReadTexs(std::span<const NodeID>) const;
 
     void ToGraphviz(std::string_view path) const { m_dg.ToGraphviz(path); };
@@ -64,10 +67,10 @@ public:
     template<typename CB>
     bool afterBuild(NodeID pass_node_id, CB&& callback) {
         auto* pass_node = getPassNode(pass_node_id);
-        if (pass_node == nullptr) return false;
+        if (!pass_node || !pass_node->m_pass) return false;
         RenderGraphBuilder builder(*this);
         builder.setWorkPassNode(pass_node);
-        return callback(builder, *m_map_pass[pass_node_id]);
+        return callback(builder, *pass_node->m_pass);
     }
 
     template<typename TPass, typename CB>
@@ -76,30 +79,19 @@ public:
 
         auto* node = PassNode::addPassNode(m_dg, type);
         node->setName(name);
-        markPassNode(node->ID());
         RenderGraphBuilder builder(*this);
         builder.setWorkPassNode(node);
-        {
-            Desc desc {};
-            callback(builder, desc);
-            m_map_pass[node->ID()] = std::make_shared<TPass>(desc);
-        }
-        if (type == PassNode::Type::Virtual) m_set_vitrual_passnode.insert(node->ID());
+        Desc desc {};
+        callback(builder, desc);
+        node->m_pass = std::make_shared<TPass>(desc);
         return node;
     }
 
 private:
     friend class RenderGraphBuilder;
-    void markPassNode(NodeID);
-    bool isPassNode(NodeID) const;
-
     DependencyGraph m_dg;
-    Set<NodeID>     m_set_passnode;
-    Set<NodeID>     m_set_vitrual_passnode;
-
-    Map<std::string, NodeID> m_key_texnode;
-
-    Map<NodeID, std::shared_ptr<Pass>> m_map_pass;
+    StringMap<TexNode*> m_key_texnode;
+    std::vector<NodeID> m_ordered_passes;
     std::vector<std::function<void()>> m_frame_submitted_callbacks;
 };
 

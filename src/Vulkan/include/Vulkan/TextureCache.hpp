@@ -14,6 +14,7 @@ namespace wallpaper
 {
 
 class Image;
+struct SceneTexture;
 
 namespace vulkan
 {
@@ -81,7 +82,7 @@ public:
                                          bool persist = false);
 
     // True only if the binding now samples a magnified image.
-    bool BindUpscale(const std::string& key, ImageParameters&, int mode, bool is_video,
+    bool BindUpscale(const std::string& key, ImageParameters&, int mode, const SceneTexture&,
                      VkExtent2D content, double draw_width, double draw_height);
     void ForgetUpscale(VkImageView);
     void VideoUploaded(VkImageView);

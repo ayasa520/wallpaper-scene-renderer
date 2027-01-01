@@ -24,8 +24,9 @@ vec3 layerNormal() {
 #endif
 }
 
+#include "vivid_resample.h"
 void main() {
-    vec4 base = texSample2D(g_Texture0, v_Uv.xy) * g_Color4;
+    vec4 base = vividSampleColor(v_Uv.xy) * g_Color4;
     vec4 surface = vividSurface(v_Uv.zw);
 #if SCENE_ORTHO
     vec3 view = vec3(0.0, 0.0, 1.0);

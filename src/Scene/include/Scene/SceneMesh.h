@@ -63,10 +63,12 @@ public:
 	std::size_t VertexCount() const { return m_data->vertexArrays.size(); }
 	std::size_t IndexCount() const { return m_data->indexArrays.size(); }
 
-	MeshPrimitive Primitive() const { return m_primitive; }
+	MeshPrimitive Primitive() const { return m_data->primitive; }
 	uint32_t PointSize() const { return m_pointSize; }
 
-	bool Dynamic() const { return m_dynamic; }
+	bool Dynamic() const { return m_dynamic || IsPathStrip(); }
+	bool IsPathStrip() const { return m_data->path_strip; }
+	void SetPathStrip() { m_data->path_strip = true; }
 	const auto& Dirty() const { return m_dirty; }
 	auto& Dirty() { return m_dirty; }
 	// Each draw owns its upload allocations even when several draws consume this same mesh.
@@ -127,7 +129,7 @@ public:
 		m_material = std::make_shared<SceneMaterial>(material);
 	}
 
-	void SetPrimitive(MeshPrimitive v) {  m_primitive = v; }
+	void SetPrimitive(MeshPrimitive v) { m_data->primitive = v; }
 	void SetPointSize(uint32_t v) { m_pointSize = v; }
 
 	// File mdl chunks own exact-size GPU VB/IB pairs. Generated image cards stay on the
@@ -179,6 +181,9 @@ private:
 
 	struct Data {
 		std::atomic<uint64_t> revision { NextDataRevision() };
+		// Draw wrappers share the vertex order as well as the buffers. Both script models
+		// and text cards can omit indices, but only the cards use a triangle strip.
+		MeshPrimitive primitive { MeshPrimitive::TRIANGLE };
 		std::vector<SceneVertexArray> vertexArrays;
 		std::vector<SceneIndexArray> indexArrays;
 		MaskedDrawPlan maskedDraw;
@@ -188,11 +193,12 @@ private:
 		Eigen::Vector3f bounds_max { Eigen::Vector3f::Zero() };
 		uint32_t index_element_bytes { 2 };
 		bool file_immutable { false };
+		// Path animation can replace the geometry shared by several otherwise static draws.
+		bool path_strip { false };
 		bool bounds_valid { false };
 	};
 
 	uint32_t m_id { std::numeric_limits<uint32_t>::max() };
-	MeshPrimitive m_primitive {MeshPrimitive::TRIANGLE};
 	uint32_t m_pointSize {1};
 	bool m_dynamic;
 	std::atomic<bool> m_dirty;

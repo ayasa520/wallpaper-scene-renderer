@@ -1,4 +1,5 @@
 #include "vivid_particle.h"
+#define VIVID_PARTICLE_BASIS (ORIENTATION == 2 || (ORIENTATION == 0 && !SCENE_ORTHO))
 uniform mat4 g_ModelViewProjectionMatrix;
 uniform vec4 g_Texture0Resolution;
 uniform vec4 g_ParticleNearFadePlane;
@@ -15,7 +16,7 @@ uniform mat4 g_ModelMatrixInverse;
 uniform vec3 g_EyePosition;
 uniform vec4 g_RenderVar0;
 in vec3 v_Motion;
-#elif ORIENTATION == 2
+#elif VIVID_PARTICLE_BASIS
 uniform vec3 g_OrientationRight;
 uniform vec3 g_OrientationUp;
 uniform vec3 g_OrientationForward;
@@ -48,7 +49,7 @@ void main() {
     if (!vividTrailAxes(center, IN[0].v_Motion, observer, g_RenderVar0.xyz, axisU, axisV)) return;
 #else
     vividParticleAxes(spin.xyz, axisU, axisV);
-#if ORIENTATION == 2
+#if VIVID_PARTICLE_BASIS
     mat3 basis = mat3(g_OrientationRight, g_OrientationUp, g_OrientationForward);
     axisU = mul(axisU, basis);
     axisV = mul(axisV, basis);
