@@ -2,7 +2,7 @@
 
 CMake runs `compile.py` and `cunny.py` with glslang. The former translates
 the MIT-licensed inputs below and embeds the SPIR-V and layer tables in
-`UpscaleShaders.inc`. CuNNy2 shaders are separate files. No download or model
+`UpscaleShaders.inc`. CuNNy shaders are separate files. No download or model
 conversion happens at playback. Keep the accompanying notices and license
 files when packaging the renderer.
 
@@ -20,7 +20,7 @@ templates. `Upscale::Target` evaluates the AutoDownscalePre conditions.
 The final depth-to-space kernel can also clamp the highlights when no
 further resize or restoration is needed.
 
-## CuNNy2
+## CuNNy2 and CuNNy DS
 
 The nine NVL models use the original [CuNNy checkpoints](https://github.com/funnyplanter/CuNNy/tree/906031b/pretrained).
 The preset names follow the [CuNNy2 family](https://github.com/Blinue/Magpie/pull/1147).
@@ -28,6 +28,13 @@ The preset names follow the [CuNNy2 family](https://github.com/Blinue/Magpie/pul
 constructors. It generates 3×3 convolutions with RGBA8 intermediate planes and
 combines the final convolution and 2×2 pixel shuffle. The three fast models
 process luma. The remaining models process RGB. All preserve the sampled alpha.
+
+The nine [DS shaders](https://github.com/funnyplanter/CuNNy/tree/906031b/mpv/ds)
+in `CuNNyDS` contain the upstream convolution weights and activations. The
+generator replaces mpv's shared tile reads with band-local reads and stores
+feature planes in RGBA16F. All DS models reconstruct BT.709 luma at 2×.
+The last pass adds the predicted luma residual to the bilinearly sampled
+RGB and preserves alpha. Scaling and cropping are handled by the renderer.
 
 Build the `wpUpscale` target to regenerate the shaders in the Video build
 directory's `CuNNy2` subdirectory. The runtime looks for the selected model's

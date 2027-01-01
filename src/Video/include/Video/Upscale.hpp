@@ -57,10 +57,19 @@ public:
         Cunny4x24     = 30,
         Cunny4x32     = 31,
         Cunny8x32     = 32,
-        LastMode      = Cunny8x32,
+        CunnyDSFaster = 33,
+        CunnyDSFast   = 34,
+        CunnyDS2x12   = 35,
+        CunnyDS3x12   = 36,
+        CunnyDS4x12   = 37,
+        CunnyDS4x16   = 38,
+        CunnyDS4x24   = 39,
+        CunnyDS4x32   = 40,
+        CunnyDS8x32   = 41,
+        LastMode      = CunnyDS8x32,
     };
     static constexpr bool Fixed2x(int mode) {
-        return (mode >= C4F16 && mode <= C4F32) || (mode >= CunnyVeryFast && mode <= Cunny8x32);
+        return (mode >= C4F16 && mode <= C4F32) || (mode >= CunnyVeryFast && mode <= CunnyDS8x32);
     }
     static constexpr bool RunsAtNativeSize(int mode) {
         return (mode >= AFast && mode <= CAHQ && mode != CFast && mode != CHQ) ||

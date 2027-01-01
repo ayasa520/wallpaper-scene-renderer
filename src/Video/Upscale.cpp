@@ -19,6 +19,8 @@ namespace wallpaper::video
 namespace
 {
 using Kernel = std::span<const uint32_t>;
+constexpr auto result_format  = VK_FORMAT_R8G8B8A8_UNORM;
+constexpr auto feature_format = VK_FORMAT_R16G16B16A16_SFLOAT;
 // The largest VL convolution reads fourteen maps plus MAIN. The generator
 // assigns a new image only while all earlier slots are live.
 constexpr size_t input_count = 15;
@@ -32,11 +34,12 @@ struct Network {
     std::span<const Layer> layers;
     uint32_t               maps, scale, pack_x, pack_y;
     Kernel                 direct;
-    bool                   cunny {};
+    bool                   quad {};
+    VkFormat               features { feature_format };
 };
 #include "UpscaleShaders.inc"
 #include "CuNNy2.inc"
-static_assert(std::size(cunny) == Upscale::Cunny8x32 - Upscale::CunnyVeryFast + 1);
+static_assert(std::size(cunny) == Upscale::CunnyDS8x32 - Upscale::CunnyVeryFast + 1);
 
 bool read_shader(const char* file, std::vector<uint32_t>& words) {
     // A relocatable bundle supplies its mount point when it starts. Never
@@ -57,8 +60,6 @@ constexpr uint32_t nis_bytes = offsetof(NISConfig, reserved0);
 static_assert(nis_bytes == 104);
 
 constexpr VkImageSubresourceRange color { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-constexpr auto                    result_format  = VK_FORMAT_R8G8B8A8_UNORM;
-constexpr auto                    feature_format = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr auto                    compute        = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 constexpr auto                    transfer       = VK_PIPELINE_STAGE_TRANSFER_BIT;
 constexpr auto                    read_layout    = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -199,7 +200,7 @@ struct Upscale::Impl {
         for (const auto& stage : stages) {
             if (! stage.network) continue;
             const auto& net = *stage.network;
-            if (net.cunny) format = result_format;
+            format = net.features;
             height = std::max(height, stage.content.height);
             pack_y = std::max(pack_y, net.pack_y);
             for (uint32_t i = 0; i < net.maps; ++i)
@@ -660,8 +661,9 @@ std::shared_ptr<Upscale> Upscale::Create(VkPhysicalDevice gpu, VkDevice device, 
     VkFormatFeatureFlags output_features = rw;
     if (! source.view || source.mip_levels > 1) output_features |= VK_FORMAT_FEATURE_BLIT_SRC_BIT;
     if (source.mip_levels > 1) output_features |= VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    const bool float_features = mode <= C4F32 || mode >= CunnyDSFaster;
     if (! supports(format, linear | (source.view ? 0 : VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) ||
-        (mode <= C4F32 && ! supports(feature_format, rw)) ||
+        (float_features && ! supports(feature_format, rw)) ||
         ! supports(result_format, output_features))
         return {};
 
@@ -727,9 +729,9 @@ void Upscale::Record(VkCommandBuffer cmd) {
                    compute,
                    VK_ACCESS_SHADER_WRITE_BIT);
         // Each 3x3 convolution expands the receptive field by one row.
-        // CuNNy2 fuses the last convolution with its 2x2 subpixel output.
+        // Both CuNNy families fuse the last convolution with the 2x2 subpixel output.
         // Keep edge bands against the frame for identical clamped neighbors.
-        const bool quad   = stage.network && stage.network->cunny;
+        const bool quad   = stage.network && stage.network->quad;
         const auto halo   = quad ? uint32_t(stage.network->layers.size()) : 8u;
         const auto [w, h] = stage.content;
         const auto core   = stage.network && h > r.band_height ? r.band_height - 2 * halo : h;

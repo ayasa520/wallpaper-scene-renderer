@@ -80,14 +80,21 @@ add_custom_command(
             shaders/Anime4K_Restore_CNN_M.glsl
             shaders/Anime4K_Restore_CNN_VL.glsl
     VERBATIM)
-# CuNNy2 weights are compiled to separate, replaceable shaders. A packaged
+# CuNNy models are compiled to separate, replaceable shaders. A packaged
 # renderer can use a shared installation directory for both frontends.
 set(cunny_header "${CMAKE_CURRENT_BINARY_DIR}/CuNNy2.inc")
 set(cunny_dir "${CMAKE_CURRENT_BINARY_DIR}/CuNNy2")
-set(WP_CUNNY_DIR "${cunny_dir}" CACHE PATH "Directory containing CuNNy2 SPIR-V shaders")
-set(cunny_models veryfast faster fast 3x12 4x12 4x16 4x24 4x32 8x32)
+set(WP_CUNNY_DIR "${cunny_dir}" CACHE PATH "Directory containing CuNNy SPIR-V shaders")
+# This order matches the contiguous CuNNy IDs in Upscale::Mode.
+set(cunny_models
+    veryfast-NVL faster-NVL fast-NVL 3x12-NVL 4x12-NVL 4x16-NVL 4x24-NVL 4x32-NVL 8x32-NVL
+    faster-DS fast-DS 2x12-DS 3x12-DS 4x12-DS 4x16-DS 4x24-DS 4x32-DS 8x32-DS)
 foreach(model IN LISTS cunny_models)
-    list(APPEND cunny_inputs "shaders/CuNNy2/${model}-NVL.pickle")
+    if(model MATCHES "-DS$")
+        list(APPEND cunny_inputs "shaders/CuNNyDS/CuNNy-${model}.glsl")
+    else()
+        list(APPEND cunny_inputs "shaders/CuNNy2/${model}.pickle")
+    endif()
     # The short luma models all have two hidden convolutions.
     if(model MATCHES "^([0-9]+)x")
         math(EXPR last_layer "${CMAKE_MATCH_1} + 1")
@@ -95,7 +102,7 @@ foreach(model IN LISTS cunny_models)
         set(last_layer 3)
     endif()
     foreach(layer RANGE ${last_layer})
-        list(APPEND cunny_shaders "${cunny_dir}/${model}-NVL-${layer}.spv")
+        list(APPEND cunny_shaders "${cunny_dir}/${model}-${layer}.spv")
     endforeach()
 endforeach()
 add_custom_command(
