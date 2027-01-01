@@ -58,13 +58,26 @@ endif()
 # Keep model translation out of the playback path. Both the standalone
 # video renderer and the scene renderer use the same embedded kernels.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-find_program(WP_GLSLANG NAMES glslangValidator glslang REQUIRED)
+# Some SDKs ship glslang without the SPIR-V optimizer even though its help
+# lists -Os. Probe the option once before starting either shader generator.
+find_program(WP_GLSLANG NAMES glslangValidator glslang)
+if(WP_GLSLANG)
+    execute_process(COMMAND "${WP_GLSLANG}" -Os --version
+        RESULT_VARIABLE glslang_status OUTPUT_QUIET ERROR_QUIET)
+endif()
+if(WP_GLSLANG AND glslang_status STREQUAL "0")
+    set(upscale_compiler "${WP_GLSLANG}")
+else()
+    find_program(WP_GLSLC NAMES glslc REQUIRED)
+    set(upscale_compiler "${WP_GLSLC}")
+endif()
+message(STATUS "Upscale shader compiler: ${upscale_compiler}")
 find_package(Vulkan REQUIRED)
 set(upscale_shaders "${CMAKE_CURRENT_BINARY_DIR}/UpscaleShaders.inc")
 add_custom_command(
     OUTPUT "${upscale_shaders}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compile.py"
-            "${WP_GLSLANG}" "${upscale_shaders}"
+            "${upscale_compiler}" "${upscale_shaders}"
     DEPENDS shaders/compile.py shaders/shuffle.comp shaders/spatial.comp shaders/nis.comp
             shaders/resolve.comp
             shaders/ffx_a.h shaders/ffx_fsr1.h shaders/NIS_Config.h shaders/NIS_Scaler.h
@@ -109,7 +122,7 @@ endforeach()
 add_custom_command(
     OUTPUT "${cunny_header}" ${cunny_shaders}
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cunny.py"
-            "${WP_GLSLANG}" "${cunny_header}" ${cunny_models}
+            "${upscale_compiler}" "${cunny_header}" ${cunny_models}
     DEPENDS shaders/cunny.py shaders/compile.py shaders/cunny-output.glsl ${cunny_inputs}
     VERBATIM)
 add_library(wpUpscale STATIC Upscale.cpp "${upscale_shaders}" "${cunny_header}")

@@ -176,8 +176,13 @@ def nis_shader():
 
 
 def compile_spirv(source, binary):
-    result = subprocess.run([sys.argv[1], "--stdin", "-S", "comp", "-V", "-Os", "-I" + str(ROOT),
-                             "-o", binary], input=source, text=True, capture_output=True)
+    compiler = sys.argv[1]
+    command = [compiler, "-Os", "-I" + str(ROOT), "-o", binary]
+    if Path(compiler).stem == "glslc":
+        command.extend(["-fshader-stage=compute", "-"])
+    else:
+        command.extend(["--stdin", "-S", "comp", "-V"])
+    result = subprocess.run(command, input=source, text=True, capture_output=True)
     if result.returncode:
         raise RuntimeError(f"{binary.name}: {result.stdout}{result.stderr}")
 
