@@ -82,7 +82,13 @@ int main() {
     child->SetScale({ .9f, .9f, 1 });
     frame("native FSR", true);
     scene.imageUpscale = video::Upscale::Cunny3x12;
+    texture.sample.minFilter = TextureFilter::LINEAR;
     frame("fixed image reconstruction", true);
+    if (!texture.upscaleMips) return EXIT_FAILURE;
+    child->SetScale({ 1.5f, 1.5f, 1 });
+    frame("shared reconstruction at a larger size", false);
+    child->SetScale({ .9f, .9f, 1 });
+    frame("reuse mip chain after zoom", false);
     scene.videoUpscale = video::Upscale::Nis20;
     texture.isVideo = true;
     frame("native NIS", true);
@@ -109,6 +115,14 @@ int main() {
     camera->SetCanvasFrame(640, 360, 1);
     camera->Update();
     frame("zoom out of effect", true, true);
+
+    // An effect gets a 2x color target. Mips on its input would never be
+    // sampled, even when that target eventually covers a very small card.
+    texture.upscaleMips = false;
+    scene.imageUpscale = video::Upscale::CunnyDS3x12;
+    child->SetScale({ .5f, .5f, 1 });
+    frame("effect with reduced output", true, true);
+    if (texture.upscaleMips) return EXIT_FAILURE;
 
     // The reduction scale follows scene settings even for a draw without mipmapped
     // inputs. A zero value would make transformed blend coordinates undefined.

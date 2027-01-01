@@ -14,6 +14,10 @@ struct UpscaleSource {
     VkExtent2D  content {};
     uint32_t    mip_levels { 1 };
     VkExtent2D  target {}; // Desired visible raster, defaulting to 2x on magnification.
+    // Standalone video can resolve a crop in decoded pixels directly to
+    // the draw size. The caller still positions it in the export image.
+    VkRect2D    crop {};
+    VkExtent2D  draw {};
 };
 
 // The caller owns the device and retires this object after its last submission.
@@ -91,6 +95,7 @@ public:
     VkImageView  View() const;
     VkExtent2D   Extent() const;
     bool         Enlarged() const;
+    bool         Resolved() const;
 
 private:
     struct Impl;

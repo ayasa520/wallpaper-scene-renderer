@@ -98,8 +98,11 @@ struct ImageParameters {
     std::shared_ptr<const VmaImageParameters> allocation_owner;
 
     // Retain the decision as long as a prepared pass binds the color input.
-    // Its logical extent and sampler continue to describe the source.
+    // The original logical extent remains available to material uniforms.
     std::shared_ptr<TextureEnhancement> upscale;
+    // Physical content bounds for the primary color sampler. A zero extent
+    // keeps ordinary sampling, including after a failed upscale allocation.
+    VkExtent2D upscaled_content {};
 
     ImageParameters()  = default;
     ImageParameters(const VmaImageParameters& o) noexcept

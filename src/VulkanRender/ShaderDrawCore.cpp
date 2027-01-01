@@ -744,7 +744,7 @@ namespace
 {
 struct ImageColorUpscale {
     int mode;
-    bool video;
+    const wallpaper::SceneTexture& texture;
     VkExtent2D content;
     double width, height;
 };
@@ -815,7 +815,7 @@ std::optional<ImageColorUpscale> ResolveImageColorUpscale(
     axes.row(1) *= scene.physicalOutputExtent[1] / cam->second->Height();
     const double width = layer->size[0] * axes.col(0).norm();
     const double height = layer->size[1] * axes.col(1).norm();
-    return ImageColorUpscale { mode, texture.isVideo, content, width, height };
+    return ImageColorUpscale { mode, texture, content, width, height };
 }
 } // namespace
 
@@ -833,6 +833,19 @@ void wallpaper::UpdateImageColorUpscaling(Scene& scene) {
                 const auto target = video::Upscale::Target(plan->mode, plan->content,
                                                             plan->width, plan->height);
                 enlarge = video::Upscale::Enlarges(plan->content, target);
+                // Decide once per source, before any draw binds it. A small
+                // instance sharing a video with a large one must not run the
+                // network a second time. An effect samples the source at the
+                // density of its private target and filters the resulting
+                // color when it is finally drawn on the canvas.
+                const auto& layer = owner->ImageEffectLayer();
+                if (enlarge && !plan->texture.upscaleMips && !plan->texture.mipmap_larger &&
+                    plan->texture.sample.minFilter == TextureFilter::LINEAR &&
+                    (target.width > 2.0001 * plan->width || target.height > 2.0001 * plan->height) &&
+                    (!layer || layer->UsesDirectDraw())) {
+                    scene.textures.at(material.Texture(0)).upscaleMips = true;
+                    scene.MarkImportedTextureResourcesDirty(material.Texture(0));
+                }
             }
         }
         // Direct draws only need to rebind the sampled color. Effect layers
@@ -859,7 +872,7 @@ void BindImageColor(wallpaper::Scene& scene, const Device& device, const ShaderD
     if (const auto plan = ResolveImageColorUpscale(scene, *owner, *material, key,
                                                   { extent.width, extent.height })) {
         const bool enlarged = device.tex_cache().BindUpscale(
-            key, images.slots.front(), plan->mode, plan->video, plan->content,
+            key, images.slots.front(), plan->mode, plan->texture, plan->content,
             plan->width, plan->height);
         if (const auto& layer = owner->ImageEffectLayer())
             layer->ResolveColorUpscale(scene, enlarged);
@@ -908,6 +921,16 @@ bool RefreshCustomShaderPassTextures(wallpaper::Scene& scene, const Device& devi
             // whenever a resize or graph change replaces a physical image.
             if (i == wallpaper::kShadowDepthSlot && opt->allocation_owner && rt.comparisonDepth)
                 opt->sampler = *opt->allocation_owner->raw_depth_sampler;
+            // A visible effect pass may read the layer's color target instead
+            // of the original texture. Only mark a real 2x allocation. Native
+            // fallbacks and arbitrary effect buffers retain their own sampler.
+            if (i == 0 && rt.UsesColorUpscale() &&
+                rt.sample.minFilter == wallpaper::TextureFilter::LINEAR &&
+                opt->extent.width == uint32_t(rt.width) * 2 &&
+                opt->extent.height == uint32_t(rt.height) * 2) {
+                opt->upscaled_content = { uint32_t(rt.ContentWidth()) * 2,
+                                          uint32_t(rt.ContentHeight()) * 2 };
+            }
             const bool depth = rt.comparisonDepth || tex_name == wallpaper::SpecTex_ShadowAtlas;
             desc.input_stages |= depth ? VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
                                        : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1575,6 +1598,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
                 (extension != nullptr && extension->hasUniform(name));
         };
         shader_updater->InitUniforms(draw, exists_unf_op);
+        const bool color_filter = exists_unf_op("g_VividUpscaleSize");
 
         // memset uniform buf
         if (block) buf->fillBuf(*bufref, 0, bufref->size, 0);
@@ -1582,7 +1606,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
 
         m_desc.update_op =
             [shader_updater, block = std::move(block), buf, bufref, extension,
-             draw, material, &sprites, &vk_textures,
+             draw, material, &sprites, &vk_textures, color_filter, filtered = false,
              camera_override = m_desc.camera_override,
              use_active_camera_for_uniforms = m_desc.use_active_camera_for_uniforms,
              use_active_camera_for_parallax = m_desc.use_active_camera_for_parallax,
@@ -1596,7 +1620,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
              query_device = m_desc.shared_depth && device.features().occlusionQueryPrecise
                  ? &device : nullptr,
              uniform_writes = &m_trace_uniform_writes,
-             textures = &m_desc.textures]() {
+             textures = &m_desc.textures]() mutable {
                 const auto trace_uniforms = uniform_writes->beginUpdate();
                 // Borrow the prepared reflection map. Copying it into the
                 // per-frame callback allocates one node per uniform per draw.
@@ -1636,6 +1660,19 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
                     .spriteProbe = query_device ? &probe : nullptr,
                 };
                 shader_updater->UpdateUniforms(draw, sprites, std::ref(update_unf_op), &overrides);
+                if (color_filter) {
+                    // The uniform block starts at zero. Skip ordinary draws,
+                    // but clear stale bounds when a resource-only refresh
+                    // rebinds the original texture on the same pipeline.
+                    VkExtent2D content {};
+                    if (!vk_textures.empty() && !vk_textures.front().slots.empty())
+                        content = vk_textures.front().getActive().upscaled_content;
+                    if (content.width || filtered) {
+                        update_unf_op("g_VividUpscaleSize", std::array {
+                            float(content.width), float(content.height) });
+                        filtered = content.width != 0;
+                    }
+                }
                 if (probe.next && !*sprite_query) *sprite_query = std::make_unique<SpriteOcclusion>();
                 if (*sprite_query) (*sprite_query)->update(probe.next);
                 // update image slot for sprites

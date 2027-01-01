@@ -43,3 +43,22 @@ time to select a shared installation directory. A relocatable package can
 override this path via the `WP_CUNNY_DIR` environment variable at startup.
 The same files work in both renderers. See `CuNNy2-NOTICE.txt`,
 `CuNNy2-LICENSE.txt` and `CuNNy2-GPL.txt`.
+
+## Presentation
+
+The standalone video renderer passes a decoded-pixel crop and a draw extent
+to `Upscale::Create`. ArtCNN, CuNNy2 and CuNNy DS reconstruct the whole frame.
+When the visible reconstruction needs a reduction of up to 2× on either axis
+and no further magnification, `resolve.comp` applies scale-adjusted Lanczos2
+at the crop's texel centers. The 6- and 8-tap variants share horizontal sums
+within an 8×8 workgroup. They bound the filtered colors by the input range
+and use ordinary linear sampling near transparent edges. If the additional
+pass cannot be allocated, the renderer can still display the model output
+through its usual blit path.
+
+Scene draws can share one texture at different scales. Built-in image
+materials measure the footprint from UV derivatives in `vivid_resample.h`
+after the layer transform. For substantial reductions, direct draws can
+request a mip chain shared by all instances. Padded cards and single-level
+effect targets use bounded samples of the visible color instead. The
+logical layer dimensions, auxiliary maps and shader-visible UVs stay intact.

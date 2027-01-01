@@ -49,6 +49,9 @@ struct SceneTexture {
     // Actual uploaded GPU extent after optional mip0 drop. 0 means not uploaded yet.
     i32             gpuWidth { 0 };
     i32             gpuHeight { 0 };
+    // All layers using a color source share one reconstruction. Once a
+    // direct draw needs smaller mip levels, keep them across camera motion.
+    bool            upscaleMips { false };
     SpriteAnimation spriteAnim;
     std::shared_ptr<SpritePlayback> spritePlayback;
 };

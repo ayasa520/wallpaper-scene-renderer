@@ -1,0 +1,97 @@
+// Resolve a crop of the reconstructed video to its final draw size. Texel
+// centers inside the crop determine the sample positions. Neighbor reads can
+// reach past the crop, up to the edge of the complete decoded picture.
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform sampler2D inputs[15];
+layout(binding=1, rgba8) uniform writeonly image2D dst;
+layout(push_constant) uniform Region {
+    ivec2 offset;
+    uvec2 extent;
+} region;
+
+// Seven output intervals and the filter footprint must fit in the tile.
+// Six taps at up to 4/3 vertical reduction require 16 rows. Eight taps at
+// up to 2:1 require 22, rounded up so every invocation handles three rows.
+#if TAPS == 6
+const int batches = 2;
+#elif TAPS == 8
+const int batches = 3;
+#endif
+shared vec2 coeff[8][TAPS];
+shared ivec2 starts[8];
+shared vec4 summed[8 * batches][8], low[8 * batches][8], high[8 * batches][8];
+
+vec2 lanczos2(vec2 x) {
+    vec2 r = abs(x);
+    vec2 a = max(r * 3.14159265, 0.0001);
+    return sin(a) / a * sin(0.5 * a) / (0.5 * a) * clamp(sign(2.0 - r), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 lane = ivec2(gl_LocalInvocationID.xy);
+    ivec2 group = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 id = group + lane;
+    uvec2 draw = uvec2(imageSize(dst));
+    vec2 scale = vec2(region.extent) / vec2(draw);
+
+    // Split (i + 0.5) * scale - 0.5 into i and a nonnegative displacement.
+    // Integer division keeps the footprint on the correct side of an exact
+    // texel center, even when a floating-point reciprocal rounds down.
+    uvec2 pos = min(uvec2(group + lane.xx), draw - 1u);
+    uvec2 numerator = (2u * pos + 1u) * (region.extent - draw);
+    uvec2 denominator = 2u * draw;
+    uvec2 shift = numerator / denominator;
+    if (lane.y == 0)
+        starts[lane.x] = region.offset + ivec2(pos + shift) + (1 - TAPS / 2);
+
+    // One coefficient per lane for each axis. Widen the support in source
+    // texels with the reduction ratio to suppress folding of fine detail.
+    vec2 phase = vec2(numerator - shift * denominator) / vec2(denominator);
+    if (lane.y < TAPS)
+        coeff[lane.x][lane.y] = lanczos2((float(lane.y + 1 - TAPS / 2) - phase) / scale);
+    barrier();
+    ivec2 base = ivec2(starts[lane.x].x, starts[lane.y].y);
+    int first = starts[0].y;
+    vec2 weights[TAPS], total = vec2(0);
+    for (int i = 0; i < TAPS; ++i) {
+        weights[i] = vec2(coeff[lane.x][i].x, coeff[lane.y][i].y);
+        total += weights[i];
+    }
+    for (int i = 0; i < TAPS; ++i) weights[i] /= total;
+
+    // Work in squared RGB and retain the footprint bounds for limiting
+    // ringing. Minimum alpha flags transparent edges for the original
+    // bilinear sample, avoiding negative lobes across a coverage boundary.
+    ivec2 size = textureSize(inputs[0], 0);
+    for (int m = 0; m < batches; ++m) {
+        int k = lane.y + 8 * m;
+        vec3 sum = vec3(0), hi = vec3(0);
+        vec4 lo = vec4(1);
+        for (int i = 0; i < TAPS; ++i) {
+            ivec2 q = clamp(ivec2(base.x + i, first + k), ivec2(0), size - 1);
+            vec4 color = texelFetch(inputs[0], q, 0);
+            color.rgb *= color.rgb;
+            sum += color.rgb * weights[i].x;
+            lo = min(lo, color);
+            hi = max(hi, color.rgb);
+        }
+        summed[k][lane.x] = vec4(sum, 0);
+        low[k][lane.x] = lo;
+        high[k][lane.x] = vec4(hi, 0);
+    }
+    // Partial workgroups still need every horizontal row above.
+    barrier();
+    if (any(greaterThanEqual(id, imageSize(dst)))) return;
+    vec3 sum = vec3(0), hi = vec3(0);
+    vec4 lo = vec4(1);
+    for (int j = 0; j < TAPS; ++j) {
+        int k = base.y - first + j;
+        sum += summed[k][lane.x].rgb * weights[j].y;
+        lo = min(lo, low[k][lane.x]);
+        hi = max(hi, high[k][lane.x].rgb);
+    }
+    vec2 center = vec2(region.offset) + (vec2(id) + 0.5) * scale;
+    vec4 result = lo.a < 1.0 ? textureLod(inputs[0], center / vec2(size), 0.0)
+                             : vec4(sqrt(clamp(sum, lo.rgb, hi)), 1.0);
+    imageStore(dst, id, result);
+}

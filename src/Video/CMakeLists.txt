@@ -66,6 +66,7 @@ add_custom_command(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compile.py"
             "${WP_GLSLANG}" "${upscale_shaders}"
     DEPENDS shaders/compile.py shaders/shuffle.comp shaders/spatial.comp shaders/nis.comp
+            shaders/resolve.comp
             shaders/ffx_a.h shaders/ffx_fsr1.h shaders/NIS_Config.h shaders/NIS_Scaler.h
             shaders/ArtCNN_C4F16.glsl shaders/ArtCNN_C4F16_DS.glsl shaders/ArtCNN_C4F32.glsl
             shaders/Anime4K_Upscale_CNN_x2_S.glsl

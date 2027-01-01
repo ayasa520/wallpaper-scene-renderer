@@ -59,6 +59,23 @@ VkExtent2D twice(VkExtent2D s) { return { s.width * 2, s.height * 2 }; }
 constexpr uint32_t nis_bytes = offsetof(NISConfig, reserved0);
 static_assert(nis_bytes == 104);
 
+// Fixed networks always reconstruct the complete frame. Project the exact
+// integer decoder crop into this raster before choosing a presentation pass.
+// Larger reductions keep the existing per-axis halving chain in the player.
+VkRect2D resolve_region(const UpscaleSource& source, VkExtent2D size) {
+    const auto [offset, extent] = source.crop;
+    const auto draw             = source.draw;
+    if (source.view || source.mip_levels != 1 || ! extent.width || ! extent.height ||
+        offset.x < 0 || offset.y < 0 || uint64_t(offset.x) + extent.width > size.width ||
+        uint64_t(offset.y) + extent.height > size.height)
+        return {};
+    const auto visible = twice(extent);
+    if (same(visible, draw) || draw.width < extent.width || draw.height < extent.height ||
+        draw.width > visible.width || draw.height > visible.height)
+        return {};
+    return { { offset.x * 2, offset.y * 2 }, visible };
+}
+
 constexpr VkImageSubresourceRange color { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 constexpr auto                    compute        = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 constexpr auto                    transfer       = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -132,6 +149,7 @@ struct Upscale::Impl {
     NISConfig                        config {};
     VkExtent2D                       target {}, output_size {};
     VkExtent2D                       size {}, content {};
+    VkRect2D                         resolve {};
     uint32_t                         mip_levels { 1 };
     VkSampler                        sampler {};
     VkDescriptorPool                 pool {};
@@ -504,7 +522,8 @@ struct Upscale::Impl {
         }
         if (mode <= CAHQ) return anime(mode, source, original) && build_stages();
 
-        auto* dst = padded ? temporary(target, result_format, source) : &output;
+        auto* dst = padded || resolve.extent.width ? temporary(target, result_format, source)
+                                                   : &output;
         if (! dst) return false;
         if (mode >= CunnyVeryFast) {
             network(cunny[mode - CunnyVeryFast], content, source, *dst);
@@ -541,6 +560,13 @@ struct Upscale::Impl {
             single(nis, *dst, source);
         }
         if (padded) single(publish, output, dst->view, original);
+        if (resolve.extent.width) {
+            // The six-tap kernel covers a radius of three texels. Its tile
+            // also needs all eight output rows to fit in sixteen input rows.
+            const bool small = resolve.extent.width * 2 <= output_size.width * 3 &&
+                               resolve.extent.height * 3 <= output_size.height * 4;
+            single(small ? Kernel(resolve6) : Kernel(resolve8), output, dst->view);
+        }
         return build_stages();
     }
 };
@@ -667,20 +693,33 @@ std::shared_ptr<Upscale> Upscale::Create(VkPhysicalDevice gpu, VkDevice device, 
         ! supports(result_format, output_features))
         return {};
 
-    auto  result = std::shared_ptr<Upscale>(new Upscale(device));
-    auto& r      = *result->impl_;
-    vkGetPhysicalDeviceMemoryProperties(gpu, &r.memory);
-    r.size        = size;
-    r.content     = content;
-    r.target      = target;
-    r.output_size = output_size;
-    r.mip_levels  = source.mip_levels;
-    if (! r.initialize(mode, format, source.view)) {
-        status = r.error;
-        return {};
+    auto create = [&](VkRect2D region) -> std::shared_ptr<Upscale> {
+        auto  result = std::shared_ptr<Upscale>(new Upscale(device));
+        auto& r      = *result->impl_;
+        vkGetPhysicalDeviceMemoryProperties(gpu, &r.memory);
+        r.size        = size;
+        r.content     = content;
+        r.target      = target;
+        r.output_size = region.extent.width ? source.draw : output_size;
+        r.resolve     = region;
+        r.mip_levels  = source.mip_levels;
+        if (! r.initialize(mode, format, source.view)) {
+            status = r.error;
+            return {};
+        }
+        status = VK_SUCCESS;
+        return result;
+    };
+    if (Fixed2x(mode) && same(size, content)) {
+        const auto region = resolve_region(source, size);
+        if (region.extent.width) {
+            auto result = create(region);
+            if (result || status == VK_ERROR_DEVICE_LOST) return result;
+            // Discard the failed allocation or pipeline before retrying the
+            // same model with its original output and the player's blit.
+        }
     }
-    status = VK_SUCCESS;
-    return result;
+    return create({});
 }
 
 VkImage Upscale::BeginUpload(VkCommandBuffer cmd) {
@@ -744,7 +783,10 @@ void Upscale::Record(VkCommandBuffer cmd) {
             const auto end    = std::min(first + rows, h);
             const Band band { int32_t(origin), int32_t(first),  int32_t(end), int32_t(w),
                               int32_t(h),      int32_t(height), r.stops };
-            if (scaler)
+            if (last && r.resolve.extent.width)
+                vkCmdPushConstants(
+                    cmd, r.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(r.resolve), &r.resolve);
+            else if (scaler)
                 vkCmdPushConstants(
                     cmd, r.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, nis_bytes, &r.config);
             else
@@ -810,4 +852,5 @@ VkImageView Upscale::View() const {
 }
 VkExtent2D Upscale::Extent() const { return impl_->output_size; }
 bool       Upscale::Enlarged() const { return ! same(impl_->target, impl_->content); }
+bool       Upscale::Resolved() const { return impl_->resolve.extent.width != 0; }
 } // namespace wallpaper::video

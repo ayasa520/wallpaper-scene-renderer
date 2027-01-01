@@ -2,6 +2,7 @@
 #include "Shader.hpp"
 #include "Swapchain.hpp"
 #include "TextureCache.hpp"
+#include "Scene/SceneTexture.h"
 #include "Video/Upscale.hpp"
 #include "TexturePixels.hpp"
 #include "Device.hpp"
@@ -15,6 +16,7 @@
 #include "vvk/vulkan_wrapper.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -30,6 +32,9 @@ struct TextureEnhancement {
     VkImageView source {};
     VkExtent2D content {};
     VkExtent2D target {};
+    uint32_t requested_levels { 1 };
+    uint32_t levels { 1 };
+    vvk::Sampler sampler;
     int mode {};
     bool video {};
     bool enlarge {};
@@ -795,15 +800,22 @@ std::size_t TextureCache::EnhancementBytes() const {
 }
 
 bool TextureCache::BindUpscale(const std::string& key, ImageParameters& image, int mode,
-                               bool is_video, VkExtent2D content, double draw_width,
+                               const SceneTexture& texture, VkExtent2D content, double draw_width,
                                double draw_height) {
     const VkExtent2D size { image.extent.width, image.extent.height };
     if (!mode || !image.view || draw_width <= 0 || draw_height <= 0) return false;
     const auto target = video::Upscale::Target(mode, content, draw_width, draw_height);
     const bool enlarge = video::Upscale::Enlarges(content, target);
-    // A restored static layer may be sampled far below its native size.
-    // Keep its minification filter working even after the source is replaced.
-    const auto levels = !is_video && !enlarge ? image.mipmap_level : 1u;
+    const bool is_video = texture.isVideo;
+    const auto& sample = texture.sample;
+    // Padded textures need individual taps clamped to the visible rectangle
+    // instead of blitting the padding into the smaller levels.
+    const bool linear = sample.minFilter == TextureFilter::LINEAR;
+    const bool padded = content.width != size.width || content.height != size.height;
+    uint32_t levels = !is_video && !enlarge ? image.mipmap_level : 1u;
+    if (enlarge && linear && !padded && texture.upscaleMips) {
+        levels = std::bit_width(std::max(size.width, size.height));
+    }
     // Layers can share a source at different magnifications. Retain the
     // decision even for a skipped binding so the frame can report it.
     // A failed allocation can be retried on the next graph refresh.
@@ -812,6 +824,7 @@ bool TextureCache::BindUpscale(const std::string& key, ImageParameters& image, i
         if (item->source == image.view && item->video == is_video && item->mode == mode &&
             item->content.width == content.width && item->content.height == content.height &&
             item->target.width == target.width && item->target.height == target.height &&
+            item->requested_levels == levels &&
             item->status == VK_SUCCESS) {
             binding = item;
             break;
@@ -822,14 +835,34 @@ bool TextureCache::BindUpscale(const std::string& key, ImageParameters& image, i
         binding->source = image.view;
         binding->content = content;
         binding->target = target;
+        binding->requested_levels = levels;
         binding->mode = mode;
         binding->video = is_video;
         binding->enlarge = enlarge;
         m_enhancements.push_back(binding);
         if (enlarge || video::Upscale::RunsAtNativeSize(mode)) {
-            binding->result = video::Upscale::Create(*m_device.gpu(), *m_device.handle(),
-                m_device.graphics_queue().family_index, mode, enlarge, size,
-                VK_FORMAT_R8G8B8A8_UNORM, binding->status, { image.view, content, levels, target });
+            // The source sampler may have maxLod == 0. Keep the replacement
+            // with the result, beyond the first static upload's scratch fence.
+            const auto create = [&](uint32_t count) {
+                binding->levels = count;
+                if (count > image.mipmap_level) {
+                    auto info = GenSamplerInfo(m_device, sample, count, false);
+                    binding->status = m_device.handle().CreateSampler(info, binding->sampler);
+                    if (binding->status != VK_SUCCESS) return;
+                }
+                binding->result = video::Upscale::Create(*m_device.gpu(), *m_device.handle(),
+                    m_device.graphics_queue().family_index, mode, enlarge, size,
+                    VK_FORMAT_R8G8B8A8_UNORM, binding->status,
+                    { image.view, content, count, target });
+            };
+            create(levels);
+            if (enlarge && levels > 1 && !binding->result &&
+                binding->status != VK_ERROR_DEVICE_LOST) {
+                LOG_WARN("Texture upscale key='%s' mip allocation failed (%d), retrying base level",
+                         key.c_str(), binding->status);
+                binding->sampler = {};
+                create(1);
+            }
             if (!binding->result) {
                 LOG_WARN("Texture upscale key='%s' video=%d source=%ux%u requested=%d active=0 "
                          "VkResult=%d, keeping original", key.c_str(), is_video, size.width,
@@ -846,7 +879,9 @@ bool TextureCache::BindUpscale(const std::string& key, ImageParameters& image, i
     if (!binding->result) return false;
     image.handle = binding->result->Output();
     image.view = binding->result->View();
-    image.mipmap_level = levels;
+    image.mipmap_level = binding->levels;
+    if (binding->sampler) image.sampler = *binding->sampler;
+    if (enlarge && linear) image.upscaled_content = target;
     return enlarge;
 }
 

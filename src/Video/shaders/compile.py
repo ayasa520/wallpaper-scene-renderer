@@ -205,6 +205,9 @@ def generate(directory):
                                 4 if model == "C4F32" else 2))
     for name in ("crop", "highlights", "resize", "publish", "clampHighlights", "easu", "rcas"):
         shaders[name] = PREFIX + f"#define PASS_{name}\n" + (ROOT / "spatial.comp").read_text()
+    resolve = (ROOT / "resolve.comp").read_text()
+    for taps in (6, 8):
+        shaders[f"resolve{taps}"] = f"#version 450\n#define TAPS {taps}\n" + resolve
     shaders["nis"] = nis_shader()
     with ThreadPoolExecutor(max_workers=4) as pool:
         binaries = list(pool.map(compile_shader, ((k, v, directory) for k, v in shaders.items())))
