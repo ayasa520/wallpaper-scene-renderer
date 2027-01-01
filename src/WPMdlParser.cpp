@@ -2354,6 +2354,57 @@ std::vector<int32_t> ResolvePuppetMaskParents(const std::vector<WPMdl::MaskBlock
     return parents;
 }
 
+void SchedulePuppetParts(const WPMdl& mdl, const std::vector<int32_t>& group_by_part,
+                         SceneMesh::MaskedDrawPlan& plan) {
+    constexpr uint32_t kDrawInPlace = 1u << 3;
+    std::vector<std::vector<int32_t>> groups_after(mdl.parts.size());
+    std::vector<std::vector<size_t>>  content(mdl.masks.size());
+
+    // A visible mask source (e.g. the white of an eye) must be painted before the
+    // clipped detail, but later overlays such as eyelids must still cover both.
+    // Visit parts in mesh order so groups sharing a boundary are ordered by their
+    // first clipped part, independently of mask record order or shared identities.
+    for (size_t part = 0; part < mdl.parts.size(); ++part) {
+        const auto group = group_by_part[part];
+        if (group < 0 || (mdl.masks[group].flags & kDrawInPlace)) continue;
+        auto& parts = content[group];
+        if (parts.empty()) {
+            // A source can itself be clipped. Wait for the last source across the
+            // entire coverage chain, falling back to the first part for an empty chain.
+            std::optional<size_t> last_source;
+            for (const auto writer : plan.groups[group].coverageGroups) {
+                for (const auto source : mdl.masks[writer].source_part_indices) {
+                    if (!last_source || source > *last_source) last_source = source;
+                }
+            }
+            groups_after[last_source.value_or(part)].push_back(group);
+            parts.reserve(mdl.masks[group].clipped_part_indices.size());
+        }
+        parts.push_back(part);
+    }
+
+    plan.unmaskedRanges.reserve(mdl.parts.size());
+    plan.orderedRanges.reserve(mdl.parts.size());
+    const auto emit = [&](size_t index) {
+        const auto& part = mdl.parts[index];
+        const auto group = group_by_part[index];
+        const SceneMesh::DrawRange range {
+            .firstIndex = part.first_index,
+            .indexCount = part.index_count,
+        };
+        plan.orderedRanges.push_back({ .range = range, .groupIndex = group });
+        if (group < 0) plan.unmaskedRanges.push_back(range);
+    };
+    for (size_t part = 0; part < mdl.parts.size(); ++part) {
+        const auto group = group_by_part[part];
+        if (group < 0) emit(part);
+        for (const auto pending : groups_after[part]) {
+            for (const auto index : content[pending]) emit(index);
+        }
+        if (group >= 0 && (mdl.masks[group].flags & kDrawInPlace)) emit(part);
+    }
+}
+
 } // namespace
 
 void WPMdlParser::GenPuppetMesh(SceneMesh& mesh, const WPMdl& mdl) {
@@ -2452,19 +2503,7 @@ void WPMdlParser::GenPuppetMesh(SceneMesh& mesh, const WPMdl& mdl) {
             masked_draw.groups.push_back(std::move(group));
         }
 
-        masked_draw.unmaskedRanges.reserve(mdl.parts.size());
-        masked_draw.orderedRanges.reserve(mdl.parts.size());
-        for (size_t part_index = 0; part_index < mdl.parts.size(); part_index++) {
-            const auto& part = mdl.parts[part_index];
-            const SceneMesh::DrawRange range {
-                .firstIndex = part.first_index,
-                .indexCount = part.index_count,
-            };
-            const auto group_index = group_by_part[part_index];
-            masked_draw.orderedRanges.push_back(
-                { .range = range, .groupIndex = group_index });
-            if (group_index < 0) masked_draw.unmaskedRanges.push_back(range);
-        }
+        SchedulePuppetParts(mdl, group_by_part, masked_draw);
     }
     const uint32_t bone_count = mdl.puppet != nullptr
                                     ? static_cast<uint32_t>(mdl.puppet->bones.size())

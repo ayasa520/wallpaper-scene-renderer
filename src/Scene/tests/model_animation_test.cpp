@@ -1,11 +1,14 @@
 #include "WPMdlParser.hpp"
 #include "Fs/MemBinaryStream.h"
 #include "Fs/VFS.h"
+#include "Scene/SceneMesh.h"
 
 #include <array>
 #include <bit>
 #include <cstdlib>
+#include <initializer_list>
 #include <iostream>
+#include <utility>
 
 using namespace wallpaper;
 
@@ -137,9 +140,61 @@ float position(const WPMdl& model, int id, double time) {
           "clip identity lost while resolving a source range");
     return layer.genFrame(time).front().translation().x();
 }
+
+void checkMaskOrder(std::vector<WPMdl::MaskBlock> masks,
+                    std::initializer_list<std::pair<uint32_t, int32_t>> expected) {
+    WPMdl model;
+    model.vertexs.resize(3);
+    model.indices.resize(expected.size(), { 0, 1, 2 });
+    for (uint32_t i = 0; i < expected.size(); ++i) {
+        model.parts.push_back({ .first_index = 3 * i, .index_count = 3 });
+    }
+    model.masks = std::move(masks);
+    SceneMesh mesh;
+    WPMdlParser::GenPuppetMesh(mesh, model);
+    const auto& plan = mesh.MaskedDraw();
+    check(plan.orderedRanges.size() == expected.size(), "lost or duplicated a puppet part");
+    size_t index = 0, unmasked = 0;
+    for (auto [part, group] : expected) {
+        const auto& draw = plan.orderedRanges[index++];
+        check(draw.range.firstIndex == 3 * part && draw.range.indexCount == 3 &&
+                  draw.groupIndex == group,
+              "incorrect puppet mask draw order");
+        if (group < 0) {
+            check(unmasked < plan.unmaskedRanges.size() &&
+                      plan.unmaskedRanges[unmasked].firstIndex == draw.range.firstIndex,
+                  "incorrect unmasked puppet range");
+            ++unmasked;
+        }
+    }
+    check(unmasked == plan.unmaskedRanges.size(), "extra unmasked puppet ranges");
+}
+
+void testMaskOrder() {
+    // Two irises share their whites and identity. The eyelid must still cover both eyes,
+    // even when the mask records appear in the opposite order to the iris parts.
+    checkMaskOrder({ { .identity = 7, .clipped_part_indices = { 1 }, .source_part_indices = { 3, 2 } },
+                     { .identity = 7, .clipped_part_indices = { 0 }, .source_part_indices = { 2, 3 } } },
+                   { { 2, -1 }, { 3, -1 }, { 0, 1 }, { 1, 0 }, { 4, -1 } });
+    // A child must wait for its parent's source even when its own source comes first.
+    checkMaskOrder({ { .clipped_part_indices = { 1 }, .source_part_indices = { 0 } },
+                     { .clipped_part_indices = { 0 }, .source_part_indices = { 3 } } },
+                   { { 2, -1 }, { 3, -1 }, { 0, 1 }, { 1, 0 } });
+    // Nonadjacent content moves together in part order, ahead of intervening overlays.
+    checkMaskOrder({ { .clipped_part_indices = { 4, 2 }, .source_part_indices = { 0 } },
+                     { .clipped_part_indices = { 3 }, .source_part_indices = { 0 } } },
+                   { { 0, -1 }, { 2, 0 }, { 4, 0 }, { 3, 1 }, { 1, -1 } });
+    // Each group follows its own last source, even with interleaved source parts.
+    checkMaskOrder({ { .clipped_part_indices = { 0 }, .source_part_indices = { 2, 4 } },
+                     { .clipped_part_indices = { 1 }, .source_part_indices = { 3 } } },
+                   { { 2, -1 }, { 3, -1 }, { 1, 1 }, { 4, -1 }, { 0, 0 } });
+    checkMaskOrder({ { .flags = 8, .clipped_part_indices = { 0, 2 }, .source_part_indices = { 1 } } },
+                   { { 0, 0 }, { 1, -1 }, { 2, 0 } });
+}
 } // namespace
 
 int main() {
+    testMaskOrder();
     fs::VFS vfs;
     auto file = std::make_unique<ModelFile>();
     auto& input = *file;
