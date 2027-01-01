@@ -25,6 +25,7 @@ public:
     std::array<float, 3> angles { 0.0f, 0.0f, 0.0f };
     std::array<float, 2> parallaxDepth { 0.0f, 0.0f };
     std::array<float, 3> color { 1.0f, 1.0f, 1.0f };
+    std::array<float, 3> controlpoint { 2.0f, 0.0f, 0.0f };
     std::string          light;
     float                radius { 1000.0f };
     float                intensity { 1.0f };
@@ -43,6 +44,7 @@ public:
     bool                 visible { true };
     VisibleBinding       visible_binding;
     int32_t              parent { 0 };
+    std::string          attachment;
 };
 
 } // namespace wpscene

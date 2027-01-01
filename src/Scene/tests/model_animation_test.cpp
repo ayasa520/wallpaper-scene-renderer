@@ -1,6 +1,9 @@
 #include "WPMdlParser.hpp"
+#include "WPSceneParser.hpp"
+#include "WPShaderValueUpdater.hpp"
 #include "Fs/MemBinaryStream.h"
 #include "Fs/VFS.h"
+#include "Scene/Scene.h"
 #include "Scene/SceneMesh.h"
 
 #include <array>
@@ -8,6 +11,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <utility>
 
 using namespace wallpaper;
@@ -141,6 +145,43 @@ float position(const WPMdl& model, int id, double time) {
     return layer.genFrame(time).front().translation().x();
 }
 
+void testAttachedTube(const WPMdl& model) {
+    Scene scene;
+    scene.vfs = std::make_unique<fs::VFS>();
+    auto updater = std::make_unique<WPShaderValueUpdater>(&scene);
+    auto parent = std::make_shared<SceneNode>();
+    parent->ID() = 1;
+    parent->SetTranslate({ 10, 20, 30 });
+    parent->SetScale({ 2, 3, 4 });
+    scene.sceneGraph->AppendChild(parent);
+    scene.EnsureSceneObject(1).SetKind(SceneObjectKind::Model);
+    scene.SetLayerNode(1, parent.get());
+    scene.layerOrder.push_back(1);
+    WPShaderValueData data;
+    data.puppet_layer = WPPuppetLayer(model.puppet);
+    data.puppet_layer.prepared(std::array { WPPuppetLayer::AnimationLayer { .id = 10 } });
+    updater->SetNodeData(parent.get(), data);
+    scene.shaderValueUpdater = std::move(updater);
+
+    const nlohmann::json light {
+        { "id", 2 }, { "light", "ltube" }, { "parent", 1 }, { "attachment", "socket" },
+        { "origin", "1 0 0" }, { "controlpoint", "0 -2 3" }, { "scale", "1 2 1" },
+        { "angles", "0 0 0" }, { "color", "1 1 1" }, { "radius", 9 }, { "intensity", 1 }
+    };
+    check(CreateDynamicSceneLayer(scene, light, nullptr) && scene.lights.size() == 1,
+          "could not create a tube on an animated model");
+    const auto& tube = *scene.lights.front();
+    check(scene.FindSceneObject(2)->Attachment() == "socket" && tube.radius() == 9,
+          "lost the light attachment or scaled the influence radius");
+    scene.frameTime = 0.25;
+    for (float x : { 20.0f, 24.0f }) {
+        scene.shaderValueUpdater->PrepareFrame();
+        check(tube.WorldOrigin().isApprox(Eigen::Vector3f(x, 20, 30)) &&
+                  tube.WorldTubeEnd().isApprox(Eigen::Vector3f(x, 8, 42)),
+              "tube endpoints did not follow the same animated pose");
+    }
+}
+
 void checkMaskOrder(std::vector<WPMdl::MaskBlock> masks,
                     std::initializer_list<std::pair<uint32_t, int32_t>> expected) {
     WPMdl model;
@@ -231,6 +272,7 @@ int main() {
         check(position(model, 12, 0.25) == 4, "range ignored the source endpoint");
         check(position(model, 13, 0.75) == 7, "baked clip lost its own terminal key");
         check(position(model, 14, 0.75) == 7, "last-key hold read past the track");
+        if (!groups) testAttachedTube(model);
     }
 
     input.bytes.clear();

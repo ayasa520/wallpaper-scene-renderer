@@ -4003,6 +4003,7 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
         light.setType(assigned ? SceneLightType::Directional : SceneLightType::Other);
     } else if (light_obj.light == "ltube" || light_obj.light == "tube") {
         light.setType(SceneLightType::Tube);
+        light.setTubeControlPoint(Vector3f(light_obj.controlpoint.data()));
     } else {
         light.setType(SceneLightType::Other);
     }
@@ -4021,21 +4022,24 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
     context.scene->AddLayerRuntimeLight(light_obj.id, &light);
     light.setNode(node);
 
-    if (LayerUsesRoutedParent(light_obj.parent, {})) {
-        // A parented light composes the authored ancestor chain exactly like parented image and
-        // model layers; its shader-facing world transform is published per frame from the routed
-        // resolution. Physically nesting it would only apply the immediate parent's local
-        // transform because group ancestors are root-owned routed layers.
-        WPShaderValueData light_data;
+    WPShaderValueData light_data;
+    ConfigureBoneAttachment(context,
+                            light_obj.parent,
+                            light_obj.attachment,
+                            "light",
+                            light_obj.name,
+                            light_data);
+    if (LayerUsesRoutedParent(light_obj.parent, light_obj.attachment)) {
         ConfigureInheritedParentBinding(context, light_obj.parent, light_data);
         context.scene->sceneGraph->AppendChild(node);
-        context.shader_updater->SetNodeData(node.get(), light_data);
     } else {
         AttachNodeToScene(context, node, light_obj.parent, light_obj.name);
     }
     context.object_nodes[light_obj.id] = node;
     context.scene->AddLayerRuntimeNode(light_obj.id, node.get());
-    RegisterLayerSceneState(context, light_obj.id, light_obj.parent, {}, light_obj.visible);
+    context.shader_updater->SetNodeData(node.get(), light_data);
+    RegisterLayerSceneState(
+        context, light_obj.id, light_obj.parent, light_obj.attachment, light_obj.visible);
     context.scene->ApplyLayerVisibility(light_obj.id);
 }
 
@@ -4368,11 +4372,7 @@ void FillSceneObjectIdentityFor(Scene& scene, const ValueT& value) {
         if constexpr (requires { value.reflected; }) {
             object.SetReflected(value.reflected);
         }
-        if constexpr (std::is_same_v<ValueT, wpscene::WPLightObject>) {
-            scene.SetLayerParentBinding(value.id, value.parent, {});
-        } else {
-            scene.SetLayerParentBinding(value.id, value.parent, value.attachment);
-        }
+        scene.SetLayerParentBinding(value.id, value.parent, value.attachment);
         if constexpr (std::is_same_v<ValueT, wpscene::WPImageObject>) {
             object.SetKind(SceneObjectKind::Image);
             object.SetEffectCount(static_cast<int32_t>(value.effects.size()));

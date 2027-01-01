@@ -40,6 +40,8 @@ bool WPLightObject::FromJson(const nlohmann::json& json,  fs::VFS&) {
     if (json.contains("visible")) ReadVisibleBinding(json.at("visible"), &visible_binding);
     GET_JSON_NAME_VALUE_NOWARN(json, "id", id);
     GET_JSON_NAME_VALUE_NOWARN(json, "parent", parent);
+    GET_JSON_NAME_VALUE_NOWARN(json, "attachment", attachment);
+    GET_JSON_NAME_VALUE_NOWARN(json, "controlpoint", controlpoint);
     GET_JSON_NAME_VALUE_NOWARN(json, "name", name);
     GET_JSON_NAME_VALUE_NOWARN(json, "parallaxDepth", parallaxDepth);
     GET_JSON_NAME_VALUE_NOWARN(json, "castvolumetrics", castvolumetrics);

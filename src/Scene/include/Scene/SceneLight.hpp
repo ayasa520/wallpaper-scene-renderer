@@ -65,6 +65,7 @@ public:
 
     SceneLightType type() const { return m_type; }
     void           setType(SceneLightType type) { m_type = type; }
+    void           setTubeControlPoint(const Eigen::Vector3f& point) { m_tube_control_point = point; }
 
     bool castVolumetrics() const { return m_cast_volumetrics; }
     void setCastVolumetrics(bool enabled) { m_cast_volumetrics = enabled; }
@@ -204,10 +205,10 @@ public:
     }
 
     Eigen::Vector3f WorldTubeEnd() const {
-        // A tube runs from the local origin to (2, 0, 0). Keep the full
-        // basis column so layer and ancestor scale also affect its length.
-        const auto world = WorldTransform();
-        return (world.block<3, 1>(0, 3) + 2.0 * world.block<3, 1>(0, 0)).cast<float>();
+        // The second endpoint is a local position. Use the same animated basis and
+        // translation as the origin, including nonuniform scale along the segment.
+        return (WorldTransform() * m_tube_control_point.cast<double>().homogeneous())
+            .head<3>().cast<float>();
     }
 
     Eigen::Vector3f WorldForward() const {
@@ -449,6 +450,7 @@ private:
     bool                       m_hasResolvedWorld { false };
 
     SceneLightType m_type { SceneLightType::Other };
+    Eigen::Vector3f m_tube_control_point { 2.0f, 0.0f, 0.0f };
     bool           m_cast_volumetrics { false };
     float          m_density { 1.0f };
     float          m_volumetrics_exponent { 1.0f };
