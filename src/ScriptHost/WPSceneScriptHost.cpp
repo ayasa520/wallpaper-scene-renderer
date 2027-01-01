@@ -289,6 +289,14 @@ LayerValueHint CameraLayerValueType(std::string_view property_name) {
     return {};
 }
 
+LayerValueHint DirectLayerValueType(const WPSceneScriptHost::Opaque* opaque, int32_t layer_id,
+                                    std::string_view property_name) {
+    const auto hint = LayerValueType(property_name);
+    if (hint.supported || opaque == nullptr || opaque->scene == nullptr) return hint;
+    // Zoom and FOV belong only to camera layers. Use the same test for writes and JS "in".
+    return opaque->scene->FindCameraLayerState(layer_id) ? CameraLayerValueType(property_name) : hint;
+}
+
 LayerValueHint AnimationLayerValueType(std::string_view property_name) {
     if (property_name == "visible") return { WPDynamicValue::Type::Boolean, true };
     if (property_name == "rate") return { WPDynamicValue::Type::Float, true };
@@ -4732,6 +4740,10 @@ std::optional<WPDynamicValue> ReadLayerPropertyValue(const WPSceneScriptHost::Op
 
     if (property_name == "name") return WPDynamicValue(object->Name());
     if (property_name == "visible") return WPDynamicValue(object->LocalVisible());
+    if (const auto* camera = object->CameraRuntimeState()) {
+        if (property_name == "zoom") return WPDynamicValue(static_cast<float>(camera->zoom));
+        if (property_name == "fov") return WPDynamicValue(camera->fov);
+    }
     if (property_name == "pathprogress") return WPDynamicValue(object->Path().progress);
     if (const auto* property = FindPathProperty(property_name); property && object->Path().deformation)
         return WPDynamicValue(property->Value(*object->Path().deformation));
@@ -4993,6 +5005,18 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
         return true;
     }
 
+    if (property_name == "zoom" || property_name == "fov") {
+        auto* camera = object->CameraRuntimeState();
+        float scalar = 0.0f;
+        if (!camera || !value.tryGet(&scalar) || !std::isfinite(scalar)) return false;
+        if (property_name == "zoom") camera->zoom = scalar;
+        else camera->fov = scalar;
+        // Keep inactive layers current too. Selection alone decides which pose and
+        // projection are published when a script changes visibility in the same callback.
+        opaque->scene->UpdateActiveCameraLayer();
+        return true;
+    }
+
     if (auto* modulation = object->ModulationState(); modulation != nullptr &&
         (property_name == "color" || property_name == "alpha" || property_name == "brightness")) {
         // Vector/scalar setters write only their owner field and these descriptors have no update
@@ -5230,6 +5254,7 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
 
         LayerRuntimeTransform(*opaque, layer_id).SetTranslate(
             Eigen::Vector3f { vector[0], vector[1], vector[2] });
+        if (object->CameraRuntimeState()) opaque->scene->UpdateActiveCameraLayer();
         return true;
     }
     if (property_name == "angles") {
@@ -5238,6 +5263,7 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
 
         LayerRuntimeTransform(*opaque, layer_id).SetRotation(
             Eigen::Vector3f { vector[0], vector[1], vector[2] });
+        if (object->CameraRuntimeState()) opaque->scene->UpdateActiveCameraLayer();
         return true;
     }
     if (property_name == "scale") {
@@ -5261,98 +5287,6 @@ bool ApplyLayerPropertyValue(WPSceneScriptHost::Opaque* opaque, int32_t layer_id
             data->parallaxDepth = parallax;
             return true;
         }
-    }
-
-    return false;
-}
-
-const Scene::CameraLayerRuntimeState*
-FindCameraLayerState(const WPSceneScriptHost::Opaque* opaque, int32_t layer_id) {
-    if (opaque == nullptr || opaque->scene == nullptr) return nullptr;
-    return static_cast<const Scene*>(opaque->scene)->FindCameraLayerState(layer_id);
-}
-
-Scene::CameraLayerRuntimeState*
-FindCameraLayerState(WPSceneScriptHost::Opaque* opaque, int32_t layer_id) {
-    return const_cast<Scene::CameraLayerRuntimeState*>(
-        FindCameraLayerState(static_cast<const WPSceneScriptHost::Opaque*>(opaque), layer_id));
-}
-
-std::optional<WPDynamicValue>
-ReadCameraLayerPropertyValue(const WPSceneScriptHost::Opaque* opaque,
-                             const WPSceneScriptRegistration& registration) {
-    const auto* camera_layer = FindCameraLayerState(opaque, registration.object_id);
-    if (camera_layer == nullptr || opaque == nullptr || opaque->scene == nullptr) {
-        return std::nullopt;
-    }
-
-    if (registration.property_name == "visible") {
-        return WPDynamicValue(opaque->scene->GetLayerLocalVisibility(registration.object_id));
-    }
-    if (registration.property_name == "origin") return WPDynamicValue(camera_layer->origin);
-    if (registration.property_name == "angles") return WPDynamicValue(camera_layer->angles);
-    if (registration.property_name == "zoom") {
-        return WPDynamicValue(static_cast<float>(camera_layer->zoom));
-    }
-    if (registration.property_name == "fov") return WPDynamicValue(camera_layer->fov);
-
-    return std::nullopt;
-}
-
-bool ApplyCameraLayerPropertyValue(WPSceneScriptHost::Opaque*       opaque,
-                                   const WPSceneScriptRegistration& registration,
-                                   const WPDynamicValue&            value) {
-    auto* camera_layer = FindCameraLayerState(opaque, registration.object_id);
-    if (camera_layer == nullptr || opaque == nullptr || opaque->scene == nullptr) return false;
-
-    if (registration.property_name == "visible") {
-        bool visible = false;
-        if (! value.tryGet(&visible)) return false;
-        // Camera visibility is still authored as layer visibility, but changing it must also
-        // reselect the active camera immediately because Wallpaper Engine falls back to the next
-        // visible camera layer as soon as this property changes.
-        opaque->scene->SetLayerLocalVisibility(registration.object_id, visible);
-        opaque->scene->ApplyLayerVisibility(registration.object_id);
-        return true;
-    }
-
-    if (registration.property_name == "origin") {
-        std::array<float, 3> origin {};
-        if (! value.tryGet(&origin)) return false;
-        camera_layer->origin = origin;
-        if (camera_layer->node) {
-            camera_layer->node->SetTranslate(
-                opaque->scene->ResolveCameraLayerNodeTranslation(origin));
-        }
-        opaque->scene->UpdateActiveCameraLayer();
-        return true;
-    }
-
-    if (registration.property_name == "angles") {
-        std::array<float, 3> angles {};
-        if (! value.tryGet(&angles)) return false;
-        camera_layer->angles = angles;
-        if (camera_layer->node) {
-            camera_layer->node->SetRotation(Eigen::Vector3f { angles[0], angles[1], angles[2] });
-        }
-        opaque->scene->UpdateActiveCameraLayer();
-        return true;
-    }
-
-    float scalar = 0.0f;
-    if (! value.tryGet(&scalar) || !std::isfinite(scalar)) return false;
-    if (registration.property_name == "zoom") {
-        // Store the authored zoom even when the layer is inactive. UpdateActiveCameraLayer() will
-        // apply it only if this camera layer currently owns the view, matching WE's visibility
-        // driven camera selection without throwing away offscreen camera animation state.
-        camera_layer->zoom = scalar;
-        opaque->scene->UpdateActiveCameraLayer();
-        return true;
-    }
-    if (registration.property_name == "fov") {
-        camera_layer->fov = scalar;
-        opaque->scene->UpdateActiveCameraLayer();
-        return true;
     }
 
     return false;
@@ -5796,9 +5730,6 @@ std::optional<WPDynamicValue> ReadRegistrationValue(const WPSceneScriptHost::Opa
     if (registration.target_kind == WPSceneScriptTargetKind::Sound) {
         return ReadSoundPropertyValue(opaque, registration.object_id, registration.property_name);
     }
-    if (registration.target_kind == WPSceneScriptTargetKind::Camera) {
-        return ReadCameraLayerPropertyValue(opaque, registration);
-    }
     if (registration.target_kind == WPSceneScriptTargetKind::Layer) {
         if (const auto text_value = ReadTextLayerPropertyValue(
                 opaque, registration.object_id, registration.property_name);
@@ -5861,9 +5792,6 @@ bool ApplyRegistrationValue(WPSceneScriptHost::Opaque*       opaque,
     if (registration.target_kind == WPSceneScriptTargetKind::Sound) {
         return ApplySoundPropertyValue(
             opaque, registration.object_id, registration.property_name, runtime_value);
-    }
-    if (registration.target_kind == WPSceneScriptTargetKind::Camera) {
-        return ApplyCameraLayerPropertyValue(opaque, registration, runtime_value);
     }
     if (registration.target_kind == WPSceneScriptTargetKind::MaterialUniform) {
         return ApplyMaterialUniformPropertyValue(opaque, registration, runtime_value);
@@ -6050,7 +5978,7 @@ JSValue NativeSetLayerProperty(JSContext* context, JSValueConst, int argc, JSVal
                               opaque, node_id, property_name, runtime_value));
     }
 
-    auto hint = LayerValueType(property_name);
+    auto hint = DirectLayerValueType(opaque, node_id, property_name);
     if (! hint.supported) return JS_FALSE;
     if (IsParticleSizeProperty(property_name) &&
         !opaque->scene->GetLayerRuntimeParticleSubsystems(node_id).empty()) {
@@ -6770,7 +6698,8 @@ JSValue NativeHasLayerMember(JSContext* context, JSValueConst, int argc, JSValue
     }
 
     if (member_name == "getTransformMatrix") return JS_TRUE;
-    return JS_NewBool(context, LayerValueType(member_name).supported || member_name == "name");
+    return JS_NewBool(context, DirectLayerValueType(opaque, node_id, member_name).supported ||
+                                   member_name == "name");
 }
 
 JSValue NativeGetLayerRelation(JSContext* context, JSValueConst, int argc, JSValueConst* argv) {

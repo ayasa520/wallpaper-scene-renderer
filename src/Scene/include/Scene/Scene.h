@@ -268,8 +268,6 @@ public:
         view.orthographic = cameraOrthographic;
         return view;
     }
-    Eigen::Vector3f ResolveCameraLayerNodeTranslation(
-        const std::array<float, 3>& authored_origin) const;
     void UpdateActiveCameraLayer();
 
     // User msaa.quality is remembered, but multisampling is enabled only when scene.json

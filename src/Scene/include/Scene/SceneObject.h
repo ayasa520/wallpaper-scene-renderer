@@ -67,16 +67,11 @@ struct SceneLayerModulationState {
     float               brightness { 1.0f };
 };
 
-// Wallpaper Engine camera layers are represented in scene.json as transform-only objects with
-// camera-specific properties. Keep the authored values beside the render node so scripts and
-// keyframe animations can round-trip the WE-facing origin/zoom values while Hanabi stores the
-// attached SceneCamera node in renderer coordinates. Like the image runtime state, the record
-// lives on the owning SceneObject; the scene-wide camera-layer precedence order stays on Scene.
+// Camera scripts, animation and transform queries share the layer's live transform.
+// Only the projection settings and camera selection need additional state.
 struct SceneCameraLayerRuntimeState {
     std::string                camera_name { "global" };
     std::shared_ptr<SceneNode> node;
-    std::array<float, 3>       origin { 0.0f, 0.0f, 0.0f };
-    std::array<float, 3>       angles { 0.0f, 0.0f, 0.0f };
     double                     zoom { 1.0 };
     float                      fov { 50.0f };
 };

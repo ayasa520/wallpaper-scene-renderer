@@ -4040,17 +4040,10 @@ void ParseLightObj(ParseContext& context, wpscene::WPLightObject& light_obj) {
 }
 
 void ParseEmptyObj(ParseContext& context, WPEmptyObject& empty_obj) {
-    // 2D camera layers are authored around the centered canvas view, so their node gains the
-    // canvas half-size. Perspective scenes keep the authored origin verbatim: the camera layer's
-    // world translation is the eye position of the scene view.
-    const auto node_origin =
-        empty_obj.is_camera_layer && context.scene->cameraOrthographic
-            ? context.scene->ResolveCameraLayerNodeTranslation(empty_obj.origin)
-            : Vector3f(empty_obj.origin.data());
-    auto node  = std::make_shared<SceneNode>(node_origin,
-                                             Vector3f(empty_obj.scale.data()),
-                                             Vector3f(empty_obj.angles.data()),
-                                             empty_obj.name);
+    auto node = std::make_shared<SceneNode>(Vector3f(empty_obj.origin.data()),
+                                            Vector3f(empty_obj.scale.data()),
+                                            Vector3f(empty_obj.angles.data()),
+                                            empty_obj.name);
     node->ID() = empty_obj.id;
 
     WPShaderValueData svData;
@@ -4086,8 +4079,6 @@ void ParseEmptyObj(ParseContext& context, WPEmptyObject& empty_obj) {
                 ? "global"
                 : empty_obj.camera_name;
         camera_layer.node                    = node;
-        camera_layer.origin                  = empty_obj.origin;
-        camera_layer.angles                  = empty_obj.angles;
         camera_layer.zoom                    = empty_obj.zoom;
         camera_layer.fov                     = empty_obj.fov;
         const bool first_camera_registration =

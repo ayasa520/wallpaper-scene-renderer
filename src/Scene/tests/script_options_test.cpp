@@ -2,6 +2,7 @@
 #include "Scene/SceneLight.hpp"
 #include "Scene/SceneNode.h"
 #include "WPSceneScriptHost.hpp"
+#include "WPShaderValueUpdater.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -16,9 +17,109 @@ void check(bool ok, const char* message) {
     std::cerr << message << '\n';
     std::abort();
 }
+
+void test_camera_properties(bool orthographic) {
+    Scene scene;
+    scene.ortho[0] = 1920;
+    scene.ortho[1] = 1081;
+    scene.cameraOrthographic = orthographic;
+    scene.shaderValueUpdater = std::make_unique<WPShaderValueUpdater>(&scene);
+    scene.cameras["global"] = std::make_shared<SceneCamera>(1920, 1081, -2000.0f, 2000.0f);
+    scene.modelPerspectiveCameraName = "perspective";
+    scene.cameras["perspective"] = std::make_shared<SceneCamera>(1.6f, 0.1f, 100.0f, 50.0f);
+    const Eigen::Vector3d center = orthographic ? Eigen::Vector3d(960, 540.5, 0)
+                                               : Eigen::Vector3d::Zero();
+
+    auto node = std::make_shared<SceneNode>();
+    node->ID() = 3;
+    scene.SetLayerNode(3, node.get());
+    scene.EnsureSceneObject(3).SetKind(SceneObjectKind::Camera);
+    scene.SetCameraLayerState(3, { .node = node });
+    scene.cameraLayerOrder.push_back(3);
+    scene.UpdateActiveCameraLayer();
+
+    WPSceneScriptRegistration script;
+    script.target_kind = WPSceneScriptTargetKind::Camera;
+    script.object_id = 3;
+    script.property_name = "origin";
+    script.value_type = WPDynamicValue::Type::Float3;
+    check(ParseUserSetting(nlohmann::json { { "value", "0 0 0" } }, script.setting,
+                           script.value_type),
+          "camera origin parsing failed");
+    script.setting.script = R"(
+        let base;
+        export function init(value) { base = value; }
+        export function applyUserProperties() {
+            const dx = engine.userProperties.offset;
+            thisLayer.origin = new Vec3(base.x + dx, base.y - dx, base.z);
+        }
+        export function update(value) {
+            const pos = thisLayer.getTransformMatrix().translation();
+            if (value.x !== thisObject.origin.x || value.y !== thisLayer.origin.y ||
+                value.x !== pos.x || value.y !== pos.y ||
+                !('zoom' in thisLayer) || !('fov' in thisObject)) return new Vec3(-100);
+            thisLayer.zoom = 2;
+            thisObject.fov = 65;
+            if (thisObject.zoom !== 2 || thisLayer.fov !== 65) return new Vec3(-100);
+            return new Vec3(value.x + 1, value.y, 4);
+        }
+    )";
+    auto& properties = scene.userProperties;
+    properties["offset"].value = MakeUserPropertyNumber(0);
+    WPSceneScriptHost host(&scene, 800, 500);
+    check(host.RegisterPropertyScript(script), "camera script registration failed");
+    host.Initialize();
+    check(scene.activeCamera->GetPosition() == center, "zero camera offset moved the eye");
+    check(scene.activeCamera->GetViewMatrix().block<3, 1>(0, 3) == -center,
+          "zero offset did not center the view");
+    properties["offset"].value = MakeUserPropertyNumber(0.1f);
+    host.ApplyUserProperties(properties, false);
+    const Eigen::Vector3f offset(0.1f, -0.1f, 0.0f);
+    const Eigen::Vector3f centered_eye = center.cast<float>() + offset;
+    check(node->Translate() == offset && scene.activeCamera->GetPosition() == centered_eye.cast<double>(),
+          "fractional offsets must survive on the layer while the eye uses scene precision");
+    properties["offset"].value = MakeUserPropertyNumber(12.5f);
+    host.ApplyUserProperties(properties, false);
+    check(scene.activeCamera->GetPosition() == center + Eigen::Vector3d(12.5, -12.5, 0),
+          "direct camera write used the wrong coordinate space");
+    host.FrameBegin(1.0 / 60.0);
+    const Eigen::Vector3d eye = center + Eigen::Vector3d(13.5, -12.5, 4);
+    check(scene.activeCamera->GetPosition() == eye &&
+              scene.activeCamera->GetViewMatrix().block<3, 1>(0, 3) == -eye,
+          "camera script and property callback disagreed on the live origin");
+    check(orthographic ? scene.activeCamera->Width() == 960 : scene.activeCamera->Fov() == 65,
+          "direct camera properties did not update the selected projection");
+
+    if (orthographic) {
+        scene.defaultGlobalCameraNode = std::make_shared<SceneNode>();
+        scene.defaultGlobalCameraNode->SetTranslate(center.cast<float>());
+        scene.SetLayerLocalVisibility(3, false);
+        scene.ApplyLayerVisibility(3);
+        check(scene.activeCamera->GetPosition() == center && scene.activeCamera->Width() == 1920,
+              "the default camera retained the hidden layer's anchor or zoom");
+        scene.SetLayerLocalVisibility(3, true);
+        scene.ApplyLayerVisibility(3);
+        check(scene.activeCamera->GetPosition() == eye && scene.activeCamera->Width() == 960,
+              "the selected camera lost its offset or zoom");
+
+        // A tilted view distinguishes centering the destination from moving the layer
+        // before the look-at rotation. The lighting eye still uses canvas coordinates.
+        node->SetRotation(Eigen::Vector3f(0.0f, 0.25f, 0.0f));
+        scene.UpdateActiveCameraLayer();
+        const Eigen::Vector4d layer_eye = (eye - center).homogeneous();
+        check((scene.activeCamera->GetViewMatrix() * layer_eye).head<3>().isApprox(-center),
+              "camera rotation moved the canvas anchor");
+        Eigen::Vector3f frame_eye = eye.cast<float>();
+        frame_eye.z() = 2000.0f;
+        check(scene.FrameEyePosition() == frame_eye, "camera rotation moved the lighting eye");
+    }
+}
 } // namespace
 
 int main() {
+    test_camera_properties(true);
+    test_camera_properties(false);
+
     Scene scene;
     SceneNode node;
     node.ID() = 1;
@@ -59,7 +160,8 @@ int main() {
         const p = scriptProperties;
         let started, valid;
         export function init() {
-            started = p.speed === 1 && p.label === '1  2 3' && p.choice === '01'
+            started = !('zoom' in thisLayer) && !('fov' in thisLayer)
+                && p.speed === 1 && p.label === '1  2 3' && p.choice === '01'
                 && p.tint instanceof Vec3 && p.tint.y === 0.25;
         }
         export function applyUserProperties(changed) {
