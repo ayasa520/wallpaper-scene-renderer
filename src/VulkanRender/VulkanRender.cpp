@@ -2,9 +2,9 @@
 #include <typeinfo>
 
 #include "Utils/Logging.h"
+#include "Utils/Platform.hpp"
 #include "RenderGraph/RenderGraph.hpp"
 #include "Scene/Scene.h"
-#include "Scene/SceneMesh.h"
 #include "Scene/SceneResidency.h"
 #include "SpecTexs.hpp"
 #include "Interface/IImageParser.h"
@@ -41,7 +41,6 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -93,31 +92,11 @@ void DestroyPassOnce(VulkanPass* pass, const Device& device, RenderingResources&
     pass->destory(device, resources);
 }
 
-void WalkSceneMeshes(wallpaper::SceneNode* node,
-                     const std::function<void(wallpaper::SceneMesh&)>& fn) {
-    if (node == nullptr) return;
-    if (auto* mesh = node->Mesh(); mesh != nullptr) fn(*mesh);
-    for (auto& child : node->GetChildren()) {
-        WalkSceneMeshes(child.get(), fn);
-    }
-}
-
 void RetireFrameUploads(Device& device, RenderingResources& rr) {
     device.tex_cache().RetireCompletedUploads();
     rr.immutable_meshes.retireStaging();
     rr.immutable_meshes.retireUnused();
     device.RetireUploadPool();
-}
-
-void ReleaseUploadedFileMeshCpu(wallpaper::Scene& scene) {
-    const auto release = [&](wallpaper::SceneMesh& mesh) {
-        if (mesh.FileImmutable() && mesh.HasCpuPayload()) mesh.ReleaseCpuPayload();
-    };
-    WalkSceneMeshes(scene.sceneGraph.get(), release);
-    for (auto& [_, object] : scene.sceneObjects) {
-        if (object == nullptr) continue;
-        for (auto* node : object->RuntimeNodes()) WalkSceneMeshes(node, release);
-    }
 }
 
 const char* ExternalMemoryPreferenceName(wallpaper::ExternalFrameMemoryPreference preference) {
@@ -809,7 +788,6 @@ void VulkanRender::Impl::drawFrameSwapchain() {
     if (!checkVkResult(rr.fence_frame.Wait(vk_wait_time), "wait swapchain frame fence"))
         return;
     RetireFrameUploads(*m_device, rr);
-    if (rr.scene != nullptr) ReleaseUploadedFileMeshCpu(*rr.scene);
     if (!checkVkResult(rr.fence_frame.Reset(), "reset swapchain frame fence"))
         return;
 }
@@ -990,13 +968,6 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
     finishSubmission();
     if (trace_frame) LOG_INFO("OffscreenFirstFrameTrace: stage=submit-complete");
     m_gpu_profiler.submitted();
-
-    /*
-     * The immutable-mesh CPU payloads were memcpy'd into staging buffers at
-     * create() time, so dropping them only needs the recording above to have
-     * happened, not the fence.
-     */
-    ReleaseUploadedFileMeshCpu(scene);
 
     if (pipelined) {
         /*
@@ -1638,7 +1609,7 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
         std::string key;
     };
     std::vector<ImageReadAhead> reads;
-    const auto cores = std::thread::hardware_concurrency();
+    const auto cores = wallpaper::platform::AvailableCpuCount();
     const size_t limit = cores > 1 ? std::min(cores - 1, 3u) : 0;
     if (!scene.first_frame_ok && limit) {
         std::unordered_set<std::string> seen;

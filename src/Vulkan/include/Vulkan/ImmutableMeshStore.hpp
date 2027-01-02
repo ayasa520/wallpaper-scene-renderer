@@ -58,7 +58,7 @@ struct ImmutableMeshGpu {
 // Weak keys retain that identity until retirement without extending the payload lifetime.
 class ImmutableMeshStore : NoCopy, NoMove {
 public:
-    std::shared_ptr<ImmutableMeshGpu> getOrCreate(const Device&, const SceneMesh&);
+    std::shared_ptr<ImmutableMeshGpu> getOrCreate(const Device&, SceneMesh&);
     void                              recordUploads(vvk::CommandBuffer&);
     void                              retireStaging();
     // The caller must complete all submitted mesh uses before releasing dead entries.

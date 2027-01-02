@@ -18,7 +18,11 @@ struct VideoPayload {
 // include inactive sampler slots and uncommitted user selections. A prefetch
 // can also decline a file outside its memory budget. The actual consumer
 // retries any such miss through the ordinary required read.
-enum class ImageRead { Required, Probe, Prefetch };
+enum class ImageRead { Required, RequiredInline, Probe, Prefetch };
+constexpr bool IsRequiredRead(ImageRead mode) {
+    return mode == ImageRead::Required || mode == ImageRead::RequiredInline;
+}
+inline constexpr size_t kImagePrefetchBytes = 96 * 1024 * 1024;
 
 class IImageParser {
 public:

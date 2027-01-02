@@ -89,7 +89,8 @@ SceneTexture MakeSceneTexture(const std::string& name, const ImageHeader& header
     texture.canPrefetch = header.type == ImageType::PNG && header.count == 1 &&
                           header.depth == 1 && !header.isSprite && !header.isVideoTexture &&
                           header.mapWidth > 0 && header.mapHeight > 0 &&
-                          pixels >= 2 * 1024 * 1024 && pixels <= 24 * 1024 * 1024;
+                          pixels >= 2 * 1024 * 1024 &&
+                          static_cast<uint64_t>(pixels) <= kImagePrefetchBytes / 4;
     texture.width     = header.width;
     texture.height    = header.height;
     texture.mapWidth  = header.mapWidth;
@@ -560,6 +561,7 @@ std::shared_ptr<Image> Scene::GetParsedImageIfReady(const std::string& texture_k
 std::shared_ptr<Image> Scene::ParseImageBlockingCached(const std::string& texture_key) {
     if (texture_key.empty() || imageParser == nullptr) return {};
 
+    auto mode = ImageRead::Required;
     {
         std::lock_guard lock(m_parsed_image_mutex);
         if (const auto cached_it = m_parsed_image_cache.find(texture_key);
@@ -581,10 +583,13 @@ std::shared_ptr<Image> Scene::ParseImageBlockingCached(const std::string& textur
                                                     "SceneImageAsyncParseFailed");
             }
         }
+        // A large on-demand mip chain may also split work. Do not add its
+        // second decoder or mip tail on top of outstanding read-ahead jobs.
+        if (!m_pending_parsed_images.empty()) mode = ImageRead::RequiredInline;
     }
 
     const auto started_at = std::chrono::steady_clock::now();
-    auto       image      = imageParser->Parse(texture_key);
+    auto       image      = imageParser->Parse(texture_key, mode);
 
     std::lock_guard lock(m_parsed_image_mutex);
     return CacheParsedImageResultLocked(texture_key,

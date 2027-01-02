@@ -190,9 +190,18 @@ bool Device::CreateUploadBuffer(std::size_t size, VmaBufferParameters& buffer) c
     // VMA can keep an empty block for reuse, so mixing these with long-lived
     // mappings would pin a large host allocation for the rest of the scene.
     const auto allocator = vma_allocator();
+    // A growing pool can map an entire large heap block to fit just one
+    // remaining texture. Pack small uploads in fixed-size blocks and size
+    // larger mappings to their contents. The default allocator remains the
+    // fallback when a separate mapping would hit the device allocation limit.
+    constexpr VkDeviceSize block_size = 16 * 1024 * 1024;
+    if (size > block_size / 2)
+        return CreateStagingBuffer(allocator, size, buffer,
+                                   VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT);
     if (!m_upload_pool) {
         const auto ci = StagingBufferInfo(size);
         VmaPoolCreateInfo info {};
+        info.blockSize = block_size;
         VmaPool pool {};
         if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &ci, &kStagingAllocation,
                                                 &info.memoryTypeIndex) == VK_SUCCESS &&

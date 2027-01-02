@@ -99,7 +99,9 @@ VkBuffer ImmutableGpuBuffer::handle() const {
     return m_gpu.handle ? *m_gpu.handle : VK_NULL_HANDLE;
 }
 
-void ImmutableGpuBuffer::retireStaging() { m_stage = {}; }
+void ImmutableGpuBuffer::retireStaging() {
+    if (m_copy_recorded) m_stage = {};
+}
 
 void ImmutableGpuBuffer::abandon() noexcept {
     m_gpu.handle.abandon();
@@ -109,7 +111,7 @@ void ImmutableGpuBuffer::abandon() noexcept {
 }
 
 std::shared_ptr<ImmutableMeshGpu> ImmutableMeshStore::getOrCreate(const Device& device,
-                                                                  const SceneMesh& mesh) {
+                                                                  SceneMesh& mesh) {
     if (mesh.VertexCount() == 0) return nullptr;
     const auto owner = mesh.GpuStorageOwner();
 
@@ -133,7 +135,8 @@ std::shared_ptr<ImmutableMeshGpu> ImmutableMeshStore::getOrCreate(const Device& 
         const auto& indice = mesh.GetIndexArray(0);
         const auto  bytes  = static_cast<size_t>(mesh.LogicalIndexCount()) *
                             static_cast<size_t>(mesh.IndexElementBytes());
-        if (bytes > 0 && indice.Data() != nullptr && bytes <= indice.DataSizeOf()) {
+        if (bytes > 0) {
+            if (!indice.Data() || bytes > indice.DataSizeOf()) return nullptr;
             if (! gpu->index.create(device,
                                     VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                                     { reinterpret_cast<const uint8_t*>(indice.Data()), bytes })) {
@@ -145,6 +148,10 @@ std::shared_ptr<ImmutableMeshGpu> ImmutableMeshStore::getOrCreate(const Device& 
     }
 
     m_meshes.emplace(owner, gpu);
+    // Every source byte is now owned by staging until its upload completes.
+    // Release only the payload that actually entered the store. Hidden meshes
+    // without a GPU entry still need their bytes when first made visible.
+    if (mesh.FileImmutable()) mesh.ReleaseCpuPayload();
     return gpu;
 }
 

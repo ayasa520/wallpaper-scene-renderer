@@ -149,6 +149,19 @@ void check_prefetch() {
           "a prefetched texture changed pixels or was decoded twice");
     scene.DropParsedImageCache("container");
 
+    // A complete pixel stream without the terminal chunk is still a
+    // truncated container. Prefetch must leave failure reporting to the
+    // required read and must not publish the decoded rows.
+    const auto complete = source.png;
+    source.png.resize(source.png.size() - 12);
+    scene.PrefetchImage("container");
+    check(!scene.ParseImageBlockingCached("container") &&
+              vfs.FinishTrackingReads() == "invalid file: /assets/materials/container.tex",
+          "prefetch accepted a truncated PNG");
+    scene.DropParsedImageCache("container");
+    source.png = complete;
+    vfs.TrackRequiredReads("/assets");
+
     // Large declared dimensions exercise the on-demand path without a
     // large fixture. The two embedded images still own their actual sizes.
     source.tail = source.png;

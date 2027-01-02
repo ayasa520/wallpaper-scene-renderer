@@ -13,6 +13,7 @@
 
 #include "SpriteAnimation.hpp"
 #include "Utils/Algorism.h"
+#include "Utils/Platform.hpp"
 #include "Utils/Sha.hpp"
 #include "Fs/VFS.h"
 #include "Utils/BitFlags.hpp"
@@ -26,7 +27,6 @@
 #include <memory>
 #include <mutex>
 #include <span>
-#include <thread>
 using namespace wallpaper;
 
 enum class WPTexFlagEnum : uint32_t
@@ -71,8 +71,6 @@ ImageDataPtr AllocatePayload(size_t bytes) {
 // chain. Decode rows straight into the final pixels so a large PNG never
 // needs an additional full-size unfiltered image. Use raw channel values
 // throughout, including textures whose channels are masks or shader data.
-constexpr size_t kPrefetchBytes = 96 * 1024 * 1024;
-
 bool DecodePrefetchedPng(std::span<const uint8_t> bytes, size_t available,
                          int& width, int& height, ImageDataPtr& data) {
     if (bytes.size() < 8 || png_sig_cmp(bytes.data(), 0, 8)) return false;
@@ -84,7 +82,10 @@ bool DecodePrefetchedPng(std::span<const uint8_t> bytes, size_t available,
     auto* png = reader.png;
     auto* info = reader.info;
     if (!info) return false;
-    if (setjmp(png_jmpbuf(png))) return false;
+    if (setjmp(png_jmpbuf(png))) {
+        data.reset();
+        return false;
+    }
     png_set_read_fn(png, &bytes, [](png_structp stream, png_bytep dst, size_t count) {
         auto& input = *static_cast<std::span<const uint8_t>*>(png_get_io_ptr(stream));
         if (count > input.size()) png_error(stream, "truncated PNG");
@@ -109,6 +110,7 @@ bool DecodePrefetchedPng(std::span<const uint8_t> bytes, size_t available,
     if (stride != size_t(w) * 4) return false;
     data = AllocatePayload(stride * h);
     for (size_t y = 0; y < h; ++y) png_read_row(png, data.get() + y * stride, nullptr);
+    png_read_end(png, nullptr);
     width = static_cast<int>(w);
     height = static_cast<int>(h);
     return true;
@@ -609,17 +611,17 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
     std::shared_ptr<Image> img_ptr = std::make_shared<Image>();
     auto&                  img     = *img_ptr;
     img.key                        = name;
-    auto pfile = mode == ImageRead::Required ? m_vfs->Open(path) : m_vfs->TryOpen(path);
+    auto pfile = IsRequiredRead(mode) ? m_vfs->Open(path) : m_vfs->TryOpen(path);
     if (! pfile) return nullptr;
     auto& file = *pfile;
     const auto invalid = [&]() -> std::shared_ptr<Image> {
-        if (mode == ImageRead::Required) m_vfs->ReportInvalidFile(path);
+        if (IsRequiredRead(mode)) m_vfs->ReportInvalidFile(path);
         return {};
     };
     const auto end = file.Size();
     if (!LoadHeader(file, img.header, end)) return invalid();
     const bool prefetch = mode == ImageRead::Prefetch;
-    size_t remaining = kPrefetchBytes;
+    size_t remaining = kImagePrefetchBytes;
     if (prefetch && (img.header.type != ImageType::PNG || img.header.count != 1 ||
                      img.header.depth != 1 || img.header.isSprite))
         return {};
@@ -716,8 +718,8 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
             if (mode == ImageRead::Required && !i_mipmap && levels > 1 &&
                 img.header.type == ImageType::PNG && img.header.count == 1 &&
                 img.header.depth == 1 && !img.header.isSprite &&
-                uint64_t(mipmap.width) * mipmap.height > kPrefetchBytes / 4 &&
-                std::thread::hardware_concurrency() > 1) {
+                uint64_t(mipmap.width) * mipmap.height > kImagePrefetchBytes / 4 &&
+                platform::AvailableCpuCount() > 1) {
                 base_level = std::async(std::launch::async | std::launch::deferred,
                     [bytes = std::move(payload), src_size] {
                         ImageData base;
@@ -769,13 +771,13 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
 
 ImageHeader WPTexImageParser::ParseHeader(const std::string& name, ImageRead mode) {
     std::string path  = "/assets/materials/" + name + ".tex";
-    auto pfile = mode == ImageRead::Required ? m_vfs->Open(path) : m_vfs->TryOpen(path);
+    auto pfile = IsRequiredRead(mode) ? m_vfs->Open(path) : m_vfs->TryOpen(path);
     if (! pfile) return {};
     auto& file = *pfile;
 
     const auto read = [&] {
         auto header = ParseHeaderUncached(pfile);
-        if (!header.count && mode == ImageRead::Required) m_vfs->ReportInvalidFile(path);
+        if (!header.count && IsRequiredRead(mode)) m_vfs->ReportInvalidFile(path);
         return header;
     };
     const auto file_size = static_cast<uint64_t>(file.Usize());

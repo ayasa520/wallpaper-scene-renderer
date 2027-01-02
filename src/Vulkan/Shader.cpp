@@ -4,6 +4,7 @@
 #include "Spv.hpp"
 #include "TextureCache.hpp"
 #include "Utils/Logging.h"
+#include "Utils/Platform.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -12,7 +13,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 #include "Core/StringHelper.hpp"
 #include "Utils/Sha.hpp"
@@ -541,7 +541,7 @@ static bool CompileShaderUnitsWithDxc(std::span<const ShaderCompUnit> compUnits,
         return CompileShaderUnitWithDxc(compUnits[i], opt, spvs[i]);
     };
     std::array<std::future<bool>, 2> workers;
-    const auto cores = std::thread::hardware_concurrency();
+    const auto cores = platform::AvailableCpuCount();
     size_t launched = 0;
     // Keep one stage on the caller. A single core, an unknown CPU count or
     // resource pressure falls back to serial work for the remaining stages.
