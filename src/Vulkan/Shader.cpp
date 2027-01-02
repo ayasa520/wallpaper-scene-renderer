@@ -5,11 +5,14 @@
 #include "TextureCache.hpp"
 #include "Utils/Logging.h"
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include "Core/StringHelper.hpp"
 #include "Utils/Sha.hpp"
@@ -530,13 +533,32 @@ static bool CompileShaderUnitsWithDxc(std::span<const ShaderCompUnit> compUnits,
                                       std::vector<Uni_ShaderSpv>& spvs) {
 #if defined(HANABI_HAS_DXC)
     spvs.clear();
-    spvs.reserve(compUnits.size());
-    for (const auto& unit : compUnits) {
-        Uni_ShaderSpv spv;
-        if (! CompileShaderUnitWithDxc(unit, opt, spv)) return false;
-        spvs.emplace_back(std::move(spv));
+    spvs.resize(compUnits.size());
+    // The stage interfaces and bindings are already fixed. Each invocation
+    // owns its DXC objects and writes to a distinct slot, so completion order
+    // cannot change stage order during reflection or cache serialization.
+    const auto compile = [&](size_t i) {
+        return CompileShaderUnitWithDxc(compUnits[i], opt, spvs[i]);
+    };
+    std::array<std::future<bool>, 2> workers;
+    const auto cores = std::thread::hardware_concurrency();
+    size_t launched = 0;
+    // Keep one stage on the caller. A single core, an unknown CPU count or
+    // resource pressure falls back to serial work for the remaining stages.
+    while (launched + 1 < compUnits.size() && launched + 1 < cores &&
+           launched < workers.size()) {
+        try {
+            workers[launched] = std::async(std::launch::async, compile, launched);
+            ++launched;
+        } catch (const std::system_error&) {
+            break;
+        }
     }
-    return true;
+    bool success = true;
+    for (size_t i = launched; i < compUnits.size() && success; ++i) success = compile(i);
+    for (size_t i = 0; i < launched; ++i) success = workers[i].get() && success;
+    if (!success) spvs.clear();
+    return success;
 #else
     (void)compUnits;
     (void)opt;
