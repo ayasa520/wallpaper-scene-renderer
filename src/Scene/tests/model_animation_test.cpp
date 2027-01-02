@@ -1,5 +1,6 @@
 #include "WPMdlParser.hpp"
 #include "WPSceneParser.hpp"
+#include "SceneParser/WPSceneParserShared.hpp"
 #include "WPShaderValueUpdater.hpp"
 #include "Fs/MemBinaryStream.h"
 #include "Fs/VFS.h"
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <utility>
 
@@ -26,8 +28,18 @@ void check(bool ok, const char* message) {
 
 struct ModelFile : fs::Fs {
     std::vector<uint8_t> bytes;
-    bool Contains(std::string_view path) const override { return path == "/test.mdl"; }
-    std::shared_ptr<fs::IBinaryStream> Open(std::string_view) override {
+    std::map<std::string, std::string, std::less<>> assets;
+    size_t reads { 0 };
+    bool Contains(std::string_view path) const override {
+        return path == "/test.mdl" || assets.contains(path);
+    }
+    std::shared_ptr<fs::IBinaryStream> Open(std::string_view path) override {
+        if (const auto it = assets.find(path); it != assets.end()) {
+            const auto& data = it->second;
+            return std::make_shared<fs::MemBinaryStream>(std::vector<uint8_t>(data.begin(), data.end()));
+        }
+        if (path != "/test.mdl") return {};
+        ++reads;
         return std::make_shared<fs::MemBinaryStream>(std::vector<uint8_t>(bytes));
     }
     std::shared_ptr<fs::IBinaryStreamW> OpenW(std::string_view) override { return {}; }
@@ -143,6 +155,47 @@ float position(const WPMdl& model, int id, double time) {
     check(layer.AnimationDefinition(0) && layer.AnimationDefinition(0)->id == id,
           "clip identity lost while resolving a source range");
     return layer.genFrame(time).front().translation().x();
+}
+
+void testFileInstances(fs::VFS& vfs, ModelFile& file) {
+    file.assets["/test.json"] = R"({"skins":[{},{"material":"other"}]})";
+    file.assets["/material.json"] = R"({"passes":[{"shader":"first"}]})";
+    file.assets["/other.json"] = R"({"passes":[{"shader":"second"}]})";
+    for (std::string name : { "first", "second" }) {
+        file.assets["/shaders/" + name + ".vert"] =
+            "attribute vec3 a_Position;\nvoid main() { gl_Position = vec4(a_Position, 1.0); }";
+        file.assets["/shaders/" + name + ".frag"] = "void main() { gl_FragColor = CAST4(1.0); }";
+    }
+    ParseContext context {};
+    context.vfs = &vfs;
+    context.scene = std::make_shared<Scene>();
+    WPShaderValueUpdater updater(context.scene.get());
+    context.shader_updater = &updater;
+    const auto before = file.reads;
+    const auto load = [&](int id, int skin, bool animate) {
+        WPModelObject object;
+        object.id = id;
+        object.model = "test.mdl";
+        object.skin = skin;
+        if (animate) object.animation_layers.push_back({ .id = 10 });
+        ParseModelObj(context, object);
+        const auto& children = context.object_nodes.at(id)->GetChildren();
+        check(children.size() == 1, "missing file model chunk");
+        return children.front()->Mesh();
+    };
+    const auto* first = load(1, 0, false);
+    const auto* second = load(2, 1, false);
+    check(first != second && first->GpuStorageOwner().lock() == second->GpuStorageOwner().lock(),
+          "file models must share the geometry behind independent draw wrappers");
+    check(first->Material() != second->Material() &&
+          first->Material()->name != second->Material()->name, "model instance lost its own skin");
+    const auto* animated = load(3, 0, true);
+    const auto* other = load(4, 0, true);
+    check(file.reads == before + 2 && animated->GpuStorageOwner().lock() ==
+              other->GpuStorageOwner().lock(), "unexpected file model read or upload identity");
+    check(!context.object_puppets.contains(1) &&
+              context.object_puppets.at(3) != context.object_puppets.at(4),
+          "bone output leaked between models");
 }
 
 void testAttachedTube(const WPMdl& model) {
@@ -272,7 +325,10 @@ int main() {
         check(position(model, 12, 0.25) == 4, "range ignored the source endpoint");
         check(position(model, 13, 0.75) == 7, "baked clip lost its own terminal key");
         check(position(model, 14, 0.75) == 7, "last-key hold read past the track");
-        if (!groups) testAttachedTube(model);
+        if (!groups) {
+            testAttachedTube(model);
+            testFileInstances(vfs, input);
+        }
     }
 
     input.bytes.clear();

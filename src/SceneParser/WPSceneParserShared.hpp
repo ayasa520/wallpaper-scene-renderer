@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,6 +45,8 @@ struct ImageDestinationPolicy {
     bool clamp_uvs;
 };
 
+struct ParsedFileModel;
+
 struct ParseContext {
     std::shared_ptr<wallpaper::Scene> scene;
     wallpaper::WPShaderValueUpdater*  shader_updater;
@@ -60,6 +63,9 @@ struct ParseContext {
     std::unordered_set<int32_t>                                        dependent_parent_ids;
     std::unordered_map<int32_t, std::shared_ptr<wallpaper::SceneNode>> object_nodes;
     std::unordered_map<int32_t, const wallpaper::WPPuppet*>            object_puppets;
+    // A file can be used with and without skeletal data in the same scene.
+    // Keep lookup local to this parse and its mounted asset sources.
+    std::map<std::pair<std::string, bool>, std::shared_ptr<const ParsedFileModel>> file_models;
     // A forward source reference has no texture extent while its reader is materialized.
     // The image owner retains its geometry and resolves both draw routes when the target exists.
     struct PendingImageSourceMapping {

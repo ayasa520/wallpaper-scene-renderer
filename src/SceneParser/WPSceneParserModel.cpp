@@ -33,6 +33,12 @@
 using namespace wallpaper;
 using namespace Eigen;
 
+struct ParsedFileModel {
+    WPMdl model;
+    std::vector<std::unique_ptr<SceneMesh>> geometry;
+    std::optional<nlohmann::json> sidecar;
+};
+
 namespace
 {
 std::string StripJsonExtension(std::string value) {
@@ -421,25 +427,27 @@ class ModelLayerMaterializer {
 public:
     ModelLayerMaterializer(ParseContext& context, const WPModelObject& model_obj,
                            const std::vector<ModelGeometryChunk>& chunks,
-                           const WPMdl* file_model,
+                           const ParsedFileModel* file_model,
                            std::shared_ptr<SceneModelData> model_data = {})
         : context_(context),
           model_obj_(model_obj),
           chunks_(chunks),
-          file_model_(file_model),
+          file_model_(file_model ? &file_model->model : nullptr),
           model_data_(std::move(model_data)),
-          sidecar_json_(file_model != nullptr
-                            ? LoadModelSidecarJson(*context.vfs, model_obj.model) : std::nullopt),
-          material_loader_(context_, model_obj_, SidecarJson()) {}
+          material_loader_(context_, model_obj_,
+                           file_model && file_model->sidecar ? &*file_model->sidecar : nullptr) {}
 
-    void Materialize() {
+    void Materialize(bool reused_file = false) {
         root_ = CreateRootNode();
         if (file_model_ != nullptr && file_model_->puppet != nullptr) {
             // One model owns one animation-layer stack even when its geometry is split across
             // several material chunks. Copies of WPPuppetLayer share the same runtime state, so
             // scripts mutate the logical root once and every chunk uploads the identical pose
             // snapshot during the frame transaction.
-            shared_puppet_pose_ = WPPuppetLayer(file_model_->puppet);
+            // WPPuppet also stores the most recent bone matrices and opacities.
+            // Only chunks of the same owner may observe those pose buffers.
+            shared_puppet_pose_ = WPPuppetLayer(reused_file
+                ? std::make_shared<WPPuppet>(*file_model_->puppet) : file_model_->puppet);
             shared_puppet_pose_.prepared(model_obj_.animation_layers);
         }
         RegisterRootNode();
@@ -484,10 +492,6 @@ private:
 
         context_.scene->ApplyLayerVisibility(model_obj_.id);
         if (model_data_) owner.SetModelDataRevision(model_data_->StructureRevision());
-    }
-
-    const nlohmann::json* SidecarJson() const {
-        return sidecar_json_.has_value() ? &*sidecar_json_ : nullptr;
     }
 
     std::shared_ptr<SceneNode> CreateRootNode() const {
@@ -553,10 +557,6 @@ private:
         // would discard the incoming view, framing and camera-layer displacement.
 
         auto mesh = chunk.geometry;
-        if (shared_puppet_pose_.hasPuppet()) {
-            mesh->SetSkinning(
-                { .boneCount = static_cast<uint32_t>(shared_puppet_pose_.Puppet()->bones.size()) });
-        }
 
         SceneMaterial       material;
         WPShaderValueData   node_data;
@@ -642,7 +642,6 @@ private:
     const std::vector<ModelGeometryChunk>& chunks_;
     const WPMdl*                  file_model_;
     std::shared_ptr<SceneModelData> model_data_;
-    std::optional<nlohmann::json> sidecar_json_;
     ModelMaterialLoader           material_loader_;
     std::shared_ptr<SceneNode>    root_;
     WPPuppetLayer                 shared_puppet_pose_;
@@ -687,33 +686,57 @@ void ParseModelObj(ParseContext& context, WPModelObject& model_obj) {
         return;
     }
 
-    WPMdl mdl;
-    if (! WPMdlParser::ParseStaticModel(model_obj.model,
-                                        *context.vfs,
-                                        mdl,
-                                        ! model_obj.animation_layers.empty())) {
-        LOG_ERROR("ModelObjectParse: static mdl parse failed layer=%d name='%s' model='%s'",
-                  model_obj.id,
-                  model_obj.name.c_str(),
-                  model_obj.model.c_str());
-        return;
+    const bool animated = !model_obj.animation_layers.empty();
+    const auto key = std::pair { model_obj.model, animated };
+    auto entry = context.file_models.find(key);
+    const bool reused = entry != context.file_models.end();
+    if (!reused) {
+        auto file = std::make_shared<ParsedFileModel>();
+        auto& mdl = file->model;
+        if (!WPMdlParser::ParseStaticModel(model_obj.model, *context.vfs, mdl, animated)) {
+            LOG_ERROR("ModelObjectParse: static mdl parse failed layer=%d name='%s' model='%s'",
+                      model_obj.id, model_obj.name.c_str(), model_obj.model.c_str());
+            return;
+        }
+        file->sidecar = LoadModelSidecarJson(*context.vfs, model_obj.model);
+        file->geometry.reserve(mdl.static_chunks.size());
+        for (auto& chunk : mdl.static_chunks) {
+            auto mesh = std::make_unique<SceneMesh>();
+            WPMdlParser::GenStaticMesh(*mesh, chunk);
+            if (mdl.puppet) {
+                mesh->SetSkinning({ .boneCount = static_cast<uint32_t>(mdl.puppet->bones.size()) });
+            }
+            file->geometry.push_back(std::move(mesh));
+            // The packed mesh owns the upload bytes. Keep the material table
+            // for per-layer skin selection without retaining a second copy.
+            chunk.vertex_blob = decltype(chunk.vertex_blob) {};
+            chunk.indices = decltype(chunk.indices) {};
+        }
+        entry = context.file_models.emplace(key, std::move(file)).first;
     }
 
+    const auto& file = *entry->second;
+    const auto& mdl = file.model;
+    LOG_INFO("ModelFileGeometry: layer=%d path='%s' chunks=%zu reused=%s",
+             model_obj.id, model_obj.model.c_str(), file.geometry.size(), reused ? "true" : "false");
     std::vector<ModelGeometryChunk> chunks;
     chunks.reserve(mdl.static_chunks.size());
     for (size_t index = 0; index < mdl.static_chunks.size(); ++index) {
         const auto& chunk = mdl.static_chunks[index];
         auto mesh = std::make_shared<SceneMesh>();
-        WPMdlParser::GenStaticMesh(*mesh, chunk);
+        mesh->ChangeMeshDataFrom(*file.geometry[index]);
         chunks.push_back({ ResolveStaticChunkMaterialPath(chunk, model_obj.skin), std::move(mesh) });
         if (mdl.puppet != nullptr && !mdl.puppet->morph_chunks.empty() &&
             !mdl.puppet->morph_chunks[index].targets.empty()) {
             auto& output = chunks.back();
             output.morph_texture = "__vivid_model_morph/" + mdl.source_path + "/" + std::to_string(index);
             output.morph_chunk_index = index;
-            auto image = BuildMorphImage(mdl.puppet->morph_chunks[index]);
-            AsSyntheticImageParser(context.scene->imageParser.get())->RegisterImage(output.morph_texture, image);
+            if (!reused) {
+                auto image = BuildMorphImage(mdl.puppet->morph_chunks[index]);
+                AsSyntheticImageParser(context.scene->imageParser.get())
+                    ->RegisterImage(output.morph_texture, image);
+            }
         }
     }
-    ModelLayerMaterializer(context, model_obj, chunks, &mdl).Materialize();
+    ModelLayerMaterializer(context, model_obj, chunks, &file).Materialize(reused);
 }

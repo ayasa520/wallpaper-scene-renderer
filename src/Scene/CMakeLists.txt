@@ -54,7 +54,7 @@ if(BUILD_TESTING)
   add_test(NAME puppet_playback COMMAND puppet_playback_test)
 
   add_executable(model_animation_test tests/model_animation_test.cpp)
-  target_link_libraries(model_animation_test PRIVATE wescene-renderer wpScene wpFs)
+  target_link_libraries(model_animation_test PRIVATE wescene-renderer wpScene wpFs wpParticle)
   add_test(NAME model_animation COMMAND model_animation_test)
 
   add_executable(motion_path_test tests/motion_path_test.cpp)
