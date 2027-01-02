@@ -21,10 +21,12 @@
 #include <stb_image.h>
 
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <thread>
 using namespace wallpaper;
 
 enum class WPTexFlagEnum : uint32_t
@@ -636,6 +638,17 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
         const auto mipmap_count = static_cast<usize>(levels);
         if (i_image == 0) img.header.mipmapCount = (i32)mipmap_count;
         mipmaps.resize(mipmap_count);
+        std::future<ImageData> base_level;
+        const auto finish_base = [&] {
+            if (!base_level.valid()) return true;
+            auto& base = mipmaps.front();
+            base = base_level.get();
+            if (!base.data) return false;
+            img_slot.width = base.width;
+            img_slot.height = base.height;
+            SetHeaderPow2(img.header, base.width, base.height);
+            return true;
+        };
         // load image
         for (usize i_mipmap = 0; i_mipmap < mipmap_count; i_mipmap++) {
             auto& mipmap  = mipmaps.at(i_mipmap);
@@ -666,9 +679,11 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
             // Raw mip levels and embedded video keep the buffer we read or
             // decompress. Only image containers need a separate pixel buffer.
             const auto stored_size = static_cast<size_t>(src_size);
-            if (prefetch && (stored_size > remaining ||
-                (LZ4_compressed && static_cast<size_t>(decompressed_size) > remaining - stored_size)))
-                return {};
+            if (stored_size > remaining ||
+                (LZ4_compressed && static_cast<size_t>(decompressed_size) > remaining - stored_size)) {
+                if (prefetch) return {};
+                if (!finish_base()) return invalid();
+            }
             auto payload = AllocatePayload(stored_size);
             if (file.Read(payload.get(), stored_size) != stored_size) return invalid();
             if (LZ4_compressed) {
@@ -695,15 +710,42 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
                 continue;
             }
 
+            // A base level larger than the read-ahead budget has to be
+            // decoded on demand. Give only that payload to a worker while
+            // the caller reads the smaller levels from the same stream.
+            if (mode == ImageRead::Required && !i_mipmap && levels > 1 &&
+                img.header.type == ImageType::PNG && img.header.count == 1 &&
+                img.header.depth == 1 && !img.header.isSprite &&
+                uint64_t(mipmap.width) * mipmap.height > kPrefetchBytes / 4 &&
+                std::thread::hardware_concurrency() > 1) {
+                base_level = std::async(std::launch::async | std::launch::deferred,
+                    [bytes = std::move(payload), src_size] {
+                        ImageData base;
+                        if (DecodeImageContainerBytes(bytes.get(), src_size, base.width,
+                                                      base.height, base.data))
+                            base.size = static_cast<isize>(base.width) * base.height * 4;
+                        return base;
+                    });
+                continue;
+            }
+
             int decoded_width, decoded_height;
-            if (prefetch) {
+            bool decoded = false;
+            if (prefetch || base_level.valid()) {
                 const auto size = static_cast<size_t>(src_size);
-                if (!DecodePrefetchedPng({ payload.get(), size }, remaining - size,
-                                         decoded_width, decoded_height, mipmap.data))
-                    return {};
-                remaining -= static_cast<size_t>(decoded_width) * decoded_height * 4;
-            } else if (!DecodeImageContainerBytes(payload.get(), src_size, decoded_width,
-                                                  decoded_height, mipmap.data))
+                decoded = DecodePrefetchedPng({ payload.get(), size }, remaining - size,
+                                              decoded_width, decoded_height, mipmap.data);
+                if (decoded) {
+                    remaining -= static_cast<size_t>(decoded_width) * decoded_height * 4;
+                } else {
+                    // An unsupported PNG or an oversized tail must not add
+                    // an unbounded second decode to the base level's peak.
+                    if (prefetch) return {};
+                    if (!finish_base()) return invalid();
+                }
+            }
+            if (!decoded && !DecodeImageContainerBytes(payload.get(), src_size, decoded_width,
+                                                        decoded_height, mipmap.data))
                 return invalid();
             if (img.header.depth > 1) {
                 if (decoded_width != mipmap.width || decoded_height != mipmap.height * mipmap.depth)
@@ -720,6 +762,7 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
                 SetHeaderPow2(img.header, mipmap.width, mipmap.height);
             }
         }
+        if (!finish_base()) return invalid();
     }
     return img_ptr;
 }

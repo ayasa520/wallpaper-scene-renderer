@@ -25,6 +25,7 @@ struct TestTextures : fs::Fs {
     bool        damaged { true };
     std::vector<uint8_t> movie;
     std::vector<uint8_t> png;
+    std::vector<uint8_t> tail;
 
     bool Contains(std::string_view path) const override {
         ++probes;
@@ -54,9 +55,18 @@ struct TestTextures : fs::Fs {
             tag("TEXB0003");
             u32(1);
             u32(static_cast<uint32_t>(ImageType::PNG));
-            for (auto value : { 1u, 2u, 1u, 0u, 0u }) u32(value);
+            u32(tail.empty() ? 1 : 2);
+            u32(tail.empty() ? 2 : 8192);
+            u32(tail.empty() ? 1 : 4096);
+            u32(0);
+            u32(0);
             u32(static_cast<uint32_t>(png.size()));
             bytes.insert(bytes.end(), png.begin(), png.end());
+            if (!tail.empty()) {
+                for (auto value : { 4096u, 2048u, 0u, 0u }) u32(value);
+                u32(static_cast<uint32_t>(tail.size()));
+                bytes.insert(bytes.end(), tail.begin(), tail.end());
+            }
             return std::make_shared<fs::MemBinaryStream>(std::move(bytes));
         } else if (path == "/materials/container.tex" && damaged) {
             tag("TEXB0003");
@@ -138,6 +148,29 @@ void check_prefetch() {
               scene.GetParsedImageIfReady("container") == image && source.opens == before + 1,
           "a prefetched texture changed pixels or was decoded twice");
     scene.DropParsedImageCache("container");
+
+    // Large declared dimensions exercise the on-demand path without a
+    // large fixture. The two embedded images still own their actual sizes.
+    source.tail = source.png;
+    const auto chain = scene.imageParser->Parse("container");
+    check(chain && chain->slots[0].width == 2 && chain->slots[0].height == 1 &&
+              chain->slots[0].mipmaps.size() == 2, "missing decoded mip chain");
+    for (const auto& level : chain->slots[0].mipmaps) {
+        check(level.width == 2 && level.height == 1 && level.size == sizeof(expected) &&
+                  !std::memcmp(level.data.get(), expected, sizeof(expected)),
+              "base and lower levels disagree on packed pixels");
+    }
+    source.tail = { 0 };
+    check(!scene.imageParser->Parse("container") &&
+              vfs.FinishTrackingReads() == "invalid file: /assets/materials/container.tex",
+          "an invalid lower level was published");
+    vfs.TrackRequiredReads("/assets");
+    std::swap(source.png, source.tail);
+    check(!scene.imageParser->Parse("container") &&
+              vfs.FinishTrackingReads() == "invalid file: /assets/materials/container.tex",
+          "a failed base decode was published");
+    source.tail.clear();
+    vfs.TrackRequiredReads("/assets");
 
     scene.PrefetchImage("util/white");
     check(scene.ParseImageBlockingCached("util/white") && vfs.FirstReadError().empty(),
