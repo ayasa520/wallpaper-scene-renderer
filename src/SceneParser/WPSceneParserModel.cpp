@@ -707,10 +707,6 @@ void ParseModelObj(ParseContext& context, WPModelObject& model_obj) {
                 mesh->SetSkinning({ .boneCount = static_cast<uint32_t>(mdl.puppet->bones.size()) });
             }
             file->geometry.push_back(std::move(mesh));
-            // The packed mesh owns the upload bytes. Keep the material table
-            // for per-layer skin selection without retaining a second copy.
-            chunk.vertex_blob = decltype(chunk.vertex_blob) {};
-            chunk.indices = decltype(chunk.indices) {};
         }
         entry = context.file_models.emplace(key, std::move(file)).first;
     }

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <span>
 #include <limits>
+#include <memory>
 
 #include "Core/NoCopyMove.hpp"
 #include "Core/Literals.hpp"
@@ -16,6 +17,7 @@ class SceneIndexArray : NoCopy {
 public:
     SceneIndexArray(usize indexCount);
     SceneIndexArray(std::span<const uint32_t> data);
+    SceneIndexArray(std::unique_ptr<uint32_t[]> packed, usize word_count);
 
     SceneIndexArray(SceneIndexArray&&) noexcept;
     ~SceneIndexArray();
@@ -56,6 +58,6 @@ private:
 
     usize m_render_size { std::numeric_limits<usize>::max() };
 
-    uint32_t m_id;
+    uint32_t m_id {};
 };
 } // namespace wallpaper

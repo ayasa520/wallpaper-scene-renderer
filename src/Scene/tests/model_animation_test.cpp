@@ -61,19 +61,25 @@ struct ModelFile : fs::Fs {
         for (int i = 0; i < 4; ++i) bytes[position + i] = (bytes.size() >> (8 * i)) & 255;
     }
 
-    void mesh(bool groups) {
+    void geometry(int width, std::initializer_list<uint32_t> indices, float x = 0.0f) {
         string("MDLV0026");
         word(0x0180000f);
         word(1);
         word(1);
         string("material.json");
-        zeros(4 + 6 * sizeof(float));
+        word(width == 4 ? 1 : 0);
+        zeros(6 * sizeof(float));
         word(0x0180000f);
         word(3 * 80);
-        zeros(3 * 80);
-        word(6);
-        for (int index : { 0, 1, 2 }) word(index, 2);
+        number(x);
+        zeros(3 * 80 - sizeof(float));
+        word(static_cast<uint32_t>(indices.size()) * width);
+        for (uint32_t index : indices) word(index, width);
         zeros(6);
+    }
+
+    void mesh(bool groups) {
+        geometry(2, { 0, 1, 2 });
         word(0);
         word(groups ? 1 : 0);
         if (groups) {
@@ -155,6 +161,46 @@ float position(const WPMdl& model, int id, double time) {
     check(layer.AnimationDefinition(0) && layer.AnimationDefinition(0)->id == id,
           "clip identity lost while resolving a source range");
     return layer.genFrame(time).front().translation().x();
+}
+
+void testPackedGeometry(fs::VFS& vfs, ModelFile& file) {
+    for (const int width : { 2, 4 }) {
+        WPMdl model;
+        const auto parse = [&] {
+            return WPMdlParser::ParseStaticModel("test.mdl", vfs, model, false);
+        };
+        for (const bool even : { false, true }) {
+            file.bytes.clear();
+            if (even) file.geometry(width, { 0, 1, 2, 2, 1, 0 }, 1.25f);
+            else file.geometry(width, { 0, 1, 2 }, 1.25f);
+            check(parse() && model.static_chunks.size() == 1, "missing packed mesh");
+            auto& chunk = model.static_chunks.front();
+            const auto* vertices = chunk.vertices.get();
+            const auto* indices = chunk.indices.get();
+            SceneMesh mesh;
+            WPMdlParser::GenStaticMesh(mesh, chunk);
+            const auto& vertex = mesh.GetVertexArray(0);
+            const auto& index = mesh.GetIndexArray(0);
+            check(vertex.Data() == vertices && vertex.VertexCount() == 3 &&
+                  vertex.Data()[0] == 1.25f && index.Data() == indices &&
+                  mesh.IndexElementBytes() == static_cast<uint32_t>(width),
+                  "mesh must take ownership of the packed data without changing the stride");
+            if (width == 2) {
+                const auto pair = std::bit_cast<std::array<uint16_t, 2>>(indices[1]);
+                check(index.DataCount() == (even ? 4u : 2u) && pair[0] == 2 &&
+                      pair[1] == (even ? 2 : 0) && (!even || indices[3] == 0),
+                      "16-bit index padding changed");
+            } else {
+                check(index.DataCount() == (even ? 6u : 3u) && indices[1] == 1 && indices[2] == 2,
+                      "32-bit indices lost their original layout");
+            }
+            file.bytes.resize(file.bytes.size() - 7);
+            check(!parse(), "truncated index data was accepted");
+        }
+        file.bytes.clear();
+        file.geometry(width, { 0, 3, 1 });
+        check(!parse(), "out-of-bounds index in the second element was accepted");
+    }
 }
 
 void testFileInstances(fs::VFS& vfs, ModelFile& file) {
@@ -293,6 +339,7 @@ int main() {
     auto file = std::make_unique<ModelFile>();
     auto& input = *file;
     check(vfs.Mount("/assets", std::move(file)), "cannot mount test model");
+    testPackedGeometry(vfs, input);
     WPMdl model;
     auto parse = [&] { return WPMdlParser::ParseStaticModel("test.mdl", vfs, model, true); };
     for (bool groups : { false, true }) {

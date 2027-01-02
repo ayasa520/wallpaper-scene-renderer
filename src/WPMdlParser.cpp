@@ -519,17 +519,42 @@ std::string ReadStaticChunkMaterialPath(fs::IBinaryStream& f,
     return prefixed_material_paths[chunk_index];
 }
 
-void UpdateStaticBounds(WPMdl::StaticChunk& chunk) {
-    const uint32_t stride = chunk.vertex_stride;
-    if (stride < 12 || chunk.vertex_blob.size() < stride) return;
+bool ReadPackedVertices(fs::IBinaryStream& f, uint32_t size, WPMdl::StaticChunk& chunk) {
+    if (!chunk.vertex_stride || chunk.vertex_stride % sizeof(float) != 0 ||
+        size % chunk.vertex_stride != 0 || !CanReadBytes(f, size)) return false;
+    chunk.vertex_count = size / chunk.vertex_stride;
+    chunk.vertices = std::make_unique_for_overwrite<float[]>(size / sizeof(float));
+    return f.Read(chunk.vertices.get(), size) == size;
+}
 
-    const size_t count = chunk.vertex_blob.size() / stride;
-    const float* first = reinterpret_cast<const float*>(chunk.vertex_blob.data());
+bool ReadPackedIndices(fs::IBinaryStream& f, uint32_t size, WPMdl::StaticChunk& chunk) {
+    if (!CanReadBytes(f, size)) return false;
+    const bool narrow = chunk.index_element_bytes == sizeof(uint16_t);
+    // The mesh stores half-word indices in pairs with a zero tail, including
+    // a full guard word for an even count. Preserve that draw layout exactly.
+    chunk.index_words = size / sizeof(uint32_t) + (narrow ? 1 : 0);
+    chunk.indices = std::make_unique_for_overwrite<uint32_t[]>(chunk.index_words);
+    if (narrow) chunk.indices[chunk.index_words - 1] = 0;
+    if (f.Read(chunk.indices.get(), size) != size) return false;
+    if constexpr (fs::IBinaryStream::sys_byte_order == fs::IBinaryStream::ByteOrder::BigEndian) {
+        for (uint32_t i = 0; i < chunk.index_words; ++i) {
+            auto& word = chunk.indices[i];
+            word = narrow ? ((word & 0x00ff00ffu) << 8) | ((word & 0xff00ff00u) >> 8)
+                          : fs::bswap(word);
+        }
+    }
+    return true;
+}
+
+void UpdateStaticBounds(WPMdl::StaticChunk& chunk) {
+    const size_t stride = chunk.vertex_stride / sizeof(float);
+    if (stride < 3 || !chunk.vertex_count) return;
+
+    const float* first = chunk.vertices.get();
     chunk.bounds_min   = { first[0], first[1], first[2] };
     chunk.bounds_max   = chunk.bounds_min;
-    for (size_t i = 0; i < count; ++i) {
-        const float* vertex =
-            reinterpret_cast<const float*>(chunk.vertex_blob.data() + i * stride);
+    for (size_t i = 1; i < chunk.vertex_count; ++i) {
+        const float* vertex = first + i * stride;
         for (uint j = 0; j < 3; j++) {
             chunk.bounds_min[j] = std::min(chunk.bounds_min[j], vertex[j]);
             chunk.bounds_max[j] = std::max(chunk.bounds_max[j], vertex[j]);
@@ -564,8 +589,7 @@ bool ReadStaticChunk(fs::IBinaryStream& f,
     chunk.material_json_file = std::move(material_json_file);
     chunk.vertex_flag        = mdl_flag;
     chunk.vertex_stride      = vertex_stride;
-    chunk.vertex_blob.resize(vertex_size);
-    if (f.Read(chunk.vertex_blob.data(), vertex_size) != vertex_size) {
+    if (!ReadPackedVertices(f, vertex_size, chunk)) {
         LOG_ERROR("static mdl material '%s' vertex blob is truncated",
                   chunk.material_json_file.c_str());
         return false;
@@ -579,10 +603,7 @@ bool ReadStaticChunk(fs::IBinaryStream& f,
         return false;
     }
 
-    chunk.indices.resize(indices_size / kStaticTriangleIndexBytes);
-    for (auto& index : chunk.indices) {
-        for (auto& v : index) v = f.ReadUint16();
-    }
+    if (!ReadPackedIndices(f, indices_size, chunk)) return false;
     UpdateStaticBounds(chunk);
     return true;
 }
@@ -815,8 +836,7 @@ bool ReadStaticFlaggedGeometry(fs::IBinaryStream& f, const char* layout, uint32_
     chunk.chunk_info         = chunk_info;
     chunk.vertex_flag        = vertex_flag;
     chunk.vertex_stride      = vertex_stride;
-    chunk.vertex_blob.resize(vertex_size);
-    if (f.Read(chunk.vertex_blob.data(), vertex_size) != vertex_size) {
+    if (!ReadPackedVertices(f, vertex_size, chunk)) {
         LOG_ERROR("static mdl %s chunk %u vertex blob is truncated: path='%.*s' material='%s'",
                   layout,
                   chunk_index,
@@ -836,10 +856,7 @@ bool ReadStaticFlaggedGeometry(fs::IBinaryStream& f, const char* layout, uint32_
         return false;
     }
 
-    const uint32_t vertex_count =
-        chunk.vertex_stride > 0
-            ? static_cast<uint32_t>(chunk.vertex_blob.size() / chunk.vertex_stride)
-            : 0;
+    const uint32_t vertex_count = chunk.vertex_count;
     const uint32_t indices_size     = f.ReadUint32();
     const bool     wide_indices     = (chunk_info & kStaticWideIndexFlag) != 0;
     const uint32_t index_value_bytes = wide_indices ? sizeof(uint32_t) : sizeof(uint16_t);
@@ -861,13 +878,12 @@ bool ReadStaticFlaggedGeometry(fs::IBinaryStream& f, const char* layout, uint32_
         return false;
     }
 
-    chunk.indices.resize(indices_size / triangle_bytes);
+    if (!ReadPackedIndices(f, indices_size, chunk)) return false;
     uint32_t max_index = 0;
-    for (auto& index : chunk.indices) {
-        for (auto& v : index) {
-            v = wide_indices ? f.ReadUint32() : f.ReadUint16();
-            max_index = std::max(max_index, v);
-        }
+    for (uint32_t i = 0; i < chunk.index_words; ++i) {
+        const auto word = chunk.indices[i];
+        const auto largest = wide_indices ? word : std::max(word >> 16, word & 0xffffu);
+        max_index = std::max(max_index, largest);
     }
     if (max_index >= vertex_count) {
         LOG_ERROR("static mdl %s chunk %u index %u is outside vertex count %u: path='%.*s' "
@@ -928,11 +944,7 @@ bool ReadStaticV23Chunk(fs::IBinaryStream& f, std::string material_json_file,
         return false;
     }
 
-    const uint32_t vertex_count =
-        chunk.vertex_stride > 0
-            ? static_cast<uint32_t>(chunk.vertex_blob.size() / chunk.vertex_stride)
-            : 0;
-    if (! SkipStaticV23ChunkTail(f, chunk_index, path, chunk.material_json_file, vertex_count)) {
+    if (! SkipStaticV23ChunkTail(f, chunk_index, path, chunk.material_json_file, chunk.vertex_count)) {
         return false;
     }
     return true;
@@ -1799,7 +1811,7 @@ bool ReadPuppetMorphTargets(fs::MemBinaryStream& f, WPMdl& mdl) {
         chunk.vertex_count = f.ReadUint32();
         chunk.has_normals = (info & kNormalDelta) != 0;
         const size_t geometry_vertices = mdl.static_chunks.empty() ? mdl.vertexs.size()
-            : mdl.static_chunks[index].vertex_blob.size() / mdl.static_chunks[index].vertex_stride;
+            : mdl.static_chunks[index].vertex_count;
         if (chunk.vertex_count != geometry_vertices || !std::isfinite(chunk.scale)) return false;
         chunk.targets.resize(count);
         for (auto& target : chunk.targets) {
@@ -2096,8 +2108,11 @@ bool WPMdlParser::ParseStaticModel(std::string_view path, fs::VFS& vfs, WPMdl& m
         return false;
     }
 
-    auto memfile = fs::MemBinaryStream(*pfile);
-    auto& f      = memfile;
+    // Animation records need random access to the file. Static geometry
+    // can stream straight from the package into the arrays used for upload.
+    std::optional<fs::MemBinaryStream> animation_file;
+    if (load_animation_data) animation_file.emplace(*pfile);
+    fs::IBinaryStream& f = animation_file ? *animation_file : *pfile;
 
     mdl = WPMdl {};
     mdl.source_path = str_path;
@@ -2187,9 +2202,9 @@ bool WPMdlParser::ParseStaticModel(std::string_view path, fs::VFS& vfs, WPMdl& m
         mdl.static_chunks.begin(), mdl.static_chunks.end(), [](const WPMdl::StaticChunk& chunk) {
             return StaticVertexHasSkinAttributes(chunk.vertex_flag);
         });
-    if (load_animation_data && has_skinning) {
+    if (animation_file && has_skinning) {
         mdl.kind = WPMdl::MeshKind::Puppet;
-        return ReadPuppetSkeletonAndAnimations(f, path, mdl);
+        return ReadPuppetSkeletonAndAnimations(*animation_file, path, mdl);
     }
     return true;
 }
@@ -2556,48 +2571,19 @@ void WPMdlParser::GenPuppetMesh(SceneMesh& mesh, const WPMdl& mdl) {
     }
 }
 
-void WPMdlParser::GenStaticMesh(SceneMesh& mesh, const WPMdl::StaticChunk& chunk) {
-    const uint32_t stride = chunk.vertex_stride != 0
-                                ? chunk.vertex_stride
-                                : OfficialVertexStride(chunk.vertex_flag);
-    const size_t vertex_count = stride > 0 ? chunk.vertex_blob.size() / stride : 0;
-    auto         attrs        = BuildOfficialStaticVertexAttributes(chunk.vertex_flag);
-    SceneVertexArray vertex(attrs, vertex_count);
-    if (vertex.OneSizeOf() != stride ||
-        ! vertex.SetPackedBytes(chunk.vertex_blob)) {
-        LOG_ERROR("static mesh packed layout mismatch: flag=0x%x blob=%zu stride=%u packed=%zu",
-                  chunk.vertex_flag,
-                  chunk.vertex_blob.size(),
-                  stride,
-                  vertex.OneSizeOf());
+void WPMdlParser::GenStaticMesh(SceneMesh& mesh, WPMdl::StaticChunk& chunk) {
+    const auto attrs = BuildOfficialStaticVertexAttributes(chunk.vertex_flag);
+    const size_t floats = chunk.vertex_count * (chunk.vertex_stride / sizeof(float));
+    SceneVertexArray vertex(attrs, std::move(chunk.vertices), floats);
+    if (!vertex.Data() || !chunk.indices || vertex.OneSizeOf() != chunk.vertex_stride) {
+        LOG_ERROR("static mesh packed layout mismatch: flag=0x%x stride=%u packed=%zu",
+                  chunk.vertex_flag, chunk.vertex_stride, vertex.OneSizeOf());
         return;
     }
 
-    const bool need_uint32 = chunk.index_element_bytes == 4;
-    if (need_uint32) {
-        std::vector<uint32_t> indices;
-        indices.reserve(chunk.indices.size() * 3);
-        for (const auto& triangle : chunk.indices) {
-            indices.insert(indices.end(), triangle.begin(), triangle.end());
-        }
-        mesh.AddVertexArray(std::move(vertex));
-        mesh.AddIndexArray(SceneIndexArray(indices));
-        mesh.SetIndexElementBytes(4);
-    } else {
-        std::vector<uint16_t> packed;
-        packed.reserve(chunk.indices.size() * 3);
-        for (const auto& triangle : chunk.indices) {
-            packed.push_back(static_cast<uint16_t>(triangle[0]));
-            packed.push_back(static_cast<uint16_t>(triangle[1]));
-            packed.push_back(static_cast<uint16_t>(triangle[2]));
-        }
-        std::vector<uint32_t> indices;
-        indices.resize(packed.size() / 2 + 1);
-        memcpy(indices.data(), packed.data(), packed.size() * sizeof(uint16_t));
-        mesh.AddVertexArray(std::move(vertex));
-        mesh.AddIndexArray(SceneIndexArray(indices));
-        mesh.SetIndexElementBytes(2);
-    }
+    mesh.AddVertexArray(std::move(vertex));
+    mesh.AddIndexArray(SceneIndexArray(std::move(chunk.indices), chunk.index_words));
+    mesh.SetIndexElementBytes(chunk.index_element_bytes);
     mesh.SetFileImmutable(true);
     mesh.SetBounds(Eigen::Vector3f(chunk.bounds_min[0], chunk.bounds_min[1], chunk.bounds_min[2]),
                    Eigen::Vector3f(chunk.bounds_max[0], chunk.bounds_max[1], chunk.bounds_max[2]));

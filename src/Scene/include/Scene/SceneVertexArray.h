@@ -3,6 +3,7 @@
 #include <string>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string_view>
 #include <span>
 #include "Core/MapSet.hpp"
@@ -31,6 +32,8 @@ public:
     };
 
     SceneVertexArray(const std::vector<SceneVertexAttribute>& attrs, const std::size_t count);
+    SceneVertexArray(const std::vector<SceneVertexAttribute>& attrs,
+                     std::unique_ptr<float[]> packed, usize float_count);
     ~SceneVertexArray();
 
     SceneVertexArray(SceneVertexArray&&) noexcept;
@@ -78,6 +81,6 @@ private:
     usize  m_size { 0 };
     usize  m_capacity { 0 };
 
-    uint32_t m_id;
+    uint32_t m_id {};
 };
 } // namespace wallpaper

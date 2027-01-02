@@ -47,8 +47,10 @@ struct WPMdl {
         std::vector<std::string>            material_json_variants;
         uint32_t                            vertex_flag { 0 };
         uint32_t                            vertex_stride { 0 };
-        std::vector<uint8_t>                vertex_blob;
-        std::vector<std::array<uint32_t, 3>> indices;
+        uint32_t                            vertex_count { 0 };
+        std::unique_ptr<float[]>            vertices;
+        std::unique_ptr<uint32_t[]>         indices;
+        uint32_t                            index_words { 0 };
         uint32_t                            index_element_bytes { 2 };
         std::array<float, 3>                bounds_min { 0.0f, 0.0f, 0.0f };
         std::array<float, 3>                bounds_max { 0.0f, 0.0f, 0.0f };
@@ -136,7 +138,8 @@ public:
                                  PuppetShaderRole role = PuppetShaderRole::Image);
 
     static void GenPuppetMesh(SceneMesh& mesh, const WPMdl& mdl);
-    static void GenStaticMesh(SceneMesh& mesh, const WPMdl::StaticChunk& chunk);
+    // Transfers the packed geometry to the mesh, retaining the material variants on the chunk.
+    static void GenStaticMesh(SceneMesh& mesh, WPMdl::StaticChunk& chunk);
 };
 
 } // namespace wallpaper

@@ -27,15 +27,19 @@ uint8_t SceneVertexArray::RealAttributeSize(const SceneVertexArray::SceneVertexA
 
 SceneVertexArray::SceneVertexArray(const std::vector<SceneVertexAttribute>& attrs,
                                    const usize                              count)
-    : m_attributes(attrs) {
+    : SceneVertexArray(attrs, nullptr, 0) {
+    m_capacity = m_oneSize * count;
+    m_pData    = new float[m_capacity] {};
+}
+
+SceneVertexArray::SceneVertexArray(const std::vector<SceneVertexAttribute>& attrs,
+                                   std::unique_ptr<float[]> packed, usize float_count)
+    : m_attributes(attrs), m_pData(packed.release()), m_size(float_count), m_capacity(float_count) {
     for (const auto& el : m_attributes) {
         if (el.alias) continue;
         usize size = SceneVertexArray::RealAttributeSize(el);
         m_oneSize += size;
     }
-    m_capacity = m_oneSize * count;
-    m_pData    = new float[m_capacity];
-    std::fill(m_pData, m_pData + m_capacity, 0.0f);
 }
 
 SceneVertexArray::~SceneVertexArray() {

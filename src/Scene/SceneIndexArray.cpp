@@ -15,6 +15,9 @@ SceneIndexArray::SceneIndexArray(std::span<const uint32_t> data)
     std::memcpy(newdata, &data[0], DataSizeOf());
     m_pData = newdata;
 };
+SceneIndexArray::SceneIndexArray(std::unique_ptr<uint32_t[]> packed, usize word_count)
+    : m_pData(packed.release()), m_size(word_count), m_capacity(word_count) {}
+
 SceneIndexArray::SceneIndexArray(SceneIndexArray&& o) noexcept
     : m_pData(std::exchange(o.m_pData, nullptr)),
       m_size(o.m_size),
