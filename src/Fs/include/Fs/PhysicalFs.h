@@ -39,16 +39,19 @@ private:
 };
 
 inline std::unique_ptr<PhysicalFs> CreatePhysicalFs(std::string_view path, bool create = false) {
-    if (! std::filesystem::exists(path)) {
-        if (create) {
-            if (! std::filesystem::create_directories(path)) {
-                LOG_ERROR("mkdir \"%s\" failed", path.data());
-                return nullptr;
-            }
-        } else {
-            LOG_ERROR("\"%s\" not exists", path.data());
+    const std::filesystem::path directory(path);
+    std::error_code error;
+    if (create) {
+        // Multiple outputs can open an empty cache at the same time. A
+        // false return also means another worker already made the directory.
+        std::filesystem::create_directories(directory, error);
+        if (error) {
+            LOG_ERROR("cannot create directory '%s': %s", directory.c_str(), error.message().c_str());
             return nullptr;
         }
+    } else if (!std::filesystem::exists(directory, error)) {
+        LOG_ERROR("missing directory '%s'", directory.c_str());
+        return nullptr;
     }
     return std::make_unique<PhysicalFs>(path);
 }
