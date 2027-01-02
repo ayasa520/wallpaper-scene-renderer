@@ -147,11 +147,8 @@ bool MaskedDrawRenderer::prepareProgram(const Device& device, RenderingResources
     const std::vector<BlendMode> blends = mask ? std::vector {material.blenmode}
         : std::vector {BlendMode::Translucent, BlendMode::Additive};
     program.pipelines.resize(blends.size());
+    if (!ReflectMaskedDrawShaderContract(context.mesh, material, program.contract)) return false;
     for (size_t index = 0; index < blends.size(); ++index) {
-        std::vector<Uni_ShaderSpv> stages;
-        if (!ReflectMaskedDrawShaderContract(context.mesh, material, stages, program.contract)) {
-            return false;
-        }
         const auto& contract = program.contract;
         if ((mask && (contract.texture_bindings[0] < 0 ||
                       contract.texture_bindings[MaskMaterials::MaskTextureSlot] < 0)) ||
@@ -216,7 +213,8 @@ bool MaskedDrawRenderer::prepareProgram(const Device& device, RenderingResources
             .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
             .addInputBindingDescription(contract.bindings)
             .addInputAttributeDescription(contract.attributes);
-        for (auto& stage : stages) pipeline.addStage(std::move(stage));
+        for (const auto& stage : material.customShader.shader->program->stages)
+            pipeline.addStage(stage);
         auto& prepared = program.pipelines[index];
         prepared.debug_name = std::string(mask ? "MaskedDrawCoverage" : "MaskedDrawClipped") +
             "[node=" + context.data.draw.Name() + ",output=" + context.data.output + "]";

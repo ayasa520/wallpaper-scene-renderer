@@ -2,6 +2,7 @@
 
 #include <span>
 #include <string_view>
+#include <tuple>
 #include "Scene/Scene.h"
 #include "Scene/SceneShader.h"
 #include "Type.hpp"
@@ -56,6 +57,7 @@ struct WPShaderTexInfo {
     // the authored shader. The shader preparer adjusts only calls that sample the affected
     // g_TextureN slot, so ordinary textures and unrelated 2D effect targets keep their old UV path.
     bool                screenSpaceSampleYFlip { false };
+    auto operator<=>(const WPShaderTexInfo&) const = default;
 };
 
 struct WPShaderUnit {
@@ -65,10 +67,35 @@ struct WPShaderUnit {
     std::string        debug_name;
 };
 
+// All entries belong to a single parse and its VFS. Intern complete sources
+// once so each material variant only needs small stage keys. The disk cache
+// and live material reloads continue to validate their own inputs.
+struct WPShaderLoadCache {
+    using Textures = std::vector<WPShaderTexInfo>;
+    using Stage = std::tuple<ShaderType, std::string, size_t>;
+    using ProgramKey = std::tuple<Combos, Textures, std::vector<Stage>>;
+    struct PreShader {
+        WPShaderInfo info;
+        std::string expanded;
+    };
+
+    size_t sourceId(const std::string& src) {
+        return sources.try_emplace(src, sources.size()).first->second;
+    }
+    StringMap<size_t> sources;
+    Map<std::pair<size_t, Textures>, PreShader> preShaders;
+    Map<ProgramKey, std::shared_ptr<const vulkan::ShaderProgram>> programs;
+};
+
 class WPShaderParser {
 public:
     static std::string PreShaderSrc(fs::VFS&, const std::string& src, WPShaderInfo* pWPShaderInfo,
-                                    const std::vector<WPShaderTexInfo>& texs);
+                                    const std::vector<WPShaderTexInfo>& texs,
+                                    WPShaderLoadCache* cache = nullptr);
+
+    static std::shared_ptr<const vulkan::ShaderProgram> LoadProgram(
+        Scene&, std::span<const WPShaderUnit>, fs::VFS&, WPShaderInfo*,
+        const std::vector<WPShaderTexInfo>&);
 
     static bool CompileToSpv(std::string_view         scene_id, std::span<WPShaderUnit>,
                              std::vector<ShaderCode>& spvs, fs::VFS&, WPShaderInfo*,

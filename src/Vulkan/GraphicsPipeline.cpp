@@ -27,7 +27,7 @@ inline VkShaderStageFlagBits ToVkType(wallpaper::ShaderType stage) {
 }
 
 inline std::optional<vvk::ShaderModule> CreateShaderModule(const vvk::Device& device,
-                                                           ShaderSpv&         spv) {
+                                                           const ShaderSpv& spv) {
     auto&                    data = spv.spirv;
     VkShaderModuleCreateInfo ci {
         .sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -264,7 +264,7 @@ GraphicsPipeline::setColorBlendStates(std::span<const VkPipelineColorBlendAttach
     return *this;
 }
 
-GraphicsPipeline& GraphicsPipeline::addStage(Uni_ShaderSpv&& spv) {
+GraphicsPipeline& GraphicsPipeline::addStage(std::shared_ptr<const ShaderSpv> spv) {
     VkShaderStageFlagBits stage = ::ToVkType(spv->stage);
     m_stage_spv_map[stage]      = std::move(spv);
     return *this;

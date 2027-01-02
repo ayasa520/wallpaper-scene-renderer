@@ -104,7 +104,7 @@ public:
     VkPipelineDepthStencilStateCreateInfo  depth {};
 
     GraphicsPipeline& setColorBlendStates(std::span<const VkPipelineColorBlendAttachmentState>);
-    GraphicsPipeline& addStage(Uni_ShaderSpv&&);
+    GraphicsPipeline& addStage(std::shared_ptr<const ShaderSpv>);
     GraphicsPipeline& addInputAttributeDescription(std::span<const VkVertexInputAttributeDescription>);
     GraphicsPipeline& addInputBindingDescription(std::span<const VkVertexInputBindingDescription>);
     GraphicsPipeline& setTopology(VkPrimitiveTopology);
@@ -120,7 +120,7 @@ private:
     VkPipelineViewportStateCreateInfo                m_view;
     VkPipelineColorBlendStateCreateInfo              m_color;
     std::vector<VkPipelineColorBlendAttachmentState> m_color_attachments;
-    Map<VkShaderStageFlagBits, Uni_ShaderSpv>        m_stage_spv_map;
+    Map<VkShaderStageFlagBits, std::shared_ptr<const ShaderSpv>> m_stage_spv_map;
 };
 
 } // namespace vulkan

@@ -12,14 +12,15 @@ bool MaskedDrawShaderContract::hasUniform(std::string_view name) const {
 }
 
 bool ReflectMaskedDrawShaderContract(const SceneMesh& mesh, const SceneMaterial& material,
-                                     std::vector<Uni_ShaderSpv>& stages,
                                      MaskedDrawShaderContract& contract) {
     contract = {};
     contract.texture_bindings.fill(-1);
-    if (!GenReflect(material.customShader.shader->codes, stages, contract.reflection)) {
+    const auto& shader = material.customShader.shader;
+    if (!shader || !shader->program) {
         LOG_ERROR("MaskedDrawReflect: shader='%s' reflection failed", material.name.c_str());
         return false;
     }
+    contract.reflection = shader->program->reflection;
     const auto& reflection = contract.reflection;
     if (reflection.blocks.size() > 1) {
         LOG_ERROR("MaskedDrawReflect: shader='%s' uniform blocks=%zu expected-at-most=1",

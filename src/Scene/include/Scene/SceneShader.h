@@ -1,6 +1,7 @@
 #pragma once
 #include <vector>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <algorithm>
@@ -13,6 +14,10 @@
 
 namespace wallpaper
 {
+namespace vulkan
+{
+struct ShaderProgram;
+}
 
 using ShaderValueInter = std::array<float, 16>;
 
@@ -88,7 +93,9 @@ public:
     // Only a known image program may change its primary texture's sampling
     // resolution independently of the logical dimensions supplied to uniforms.
     bool supportsColorUpscale { false };
-    std::vector<ShaderCode> codes;
+    // Stages and their descriptor layout are immutable. Material values,
+    // mesh storage and per-draw bindings remain private to each owner.
+    std::shared_ptr<const vulkan::ShaderProgram> program;
 
     std::vector<ShaderAttribute> attrs;
     ShaderValues                 default_uniforms;

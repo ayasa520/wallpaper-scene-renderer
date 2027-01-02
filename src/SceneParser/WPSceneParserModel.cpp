@@ -13,6 +13,7 @@
 #include "Utils/Algorism.h"
 #include "Core/StringHelper.hpp"
 #include "SpecTexs.hpp"
+#include "Vulkan/Shader.hpp"
 #include "Scene/ShadowAtlas.hpp"
 #include "Scene/SceneImageEffectLayer.h"
 #include "Scene/SceneTexture.h"
@@ -572,13 +573,7 @@ private:
         }
 
         if (material.SamplesTexture(kModelReflectionTargetName)) {
-            Set<uint> active_slots;
-            if (!WPShaderParser::ReflectTextureSlots(material.customShader.shader->codes,
-                                                     active_slots)) {
-                LOG_ERROR("ModelReflectionMaterial: descriptor reflection failed layer=%d "
-                          "name='%s' chunk=%zu", model_obj_.id, model_obj_.name.c_str(), chunk_index);
-                return nullptr;
-            }
+            const auto& active_slots = material.customShader.shader->program->sampled_tex_slots;
             for (usize slot = 0; slot < material.textures.size(); ++slot) {
                 if (material.Texture(slot) != kModelReflectionTargetName) continue;
                 if (active_slots.contains(static_cast<uint>(slot))) {

@@ -28,6 +28,6 @@ struct MaskedDrawShaderContract {
 // Mask and clipped executables have independent reflected layouts. Resolve names against
 // the imported mesh instead of assigning locations or reusing the visible shader's UBO.
 bool ReflectMaskedDrawShaderContract(const SceneMesh&, const SceneMaterial&,
-                                     std::vector<Uni_ShaderSpv>&, MaskedDrawShaderContract&);
+                                     MaskedDrawShaderContract&);
 
 } // namespace wallpaper::vulkan

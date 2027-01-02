@@ -1098,6 +1098,53 @@ void test_stale_cache() {
     }
 }
 
+void test_load_programs() {
+    fs::VFS vfs;
+    check(vfs.Mount("/cache", std::make_unique<StaleCache>(), "cache"), "cannot mount cache");
+    Scene scene;
+    scene.scene_id = "programs";
+    scene.shaderLoadCache = std::make_shared<WPShaderLoadCache>();
+    const std::string fragment = R"(
+uniform float g_Test; // {"material":"factor","default":0.7}
+#if USE_FACTOR
+void main() { gl_FragColor = CAST4(g_Test); }
+#else
+void main() { gl_FragColor = CAST4(1.0); }
+#endif
+)";
+    auto load = [&](const std::string& source, bool use_factor, bool flip) {
+        WPShaderInfo info;
+        std::array<WPShaderUnit, 2> units {{
+            { ShaderType::VERTEX, vertex, {}, "shared.vert" },
+            { ShaderType::FRAGMENT, source, {}, "shared.frag" },
+        }};
+        std::vector<WPShaderTexInfo> textures {{ .enabled = true, .screenSpaceSampleYFlip = flip }};
+        for (auto& unit : units) {
+            unit.src = WPShaderParser::PreShaderSrc(vfs, unit.src, &info, textures,
+                                                    scene.shaderLoadCache.get());
+        }
+        check(info.alias.contains("factor") && info.svs.contains("g_Test"),
+              "shared shader metadata was lost");
+        info.combos["USE_FACTOR"] = use_factor ? "1" : "0";
+        return WPShaderParser::LoadProgram(scene, units, vfs, &info, textures);
+    };
+    const auto first = load(fragment, true, false);
+    check(first && first->reflection.accessed_uniforms.contains("g_Test") &&
+              first == load(fragment, true, false), "matching programs were not shared");
+    const auto alternate = load(fragment, false, false);
+    check(alternate && alternate != first && !alternate->reflection.accessed_uniforms.contains("g_Test"),
+          "shader combinations shared an incompatible layout");
+    const auto flipped = load(fragment, true, true);
+    const auto edited = load(fragment + "\n", true, false);
+    check(flipped && flipped != first && edited && edited != first,
+          "texture options or stage sources were omitted from program identity");
+    scene.shaderLoadCache.reset();
+    const auto live = load(fragment, true, false);
+    check(live && live != first && first->stages.size() == 2 &&
+              first->stages.back()->spirv == live->stages.back()->spirv,
+          "releasing load-time records invalidated the live program");
+}
+
 void test_scoped_includes() {
     fs::VFS vfs;
     constexpr auto repeated = R"(
@@ -1535,4 +1582,5 @@ int main(int argc, char** argv) {
     test_lighting_headers();
     test_polar_coordinates();
     test_stale_cache();
+    test_load_programs();
 }

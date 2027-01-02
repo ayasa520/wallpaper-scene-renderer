@@ -190,11 +190,12 @@ void main()
                                              } };
         std::vector<WPShaderTexInfo> texinfos(texture_count, WPShaderTexInfo { .enabled = true });
         for (auto& unit : units) {
-            unit.src = WPShaderParser::PreShaderSrc(*context.vfs, unit.src, &shader_info, texinfos);
+            unit.src = WPShaderParser::PreShaderSrc(*context.vfs, unit.src, &shader_info,
+                                                   texinfos, scene.shaderLoadCache.get());
         }
         shader->default_uniforms = shader_info.svs;
-        if (! WPShaderParser::CompileToSpv(
-                scene.scene_id, units, shader->codes, *context.vfs, &shader_info, texinfos)) {
+        shader->program = WPShaderParser::LoadProgram(scene, units, *context.vfs, &shader_info, texinfos);
+        if (!shader->program) {
             LOG_ERROR("SceneBloomConfig: HDR compile failed pass='%s'", shader->name.c_str());
             return nullptr;
         }
@@ -618,11 +619,12 @@ void main() {
                                              } };
         std::vector<WPShaderTexInfo> texinfos(texture_count, WPShaderTexInfo { .enabled = true });
         for (auto& unit : units) {
-            unit.src = WPShaderParser::PreShaderSrc(*context.vfs, unit.src, &shader_info, texinfos);
+            unit.src = WPShaderParser::PreShaderSrc(*context.vfs, unit.src, &shader_info,
+                                                   texinfos, scene.shaderLoadCache.get());
         }
         shader->default_uniforms = shader_info.svs;
-        if (! WPShaderParser::CompileToSpv(
-                scene.scene_id, units, shader->codes, *context.vfs, &shader_info, texinfos)) {
+        shader->program = WPShaderParser::LoadProgram(scene, units, *context.vfs, &shader_info, texinfos);
+        if (!shader->program) {
             LOG_ERROR("SceneBloomConfig: compile failed pass='%s'", shader->name.c_str());
             return nullptr;
         }

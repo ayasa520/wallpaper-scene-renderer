@@ -3122,7 +3122,20 @@ size_t WPShaderInfo::MaterialValueComponents(std::string_view uniform_name) cons
 
 std::string WPShaderParser::PreShaderSrc(fs::VFS& vfs, const std::string& src,
                                          WPShaderInfo*                       pWPShaderInfo,
-                                         const std::vector<WPShaderTexInfo>& texinfos) {
+                                         const std::vector<WPShaderTexInfo>& texinfos,
+                                         WPShaderLoadCache* cache) {
+    // The metadata record is independent of the receiving material's
+    // overrides. Merge it anew at each stage, even for identical sources.
+    WPShaderLoadCache::PreShader* record = nullptr;
+    if (cache && vfs.IsMounted("cache")) {
+        auto [it, inserted] = cache->preShaders.try_emplace(
+            std::pair { cache->sourceId(src), texinfos });
+        record = &it->second;
+        if (!inserted) {
+            MergeShaderInfo(*pWPShaderInfo, record->info);
+            return record->expanded;
+        }
+    }
     auto expanded = ExpandShaderSource(vfs, src);
 
     if (! vfs.IsMounted("cache")) {
@@ -3150,7 +3163,52 @@ std::string WPShaderParser::PreShaderSrc(fs::VFS& vfs, const std::string& src,
     }
 
     MergeShaderInfo(*pWPShaderInfo, cached_info);
+    if (record) {
+        record->info = std::move(cached_info);
+        record->expanded = expanded.expanded_src;
+    }
     return expanded.expanded_src;
+}
+
+static void CollectSampledSlots(const vulkan::ShaderReflected& reflected, Set<uint>& slots) {
+    slots.clear();
+    for (uint slot = 0; slot < WE_GLTEX_NAMES.size(); ++slot) {
+        if (reflected.binding_map.contains(WE_GLTEX_NAMES[slot])) slots.insert(slot);
+    }
+}
+
+std::shared_ptr<const vulkan::ShaderProgram> WPShaderParser::LoadProgram(
+    Scene& scene, std::span<const WPShaderUnit> input, fs::VFS& vfs, WPShaderInfo* info,
+    const std::vector<WPShaderTexInfo>& texinfos) {
+    auto* cache = scene.shaderLoadCache.get();
+    WPShaderLoadCache::ProgramKey key;
+    if (cache) {
+        // Resolve the full input after lighting, texture formats and material
+        // overrides. Shader names alone do not identify compiled variants.
+        info->combos["REVERSEDEPTH"] = "1";
+        auto& [combos, textures, stages] = key;
+        combos = info->combos;
+        textures = texinfos;
+        for (const auto& unit : input)
+            stages.emplace_back(unit.stage, unit.debug_name, cache->sourceId(unit.src));
+        if (const auto it = cache->programs.find(key); it != cache->programs.end())
+            return it->second;
+    }
+
+    // Compilation rewrites its stages. A deferred texture may still need
+    // the original sources for another combination of format defines.
+    std::vector<WPShaderUnit> units(input.begin(), input.end());
+    std::vector<ShaderCode> codes;
+    if (!CompileToSpv(scene.scene_id, units, codes, vfs, info, texinfos)) return {};
+    auto program = std::make_shared<vulkan::ShaderProgram>();
+    std::vector<vulkan::Uni_ShaderSpv> stages;
+    if (!vulkan::GenReflect(codes, stages, program->reflection)) return {};
+    for (auto& stage : stages) program->stages.emplace_back(std::move(stage));
+    CollectSampledSlots(program->reflection, program->sampled_tex_slots);
+    for (auto& unit : units)
+        program->active_tex_slots.merge(unit.preprocess_info.active_tex_slots);
+    if (cache) cache->programs.emplace(std::move(key), program);
+    return program;
 }
 
 bool WPShaderParser::ReflectTextureSlots(std::span<const ShaderCode> codes, Set<uint>& slots) {
@@ -3166,12 +3224,7 @@ bool WPShaderParser::ReflectUniforms(std::span<const ShaderCode> codes,
     std::vector<vulkan::Uni_ShaderSpv> stages;
     if (!vulkan::GenReflect(codes, stages, reflected)) return false;
 
-    if (texture_slots) {
-        texture_slots->clear();
-        for (uint slot = 0; slot < WE_GLTEX_NAMES.size(); ++slot) {
-            if (reflected.binding_map.contains(WE_GLTEX_NAMES[slot])) texture_slots->insert(slot);
-        }
-    }
+    if (texture_slots) CollectSampledSlots(reflected, *texture_slots);
     uniforms = std::move(reflected.accessed_uniforms);
     return true;
 }

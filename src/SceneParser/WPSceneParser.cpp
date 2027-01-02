@@ -24,6 +24,7 @@
 #include "Scene/SceneTexture.h"
 
 #include "WPShaderParser.hpp"
+#include "Vulkan/Shader.hpp"
 #include "WPTexImageParser.hpp"
 #include "WPSyntheticImageParser.hpp"
 #include "WPParticleParser.hpp"
@@ -1090,7 +1091,8 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         return std::nullopt;
 
     for (auto& unit : sd_units) {
-        unit.src = WPShaderParser::PreShaderSrc(vfs, unit.src, pWPShaderInfo, texinfos);
+        unit.src = WPShaderParser::PreShaderSrc(vfs, unit.src, pWPShaderInfo, texinfos,
+                                                pScene->shaderLoadCache.get());
     }
 
     bool lighting_v1 { false };
@@ -1362,10 +1364,9 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
             materialShader.constValues[gResolution] = array_cast<float>(resolution);
         }
     }
-    Set<std::string> accessed_uniforms;
-    Set<uint> accessed_slots;
     const auto uses_default = [&](uint i) {
-        return accessed_slots.contains(i) ||
+        const auto& accessed_uniforms = shader->program->reflection.accessed_uniforms;
+        return shader->program->sampled_tex_slots.contains(i) ||
                accessed_uniforms.contains(WE_GLTEX_RESOLUTION_NAMES[i]) ||
                accessed_uniforms.contains(WE_GLTEX_TEXEL_NAMES[i]) ||
                accessed_uniforms.contains(WE_GLTEX_ROTATION_NAMES[i]) ||
@@ -1382,20 +1383,14 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
     // A shared library can supply a different texture format from the
     // default. Resolve only the slots reached by the compiled program.
     // Each retry fixes at least one slot to its actual header and may
-    // expose another sampler in a previously inactive branch. Compilation
-    // rewrites the stages, so restart from the unprocessed sources.
-    std::vector<WPShaderUnit> original_units;
-    if (has_deferred_formats) original_units = sd_units;
+    // expose another sampler in a previously inactive branch.
     for (;;) {
-        if (!WPShaderParser::CompileToSpv(
-                pScene->scene_id, sd_units, shader->codes, vfs, pWPShaderInfo, texinfos)) {
+        shader->program = WPShaderParser::LoadProgram(*pScene, sd_units, vfs, pWPShaderInfo, texinfos);
+        if (!shader->program) {
             if (pScene->failedMaterialShaders.insert(wpmat.shader).second)
                 LOG_ERROR("SceneMaterial: shader '%s' compilation failed", wpmat.shader.c_str());
             return std::nullopt;
         }
-        if (!WPShaderParser::ReflectUniforms(shader->codes, accessed_uniforms,
-                                             has_deferred_formats ? &accessed_slots : nullptr))
-            return std::nullopt;
         if (!has_deferred_formats) break;
         bool recompile = false;
         for (uint i = 0; i < material.textures.size(); ++i) {
@@ -1410,7 +1405,6 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
             recompile = true;
         }
         if (!recompile) break;
-        sd_units = original_units;
     }
 
     if (wallpaper::diagnostics::Options().trace_material_state) {
@@ -1434,10 +1428,8 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
         // referenced by any active stage; descriptor reflection below remains the final authority
         // for the selected compiled program, including samplers optimized out by the compiler.
         const bool deferred = i < deferred_formats.size() && deferred_formats[i].has_value();
-        const bool active = deferred ? uses_default(i) :
-            std::any_of(sd_units.begin(), sd_units.end(), [i](const auto& unit) {
-                return exists(unit.preprocess_info.active_tex_slots, i);
-            });
+        const bool active = deferred ? uses_default(i)
+                                     : shader->program->active_tex_slots.contains(i);
         if (!active) {
             material.textures[i].clear();
             material.systemTextureBindings.erase(i);
@@ -1475,6 +1467,7 @@ LoadMaterial(fs::VFS& vfs, const wpscene::WPMaterial& wpmat, Scene* pScene,
     for (const auto& el : pWPShaderInfo->baseConstSvs) {
         materialShader.constValues[el.first] = el.second;
     }
+    const auto& accessed_uniforms = shader->program->reflection.accessed_uniforms;
     SelectCompiledMaterialDescriptors(materialShader, *pWPShaderInfo, accessed_uniforms);
     result.uses_color4 = accessed_uniforms.contains("g_Color4");
     material.customShader = materialShader;
@@ -4809,6 +4802,7 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     // replacements and subsequent loads must observe the current file.
     auto* const images = AsSyntheticImageParser(context.scene->imageParser.get());
     if (images) images->CacheHeadersDuringLoad(true);
+    context.scene->shaderLoadCache = std::make_shared<WPShaderLoadCache>();
     context.scene->geometryShadersEnabled = options.geometry_shaders;
     context.scene->bloom.quality = options.postprocessing_quality;
     // The material layout depends on shadow resources. Choose the same
@@ -5030,6 +5024,7 @@ std::shared_ptr<Scene> WPSceneParser::Parse(std::string_view scene_id, const std
     ConfigureSceneVolumetricsImpl(*context.scene, *context.vfs);
 
     if (images) images->CacheHeadersDuringLoad(false);
+    context.scene->shaderLoadCache.reset();
     return context.scene;
 }
 

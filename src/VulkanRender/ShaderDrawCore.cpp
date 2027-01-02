@@ -1184,21 +1184,14 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
     SceneMesh& mesh = *(m_desc.draw.Mesh());
     if (m_extension != nullptr && ! m_extension->configure(device, m_desc, mesh)) return false;
 
-    std::vector<Uni_ShaderSpv> spvs;
+    const auto& shader = mesh.Material()->customShader.shader;
+    if (!shader || !shader->program) return false;
+    const auto& program = *shader->program;
+    const auto& ref = program.reflection;
     std::vector<VkDescriptorSetLayoutBinding> descriptors;
-    ShaderReflected            ref;
-    {
-        SceneShader& shader = *(mesh.Material()->customShader.shader);
-
-        if (! GenReflect(shader.codes, spvs, ref)) {
-            LOG_ERROR("gen spv reflect failed, %s", shader.name.c_str());
-            return false;
-        }
-
-        descriptors.reserve(ref.binding_map.size());
-        for (const auto& [name, binding] : ref.binding_map) descriptors.push_back(binding);
-        PopulateTextureBindingsFromReflection(m_desc, ref);
-    }
+    descriptors.reserve(ref.binding_map.size());
+    for (const auto& [name, binding] : ref.binding_map) descriptors.push_back(binding);
+    PopulateTextureBindingsFromReflection(m_desc, ref);
     if (! RefreshCustomShaderPassTextures(scene, device, m_desc)) return false;
     if (m_extension != nullptr && ! m_extension->refreshTextures(scene, device, m_desc)) {
         return false;
@@ -1337,7 +1330,7 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
             .setTopology(ToTopology(mesh))
             .addInputBindingDescription(bind_descriptions)
             .addInputAttributeDescription(attr_descriptions);
-        for (auto& spv : spvs) pipeline.addStage(std::move(spv));
+        for (const auto& stage : program.stages) pipeline.addStage(stage);
 
         m_desc.pipeline.cache_key = ShaderDrawPipelineCompatibilityKey(
             render_state.color_load_op,
@@ -1571,9 +1564,11 @@ bool ShaderDrawCore::prepare(Scene& scene, const Device& device, RenderingResour
     }
 
     if (!ref.blocks.empty() || m_extension != nullptr) {
-        std::optional<ShaderReflected::Block> block;
+        std::shared_ptr<const ShaderReflected::Block> block;
         if (!ref.blocks.empty()) {
-            block = std::move(ref.blocks.front());
+            // Keep the layout alive across material replacement without
+            // duplicating its member table for every draw.
+            block = { shader->program, &ref.blocks.front() };
             if (!rr.dyn_buf->allocateSubRef(
                     block->size, m_desc.ubo_buf, device.limits().minUniformBufferOffsetAlignment)) {
                 return false;
@@ -1708,19 +1703,13 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
     SceneMesh& mesh = *(m_desc.draw.Mesh());
     if (m_extension != nullptr && ! m_extension->configure(device, m_desc, mesh)) return false;
 
-    std::vector<Uni_ShaderSpv> spvs;
+    const auto& shader = mesh.Material()->customShader.shader;
+    if (!shader || !shader->program) return false;
+    const auto& program = *shader->program;
+    const auto& ref = program.reflection;
     std::vector<VkDescriptorSetLayoutBinding> descriptors;
-    ShaderReflected            ref;
-    {
-        SceneShader& shader = *(mesh.Material()->customShader.shader);
-        if (! GenReflect(shader.codes, spvs, ref)) {
-            LOG_ERROR("pipeline warmup reflect failed, %s", shader.name.c_str());
-            return false;
-        }
-
-        descriptors.reserve(ref.binding_map.size());
-        for (const auto& [name, binding] : ref.binding_map) descriptors.push_back(binding);
-    }
+    descriptors.reserve(ref.binding_map.size());
+    for (const auto& [name, binding] : ref.binding_map) descriptors.push_back(binding);
 
     std::vector<VkVertexInputBindingDescription>   bind_descriptions;
     std::vector<VkVertexInputAttributeDescription> attr_descriptions;
@@ -1785,7 +1774,7 @@ bool ShaderDrawCore::warmupPipeline(Scene& scene, const Device& device, Renderin
         .setTopology(ToTopology(mesh))
         .addInputBindingDescription(bind_descriptions)
         .addInputAttributeDescription(attr_descriptions);
-    for (auto& spv : spvs) pipeline.addStage(std::move(spv));
+    for (const auto& stage : program.stages) pipeline.addStage(stage);
 
     return pipeline.create(device, pass, m_desc.pipeline, descriptors, rr.pipeline_cache.get());
 }

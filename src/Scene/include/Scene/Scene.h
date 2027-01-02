@@ -36,6 +36,7 @@ class IImageParser;
 struct Image;
 struct ImageHeader;
 struct SceneImageEffect;
+struct WPShaderLoadCache;
 namespace audio
 {
 class SoundManager;
@@ -112,6 +113,7 @@ public:
 
     // Dynamic layers must select the same shader stages as the initial scene.
     bool geometryShadersEnabled { true };
+    std::shared_ptr<WPShaderLoadCache> shaderLoadCache;
 
     // A single failed material can affect hundreds of instances. Keep the first
     // diagnostic for each shader visible even when other layers remain drawable.
