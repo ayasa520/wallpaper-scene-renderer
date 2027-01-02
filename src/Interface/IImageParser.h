@@ -15,8 +15,10 @@ struct VideoPayload {
 };
 
 // Only inputs committed to the scene can fail its initial load. Probes
-// include inactive sampler slots and uncommitted user selections.
-enum class ImageRead { Required, Probe };
+// include inactive sampler slots and uncommitted user selections. A prefetch
+// can also decline a file outside its memory budget. The actual consumer
+// retries any such miss through the ordinary required read.
+enum class ImageRead { Required, Probe, Prefetch };
 
 class IImageParser {
 public:

@@ -29,7 +29,8 @@ WPSyntheticImageParser::~WPSyntheticImageParser() = default;
 std::shared_ptr<Image> WPSyntheticImageParser::Parse(const std::string& name, ImageRead mode) {
     {
         std::lock_guard lock(m_mutex);
-        if (const auto it = m_images.find(name); it != m_images.end()) return it->second;
+        if (const auto it = m_images.find(name); it != m_images.end())
+            return mode == ImageRead::Prefetch ? nullptr : it->second;
     }
     return m_fallback ? m_fallback->Parse(name, mode) : nullptr;
 }

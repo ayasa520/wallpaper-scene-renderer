@@ -1,4 +1,5 @@
 find_package(OpenGL REQUIRED)
+find_package(PNG REQUIRED)
 find_package(Threads REQUIRED)
 pkg_check_modules(LZ4 REQUIRED liblz4)
 pkg_check_modules(PANGOCAIRO REQUIRED pangocairo>=1.50)
@@ -95,7 +96,7 @@ set(InteralLib
 target_link_libraries(
   ${PROJECT_NAME}
   PUBLIC wpUtils
-  PRIVATE ${InteralLib} wpUpscale nlohmann_json ${LZ4_LIBRARIES} wpquickjs
+  PRIVATE ${InteralLib} wpUpscale nlohmann_json ${LZ4_LIBRARIES} PNG::PNG wpquickjs
           ${PANGOCAIRO_LIBRARIES} ${PANGOFT2_LIBRARIES} ${FONTCONFIG_LIBRARIES} ${FREETYPE2_LIBRARIES}
           ${CMAKE_THREAD_LIBS_INIT} ${CMAKE_DL_LIBS})
 

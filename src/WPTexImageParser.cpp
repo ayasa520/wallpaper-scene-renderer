@@ -6,6 +6,10 @@
 #include <cmath>
 #include <cstdint>
 #include <lz4.h>
+#include <png.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 #include "SpriteAnimation.hpp"
 #include "Utils/Algorism.h"
@@ -47,7 +51,65 @@ constexpr std::string_view TEX_HEADER_DIR { "tex-headers01" };
 constexpr int kTextureHeaderCacheVersion = 11;
 
 ImageDataPtr AllocatePayload(size_t bytes) {
+#ifdef __linux__
+    // Large, short-lived mip buffers can otherwise remain in separate
+    // allocator arenas long after the upload and the decoding threads exit.
+    if (bytes >= 512 * 1024) {
+        void* ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ptr != MAP_FAILED) {
+            return ImageDataPtr(static_cast<uint8_t*>(ptr),
+                                [bytes](uint8_t* p) { munmap(p, bytes); });
+        }
+    }
+#endif
     return ImageDataPtr(new uint8_t[bytes], std::default_delete<uint8_t[]> {});
+}
+
+// A prefetch owns at most one encoded payload alongside its completed mip
+// chain. Decode rows straight into the final pixels so a large PNG never
+// needs an additional full-size unfiltered image. Use raw channel values
+// throughout, including textures whose channels are masks or shader data.
+constexpr size_t kPrefetchBytes = 96 * 1024 * 1024;
+
+bool DecodePrefetchedPng(std::span<const uint8_t> bytes, size_t available,
+                         int& width, int& height, ImageDataPtr& data) {
+    if (bytes.size() < 8 || png_sig_cmp(bytes.data(), 0, 8)) return false;
+    struct Reader {
+        png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+        png_infop info = png ? png_create_info_struct(png) : nullptr;
+        ~Reader() { png_destroy_read_struct(&png, &info, nullptr); }
+    } reader;
+    auto* png = reader.png;
+    auto* info = reader.info;
+    if (!info) return false;
+    if (setjmp(png_jmpbuf(png))) return false;
+    png_set_read_fn(png, &bytes, [](png_structp stream, png_bytep dst, size_t count) {
+        auto& input = *static_cast<std::span<const uint8_t>*>(png_get_io_ptr(stream));
+        if (count > input.size()) png_error(stream, "truncated PNG");
+        std::memcpy(dst, input.data(), count);
+        input = input.subspan(count);
+    });
+    png_read_info(png, info);
+    const auto w = png_get_image_width(png, info);
+    const auto h = png_get_image_height(png, info);
+    const auto color = png_get_color_type(png, info);
+    if (!w || !h || uint64_t(w) * h > available / 4 ||
+        png_get_bit_depth(png, info) != 8 ||
+        png_get_interlace_type(png, info) != PNG_INTERLACE_NONE ||
+        (color != PNG_COLOR_TYPE_RGB && color != PNG_COLOR_TYPE_RGBA))
+        return false;
+    if (color == PNG_COLOR_TYPE_RGB) {
+        if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+        else png_set_add_alpha(png, 255, PNG_FILLER_AFTER);
+    }
+    png_read_update_info(png, info);
+    const auto stride = png_get_rowbytes(png, info);
+    if (stride != size_t(w) * 4) return false;
+    data = AllocatePayload(stride * h);
+    for (size_t y = 0; y < h; ++y) png_read_row(png, data.get() + y * stride, nullptr);
+    width = static_cast<int>(w);
+    height = static_cast<int>(h);
+    return true;
 }
 
 bool DecodeImageContainerBytes(const uint8_t* src, int size, int& width, int& height,
@@ -545,7 +607,7 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
     std::shared_ptr<Image> img_ptr = std::make_shared<Image>();
     auto&                  img     = *img_ptr;
     img.key                        = name;
-    auto pfile = mode == ImageRead::Probe ? m_vfs->TryOpen(path) : m_vfs->Open(path);
+    auto pfile = mode == ImageRead::Required ? m_vfs->Open(path) : m_vfs->TryOpen(path);
     if (! pfile) return nullptr;
     auto& file = *pfile;
     const auto invalid = [&]() -> std::shared_ptr<Image> {
@@ -554,6 +616,11 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
     };
     const auto end = file.Size();
     if (!LoadHeader(file, img.header, end)) return invalid();
+    const bool prefetch = mode == ImageRead::Prefetch;
+    size_t remaining = kPrefetchBytes;
+    if (prefetch && (img.header.type != ImageType::PNG || img.header.count != 1 ||
+                     img.header.depth != 1 || img.header.isSprite))
+        return {};
 
     // image
     const usize image_count = static_cast<usize>(img.header.count);
@@ -565,6 +632,7 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
 
         const i32 levels = file.ReadInt32();
         if (levels <= 0 || levels > (end - file.Tell()) / 12) return invalid();
+        if (prefetch && levels > 32) return {};
         const auto mipmap_count = static_cast<usize>(levels);
         if (i_image == 0) img.header.mipmapCount = (i32)mipmap_count;
         mipmaps.resize(mipmap_count);
@@ -598,6 +666,9 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
             // Raw mip levels and embedded video keep the buffer we read or
             // decompress. Only image containers need a separate pixel buffer.
             const auto stored_size = static_cast<size_t>(src_size);
+            if (prefetch && (stored_size > remaining ||
+                (LZ4_compressed && static_cast<size_t>(decompressed_size) > remaining - stored_size)))
+                return {};
             auto payload = AllocatePayload(stored_size);
             if (file.Read(payload.get(), stored_size) != stored_size) return invalid();
             if (LZ4_compressed) {
@@ -625,8 +696,14 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
             }
 
             int decoded_width, decoded_height;
-            if (!DecodeImageContainerBytes(payload.get(), src_size, decoded_width, decoded_height,
-                                           mipmap.data))
+            if (prefetch) {
+                const auto size = static_cast<size_t>(src_size);
+                if (!DecodePrefetchedPng({ payload.get(), size }, remaining - size,
+                                         decoded_width, decoded_height, mipmap.data))
+                    return {};
+                remaining -= static_cast<size_t>(decoded_width) * decoded_height * 4;
+            } else if (!DecodeImageContainerBytes(payload.get(), src_size, decoded_width,
+                                                  decoded_height, mipmap.data))
                 return invalid();
             if (img.header.depth > 1) {
                 if (decoded_width != mipmap.width || decoded_height != mipmap.height * mipmap.depth)
@@ -649,7 +726,7 @@ std::shared_ptr<Image> WPTexImageParser::Parse(const std::string& name, ImageRea
 
 ImageHeader WPTexImageParser::ParseHeader(const std::string& name, ImageRead mode) {
     std::string path  = "/assets/materials/" + name + ".tex";
-    auto pfile = mode == ImageRead::Probe ? m_vfs->TryOpen(path) : m_vfs->Open(path);
+    auto pfile = mode == ImageRead::Required ? m_vfs->Open(path) : m_vfs->TryOpen(path);
     if (! pfile) return {};
     auto& file = *pfile;
 

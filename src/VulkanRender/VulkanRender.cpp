@@ -42,6 +42,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1629,7 +1630,40 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
         p->prepare(scene, *m_device, m_rendering_resources);
         dependency_prepared_count++;
     }
+    // Only the initial live graph determines which images will be bound.
+    // The pipeline warmup graph also includes hidden layers. Looking ahead
+    // there would load unused assets and could outlive their scene.
+    struct ImageReadAhead {
+        size_t pass;
+        std::string key;
+    };
+    std::vector<ImageReadAhead> reads;
+    const auto cores = std::thread::hardware_concurrency();
+    const size_t limit = cores > 1 ? std::min(cores - 1, 3u) : 0;
+    if (!scene.first_frame_ok && limit) {
+        std::unordered_set<std::string> seen;
+        for (size_t index = 0; index < m_passes.size(); ++index) {
+            auto* pass = m_passes[index];
+            if (!pass || pass->prepared()) continue;
+            const auto bindings = pass->layerBindings();
+            if (!bindings) continue;
+            for (const auto& key : bindings->inputs) {
+                const auto texture = scene.textures.find(key);
+                if (texture == scene.textures.end() || !texture->second.canPrefetch ||
+                    scene.renderTargets.contains(key) || IsSpecTex(key) ||
+                    scene.dirtyImportedTextureKeys.contains(key) || !seen.insert(key).second ||
+                    m_device->tex_cache().FindTex(key)) continue;
+                reads.push_back({ index, key });
+            }
+        }
+    }
+    // Both in-flight work and completed images count against the limit
+    // until the first consuming pass has uploaded or discarded them.
+    size_t scheduled = 0;
+    size_t consumed = 0;
     for (size_t pass_index = 0; pass_index < m_passes.size(); ++pass_index) {
+        while (scheduled < reads.size() && scheduled < consumed + limit)
+            scene.PrefetchImage(reads[scheduled++].key);
         auto* p = m_passes[pass_index];
         // The final presentation pass is renderer-owned, outside graph residency. A topology
         // change can coincide with output replacement, so refresh this retained pass alongside
@@ -1658,6 +1692,13 @@ void VulkanRender::Impl::compileRenderGraph(Scene& scene, rg::RenderGraph& rg,
             already_prepared_count++;
         }
         if (p != nullptr && !p->prepared()) unprepared_count++;
+        while (consumed < reads.size() && reads[consumed].pass == pass_index) {
+            if (consumed < scheduled) scene.DiscardPrefetch(reads[consumed].key);
+            ++consumed;
+        }
+        // A single pass may have more inputs than the window can hold.
+        // Excess inputs have already been read by the synchronous path.
+        scheduled = std::max(scheduled, consumed);
     }
 
     m_device->tex_cache().RetireUnusedRenderTargets();

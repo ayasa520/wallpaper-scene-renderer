@@ -40,6 +40,7 @@ struct SceneTexture {
     u8              shaderComponents { 0 };
     bool            isVideo { false };
     bool            isSprite { false };
+    bool            canPrefetch { false };
     i32             width { 0 };
     i32             height { 0 };
     i32             mapWidth { 0 };

@@ -82,6 +82,14 @@ SceneTexture MakeSceneTexture(const std::string& name, const ImageHeader& header
     texture.format    = header.format;
     texture.shaderComponents = ShaderComponents(header);
     texture.isVideo   = header.isVideoTexture;
+    // Use the content extent for embedded PNGs. The outer texture may
+    // describe a much larger power-of-two allocation. Small images cost
+    // less to load inline than to dispatch to a separate decoder.
+    const auto pixels = int64_t(header.mapWidth) * header.mapHeight;
+    texture.canPrefetch = header.type == ImageType::PNG && header.count == 1 &&
+                          header.depth == 1 && !header.isSprite && !header.isVideoTexture &&
+                          header.mapWidth > 0 && header.mapHeight > 0 &&
+                          pixels >= 2 * 1024 * 1024 && pixels <= 24 * 1024 * 1024;
     texture.width     = header.width;
     texture.height    = header.height;
     texture.mapWidth  = header.mapWidth;
@@ -540,6 +548,7 @@ std::shared_ptr<Image> Scene::GetParsedImageIfReady(const std::string& texture_k
     const auto started_at = pending_it->second.started_at;
     auto       image      = pending_it->second.future.get();
     m_pending_parsed_images.erase(pending_it);
+    if (!image) return {};
 
     return CacheParsedImageResultLocked(texture_key,
                                         std::move(image),
@@ -564,11 +573,13 @@ std::shared_ptr<Image> Scene::ParseImageBlockingCached(const std::string& textur
             const auto started_at = pending_it->second.started_at;
             auto       image      = pending_it->second.future.get();
             m_pending_parsed_images.erase(pending_it);
-            return CacheParsedImageResultLocked(texture_key,
-                                                std::move(image),
-                                                started_at,
-                                                "SceneImageAsyncParseJoined",
-                                                "SceneImageAsyncParseFailed");
+            if (image) {
+                return CacheParsedImageResultLocked(texture_key,
+                                                    std::move(image),
+                                                    started_at,
+                                                    "SceneImageAsyncParseJoined",
+                                                    "SceneImageAsyncParseFailed");
+            }
         }
     }
 
@@ -583,40 +594,41 @@ std::shared_ptr<Image> Scene::ParseImageBlockingCached(const std::string& textur
                                         "SceneImageParseBlockingFailed");
 }
 
-Scene::ParsedImageRequest Scene::RequestParsedImageAsync(const std::string& texture_key) {
-    if (texture_key.empty() || imageParser == nullptr) {
-        return { ParsedImageRequestState::Failed, {} };
-    }
+void Scene::PrefetchImage(const std::string& texture_key) {
+    if (texture_key.empty() || !imageParser) return;
+    std::lock_guard lock(m_parsed_image_mutex);
+    if (m_parsed_image_cache.contains(texture_key) ||
+        m_failed_parsed_images.contains(texture_key) ||
+        m_pending_parsed_images.contains(texture_key)) return;
 
-    if (auto image = GetParsedImageIfReady(texture_key); image != nullptr) {
-        return { ParsedImageRequestState::Ready, image };
+    // Only decode immutable input bytes off the render thread. Resolution
+    // policy, cache publication and GPU allocation stay with the first
+    // actual reader. A declined prefetch must never cache a failed read.
+    PendingParsedImageRequest pending;
+    pending.started_at = std::chrono::steady_clock::now();
+    try {
+        pending.future = std::async(std::launch::async, [parser = imageParser.get(), texture_key] {
+            return parser->Parse(texture_key, ImageRead::Prefetch);
+        });
+    } catch (const std::system_error&) {
+        return; // Thread creation is optional. The consumer can still load inline.
     }
+    m_pending_parsed_images.emplace(texture_key, std::move(pending));
+    LOG_INFO("SceneImageAsyncParseQueued: key='%s'", texture_key.c_str());
+}
 
+void Scene::DiscardPrefetch(const std::string& texture_key) {
+    // A pass may exit before binding its textures. Release only unclaimed
+    // work so an unrelated failure or a cached live selection stays intact.
+    std::future<std::shared_ptr<Image>> unused;
     {
         std::lock_guard lock(m_parsed_image_mutex);
-        if (const auto cached_it = m_parsed_image_cache.find(texture_key);
-            cached_it != m_parsed_image_cache.end()) {
-            return { ParsedImageRequestState::Ready, cached_it->second };
-        }
-        if (m_failed_parsed_images.count(texture_key) != 0) {
-            return { ParsedImageRequestState::Failed, {} };
-        }
-        if (m_pending_parsed_images.count(texture_key) != 0) {
-            return { ParsedImageRequestState::Pending, {} };
-        }
-
-        auto*       parser   = imageParser.get();
-        std::string key_copy = texture_key;
-        PendingParsedImageRequest pending;
-        pending.started_at = std::chrono::steady_clock::now();
-        pending.future     = std::async(std::launch::async, [parser, key_copy]() {
-            return parser != nullptr ? parser->Parse(key_copy) : std::shared_ptr<Image> {};
-        });
-        m_pending_parsed_images.emplace(texture_key, std::move(pending));
+        const auto it = m_pending_parsed_images.find(texture_key);
+        if (it == m_pending_parsed_images.end()) return;
+        unused = std::move(it->second.future);
+        m_pending_parsed_images.erase(it);
     }
-
-    LOG_INFO("SceneImageAsyncParseQueued: key='%s'", texture_key.c_str());
-    return { ParsedImageRequestState::Pending, {} };
+    unused.wait();
 }
 
 void Scene::DropParsedImageCache(std::string_view texture_key) {

@@ -24,6 +24,7 @@ struct TestTextures : fs::Fs {
     int         opens {};
     bool        damaged { true };
     std::vector<uint8_t> movie;
+    std::vector<uint8_t> png;
 
     bool Contains(std::string_view path) const override {
         ++probes;
@@ -49,6 +50,14 @@ struct TestTextures : fs::Fs {
             for (auto value : { 1u, 1u, 1u, 0u, 0u }) u32(value);
             u32(static_cast<uint32_t>(movie.size()));
             bytes.insert(bytes.end(), movie.begin(), movie.end());
+        } else if (path == "/materials/container.tex" && !png.empty()) {
+            tag("TEXB0003");
+            u32(1);
+            u32(static_cast<uint32_t>(ImageType::PNG));
+            for (auto value : { 1u, 2u, 1u, 0u, 0u }) u32(value);
+            u32(static_cast<uint32_t>(png.size()));
+            bytes.insert(bytes.end(), png.begin(), png.end());
+            return std::make_shared<fs::MemBinaryStream>(std::move(bytes));
         } else if (path == "/materials/container.tex" && damaged) {
             tag("TEXB0003");
             u32(1);
@@ -93,6 +102,51 @@ void check_video_containers() {
     movie[8] = 'z';
     check(!parser.ParseHeader("movie").isVideoTexture && !parser.OpenVideo("movie").read,
           "unrecognized EBML type claimed as video");
+}
+
+void check_prefetch() {
+    fs::VFS vfs;
+    auto files = std::make_unique<TestTextures>();
+    auto& source = *files;
+    check(vfs.Mount("/assets", std::move(files)), "cannot mount texture inputs");
+    Scene scene;
+    scene.imageParser = std::make_unique<WPTexImageParser>(&vfs);
+    vfs.TrackRequiredReads("/assets");
+    scene.PrefetchImage("missing");
+    scene.DiscardPrefetch("missing");
+    check(vfs.FirstReadError().empty(), "an unused sampler failed the load");
+
+    // A 2x1 RGBA texture with linear gamma and color under transparent alpha.
+    // Data textures must keep both colors exactly as stored.
+    source.png = {
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82,
+        0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0, 244, 34, 127,
+        138, 0, 0, 0, 4, 103, 65, 77, 65, 0, 1, 134, 160, 49, 232, 150,
+        95, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 16, 84, 50, 102,
+        72, 174, 56, 211, 4, 0, 7, 191, 2, 144, 53, 44, 152, 19, 0, 0,
+        0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    };
+    const int before = source.opens;
+    scene.PrefetchImage("container");
+    scene.PrefetchImage("container");
+    const auto image = scene.ParseImageBlockingCached("container");
+    scene.DiscardPrefetch("container");
+    const uint8_t expected[] { 17, 34, 51, 0, 99, 120, 204, 130 };
+    check(image && image->slots[0].width == 2 && image->slots[0].height == 1 &&
+              image->slots[0].mipmaps[0].size == sizeof(expected) &&
+              !std::memcmp(image->slots[0].mipmaps[0].data.get(), expected, sizeof(expected)) &&
+              scene.GetParsedImageIfReady("container") == image && source.opens == before + 1,
+          "a prefetched texture changed pixels or was decoded twice");
+    scene.DropParsedImageCache("container");
+
+    scene.PrefetchImage("util/white");
+    check(scene.ParseImageBlockingCached("util/white") && vfs.FirstReadError().empty(),
+          "a declined prefetch blocked the required read");
+    source.png.clear();
+    scene.PrefetchImage("container");
+    check(!scene.ParseImageBlockingCached("container") &&
+              vfs.FinishTrackingReads() == "invalid file: /assets/materials/container.tex",
+          "a speculative miss hid an invalid required texture");
 }
 
 void check_live_selection() {
@@ -159,6 +213,7 @@ void check_live_selection() {
 
 int main() {
     check_video_containers();
+    check_prefetch();
     check_live_selection();
     fs::VFS vfs;
     WPTexImageParser parser(&vfs);

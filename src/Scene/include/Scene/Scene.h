@@ -131,18 +131,6 @@ public:
         return HdrMaterialsForQuality(bloom.quality, hdrMaterialsEligible);
     }
 
-    enum class ParsedImageRequestState
-    {
-        Ready,
-        Pending,
-        Failed,
-    };
-
-    struct ParsedImageRequest {
-        ParsedImageRequestState state { ParsedImageRequestState::Failed };
-        std::shared_ptr<Image>  image;
-    };
-
     Scene();
     ~Scene();
 
@@ -304,7 +292,8 @@ public:
 
     std::shared_ptr<Image>  GetParsedImageIfReady(const std::string& texture_key);
     std::shared_ptr<Image>  ParseImageBlockingCached(const std::string& texture_key);
-    ParsedImageRequest      RequestParsedImageAsync(const std::string& texture_key);
+    void                    PrefetchImage(const std::string& texture_key);
+    void                    DiscardPrefetch(const std::string& texture_key);
     void                    DropParsedImageCache(std::string_view texture_key);
     void                    ClearParsedImageCache();
     std::shared_ptr<const std::string> GetSystemTextureBinding(const std::string& name);
