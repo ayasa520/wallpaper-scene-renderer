@@ -36,6 +36,8 @@ void test_script_bindings() {
         // Two instances share a compiled module, another has distinct source.
         // All three still need a fresh engine, lexical state and event list.
         script.setting.script = R"(
+            if (arguments.length !== 1 || arguments[0] !== __env)
+                throw new Error('module arguments changed');
             const __workshopId = String(__nodeId);
             const asset = createLayerAssetHandle('models/test.json');
             let ticks = 0;
@@ -47,7 +49,18 @@ void test_script_bindings() {
                 return new Vec3(engine.tag, thisLayer.tag, ticks);
             }
         )";
-        if (i == 2) script.setting.script += "\n";
+        if (i == 2) {
+            script.setting.script += R"(
+                function createVideoTexture() { return __nodeId; }
+                if (thisLayer.getVideoTexture() !== __nodeId)
+                    throw new Error('layer ignored the local helper');
+                createVideoTexture = () => __nodeId + 1;
+                if (thisLayer.getVideoTexture() !== __nodeId + 1)
+                    throw new Error('layer ignored a reassigned helper');
+                const __bindings = 'local';
+                if (__bindings !== 'local') throw new Error('module scope collision');
+            )";
+        }
         check(host.RegisterPropertyScript(script), "binding registration failed");
     }
     host.Initialize();

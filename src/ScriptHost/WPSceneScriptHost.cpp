@@ -600,16 +600,19 @@ constexpr std::string_view kScriptBindings =
     "__native, __instanceId, __nodeId, __objectKind, __objectIndex, __propertyName, __props, "
     "__sharedTarget, console, input, generalSettings, engine, MediaPlaybackEvent, "
     "__normalizeTimerHandle, __makeTimerHandle, __toNumber, __parseVectorString, __vecValues, "
-    "__mixScalar, Vec2, Vec3, Vec4, WEMath, WEColor, WEVector, localStorage, __optionKinds, __setOption, "
-    "createScriptProperties, createTextureAnimation, createVideoTexture, createTimelineAnimation, "
-    "createAnimationLayer, createEffectMaterialObject, createEffectProxy, createParticleInstance, "
-    "createLayerProxy, createScriptMaterialObject, createThisObjectProxy, createLayerAssetHandle, "
-    "normalizeCreateLayerConfig, __sceneUpdateCallbacks, __sceneMethods, __sceneProxy, __layerProxy";
+    "__mixScalar, Vec2, Vec3, Vec4, WEMath, WEColor, WEVector, localStorage, __optionKinds, "
+    "__sceneUpdateCallbacks, __sceneMethods, __sceneProxy, __layerProxy";
+constexpr std::array kScriptFunctions {
+    "__setOption", "createScriptProperties", "createTextureAnimation", "createVideoTexture",
+    "createTimelineAnimation", "createAnimationLayer", "createEffectMaterialObject",
+    "createEffectProxy", "createParticleInstance", "createLayerProxy", "createScriptMaterialObject",
+    "createThisObjectProxy", "createLayerAssetHandle", "normalizeCreateLayerConfig"
+};
 
 std::string BuildScriptBindings() {
     std::ostringstream wrapper;
     wrapper
-        << "(function(__env, __getWorkshopId) {\n"
+        << "(function(__env, __getWorkshopId, __bindFunctions) {\n"
         << "  const __native = __env.native;\n"
         << "  const __instanceId = __env.instanceId;\n"
         << "  const __nodeId = __env.nodeId;\n"
@@ -1260,6 +1263,16 @@ std::string BuildScriptBindings() {
            "typeof normalized.file === 'string') return createLayerAssetHandle(normalized.file);\n"
         << "    return normalized;\n"
         << "  }\n"
+        << "  ({ ";
+    // The helper declarations are mutable. Give the module their defaults
+    // before creating its proxies, then dispatch internal calls through the
+    // same bindings the module sees, including later assignments.
+    std::string functions;
+    for (const auto* name : kScriptFunctions) {
+        if (!functions.empty()) functions += ", ";
+        functions += name;
+    }
+    wrapper << functions << " } = __bindFunctions({ " << functions << " }));\n"
         << "  const __sceneUpdateCallbacks = [];\n"
         << "  const __sceneMethods = {\n"
         << "    getAnimation(name) {\n"
@@ -1340,21 +1353,34 @@ std::string BuildScriptBindings() {
         // properties and resolve scene-owned timelines through their persistent instance.
         << "  const __layerProxy = __objectKind === 'scene'\n"
         << "    ? createThisObjectProxy() : createLayerProxy(__nodeId, 0);\n"
-        << "  return { " << kScriptBindings << " };\n"
-        << "})";
+        << "  return { " << kScriptBindings << " };\n})";
     return wrapper.str();
 }
 
 std::string BuildPersistentScript(std::string_view script_source) {
     const std::string body = AdaptSceneScriptSource(script_source);
+    std::string factory_name = "__makeBindings";
+    while (body.find(factory_name) != std::string::npos) factory_name += '_';
     std::ostringstream wrapper;
     wrapper
-        << "(function(__env, __makeBindings) {\n"
+        // Bind the shared helper outside the authored module. Its arguments
+        // object must continue to contain just the owner's environment.
+        << "(function(" << factory_name << ") { return function(__env) {\n";
+    // A var declaration preserves a hoisted function of the same name.
+    // Keep the temporary defaults inside the callback, outside author scope.
+    for (const auto* name : kScriptFunctions) wrapper << "  var " << name << ";\n";
+    wrapper
         // The imported module declares its workshop ID inside the body.
         // Resolve it from that closure when a layer is created, after the
         // module's lexical binding has been initialized.
-        << "  const { " << kScriptBindings << " } = __makeBindings(__env, "
-           "() => typeof __workshopId === 'string' ? __workshopId : '');\n"
+        << "  const { " << kScriptBindings << " } = " << factory_name << "(__env, "
+           "() => typeof __workshopId === 'string' ? __workshopId : '', defaults => {\n";
+    for (const auto* name : kScriptFunctions) {
+        wrapper << "    " << name << " ||= defaults." << name << ";\n"
+                << "    defaults." << name << " = (...args) => " << name << "(...args);\n";
+    }
+    wrapper << "    return defaults;\n  });\n";
+    wrapper
         << "  // Wallpaper Engine does not make thisLayer immutable; a few authored scene scripts "
            "rebind\n"
         << "  // it to another layer inside their module scope. Keep a separate __layerProxy for "
@@ -1432,7 +1458,7 @@ std::string BuildPersistentScript(std::string_view script_source) {
             << "      sharedOffsetedStartAniType: typeof shared.offsetedStartAni\n"
             << "    })\n";
     }
-    wrapper << "  };\n" << "})";
+    wrapper << "  };\n" << "}; })";
     return wrapper.str();
 }
 
@@ -8923,6 +8949,11 @@ JSValue CreateScriptFactory(WPSceneScriptHost::Opaque& opaque, const ScriptInsta
     // with its own environment, module variables, callbacks and lifecycle. Only immutable compiled
     // code is shared; failed compilations are not retained, so every owner keeps its error.
     JSValue factory = JS_IsException(program) ? program : JS_EvalFunction(context, program);
+    if (!JS_IsException(factory)) {
+        const JSValue binder = factory;
+        factory = JS_Call(context, binder, JS_UNDEFINED, 1, &opaque.binding_factory);
+        JS_FreeValue(context, binder);
+    }
     if constexpr (diagnostics::Enabled) {
         const double duration_ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - started).count();
@@ -9033,8 +9064,7 @@ bool InitializeScriptInstance(WPSceneScriptHost::Opaque* opaque, ScriptInstance&
     JSValue exports;
     {
         ScopedSceneScriptPhase phase(*opaque, SceneScriptExecutionPhase::GlobalEvaluation);
-        JSValue args[] { env, opaque->binding_factory };
-        exports = JS_Call(context, factory, JS_UNDEFINED, 2, args);
+        exports = JS_Call(context, factory, JS_UNDEFINED, 1, &env);
     }
     JS_FreeValue(context, factory);
     JS_FreeValue(context, env);
