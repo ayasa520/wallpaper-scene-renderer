@@ -593,12 +593,23 @@ std::unordered_map<std::string, std::string> BuildInitialGeneralSettings() {
     };
 }
 
-std::string BuildPersistentScript(std::string_view script_source) {
-    const std::string body = AdaptSceneScriptSource(script_source);
+// Compile the common bridge once per QuickJS context. Each call still creates
+// fresh proxies, timer closures, options and callback lists for one owner.
+// Keep the return value and the lexical names imported by the module in sync.
+constexpr std::string_view kScriptBindings =
+    "__native, __instanceId, __nodeId, __objectKind, __objectIndex, __propertyName, __props, "
+    "__sharedTarget, console, input, generalSettings, engine, MediaPlaybackEvent, "
+    "__normalizeTimerHandle, __makeTimerHandle, __toNumber, __parseVectorString, __vecValues, "
+    "__mixScalar, Vec2, Vec3, Vec4, WEMath, WEColor, WEVector, localStorage, __optionKinds, __setOption, "
+    "createScriptProperties, createTextureAnimation, createVideoTexture, createTimelineAnimation, "
+    "createAnimationLayer, createEffectMaterialObject, createEffectProxy, createParticleInstance, "
+    "createLayerProxy, createScriptMaterialObject, createThisObjectProxy, createLayerAssetHandle, "
+    "normalizeCreateLayerConfig, __sceneUpdateCallbacks, __sceneMethods, __sceneProxy, __layerProxy";
 
+std::string BuildScriptBindings() {
     std::ostringstream wrapper;
     wrapper
-        << "(function(__env) {\n"
+        << "(function(__env, __getWorkshopId) {\n"
         << "  const __native = __env.native;\n"
         << "  const __instanceId = __env.instanceId;\n"
         << "  const __nodeId = __env.nodeId;\n"
@@ -1213,9 +1224,8 @@ std::string BuildPersistentScript(std::string_view script_source) {
            "asset and\n"
         << "    // the imported workshop asset without embedding resource-type knowledge in the "
            "JS shim.\n"
-        << "    if (typeof __workshopId === 'string' && __workshopId.length > 0) {\n"
-        << "      handle.workshopId = __workshopId;\n"
-        << "    }\n"
+        << "    const workshopId = __getWorkshopId();\n"
+        << "    if (workshopId.length > 0) handle.workshopId = workshopId;\n"
         << "    return handle;\n"
         << "  }\n"
         // Keep value prototypes alive until JSON serialization consumes their conversion hooks.
@@ -1290,7 +1300,7 @@ std::string BuildPersistentScript(std::string_view script_source) {
         << "    createLayer(configuration) {\n"
         << "      const normalized = normalizeCreateLayerConfig(configuration);\n"
         << "      if (normalized === undefined) return null;\n"
-        << "      const workshopId = typeof __workshopId === 'string' ? __workshopId : '';\n"
+        << "      const workshopId = __getWorkshopId();\n"
         << "      const layerId = "
            "__native.createSceneLayer(normalized, workshopId);\n"
         << "      return layerId > 0 ? createLayerProxy(layerId) : null;\n"
@@ -1330,6 +1340,21 @@ std::string BuildPersistentScript(std::string_view script_source) {
         // properties and resolve scene-owned timelines through their persistent instance.
         << "  const __layerProxy = __objectKind === 'scene'\n"
         << "    ? createThisObjectProxy() : createLayerProxy(__nodeId, 0);\n"
+        << "  return { " << kScriptBindings << " };\n"
+        << "})";
+    return wrapper.str();
+}
+
+std::string BuildPersistentScript(std::string_view script_source) {
+    const std::string body = AdaptSceneScriptSource(script_source);
+    std::ostringstream wrapper;
+    wrapper
+        << "(function(__env, __makeBindings) {\n"
+        // The imported module declares its workshop ID inside the body.
+        // Resolve it from that closure when a layer is created, after the
+        // module's lexical binding has been initialized.
+        << "  const { " << kScriptBindings << " } = __makeBindings(__env, "
+           "() => typeof __workshopId === 'string' ? __workshopId : '');\n"
         << "  // Wallpaper Engine does not make thisLayer immutable; a few authored scene scripts "
            "rebind\n"
         << "  // it to another layer inside their module scope. Keep a separate __layerProxy for "
@@ -8866,6 +8891,13 @@ void ReleaseInitialScriptPrograms(WPSceneScriptHost::Opaque& opaque) {
 
 JSValue CreateScriptFactory(WPSceneScriptHost::Opaque& opaque, const ScriptInstance& instance) {
     JSContext* context = opaque.runtime.context;
+    if (JS_IsUndefined(opaque.binding_factory)) {
+        const auto source = BuildScriptBindings();
+        JSValue bindings = JS_Eval(context, source.c_str(), source.size(),
+                                   "<scene-script-bindings>", JS_EVAL_TYPE_GLOBAL);
+        if (JS_IsException(bindings)) return bindings;
+        opaque.binding_factory = bindings;
+    }
     const auto& source = instance.registration.setting.script;
     std::chrono::steady_clock::time_point started;
     if constexpr (diagnostics::Enabled) started = std::chrono::steady_clock::now();
@@ -9001,7 +9033,8 @@ bool InitializeScriptInstance(WPSceneScriptHost::Opaque* opaque, ScriptInstance&
     JSValue exports;
     {
         ScopedSceneScriptPhase phase(*opaque, SceneScriptExecutionPhase::GlobalEvaluation);
-        exports = JS_Call(context, factory, JS_UNDEFINED, 1, &env);
+        JSValue args[] { env, opaque->binding_factory };
+        exports = JS_Call(context, factory, JS_UNDEFINED, 2, args);
     }
     JS_FreeValue(context, factory);
     JS_FreeValue(context, env);
@@ -9591,6 +9624,7 @@ WPSceneScriptHost::~WPSceneScriptHost() {
         FreeJSValue(m_impl->runtime.context, m_impl->general_settings_object);
         FreeJSValue(m_impl->runtime.context, m_impl->scene_object);
         FreeJSValue(m_impl->runtime.context, m_impl->native_bridge);
+        FreeJSValue(m_impl->runtime.context, m_impl->binding_factory);
         FreeJSValue(m_impl->runtime.context, m_impl->user_properties_object);
         ReleaseInitialScriptPrograms(*m_impl);
         JS_FreeContext(m_impl->runtime.context);

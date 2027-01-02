@@ -180,6 +180,7 @@ struct WPSceneScriptHost::Opaque {
     JSValue                                      general_settings_object { JS_UNDEFINED };
     JSValue                                      scene_object { JS_UNDEFINED };
     JSValue                                      native_bridge { JS_UNDEFINED };
+    JSValue                                      binding_factory { JS_UNDEFINED };
     JSValue                                      user_properties_object { JS_UNDEFINED };
     JSClassID                                    model_data_class { JS_INVALID_CLASS_ID };
     JSClassID                                    material_object_class { JS_INVALID_CLASS_ID };

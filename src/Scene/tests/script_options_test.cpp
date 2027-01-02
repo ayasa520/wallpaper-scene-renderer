@@ -18,6 +18,49 @@ void check(bool ok, const char* message) {
     std::abort();
 }
 
+void test_script_bindings() {
+    Scene scene;
+    std::array<SceneNode, 3> nodes;
+    WPSceneScriptHost host(&scene, 1920, 1080);
+    for (int i = 0; i < 3; ++i) {
+        auto& node = nodes[static_cast<size_t>(i)];
+        node.ID() = i + 1;
+        scene.SetLayerNode(node.ID(), &node);
+        scene.EnsureSceneObject(node.ID()).SetKind(SceneObjectKind::Image);
+        WPSceneScriptRegistration script;
+        script.object_id = node.ID();
+        script.property_name = "origin";
+        script.value_type = WPDynamicValue::Type::Float3;
+        check(ParseUserSetting(nlohmann::json { { "value", "0 0 0" } }, script.setting,
+                               script.value_type), "binding input parsing failed");
+        // Two instances share a compiled module, another has distinct source.
+        // All three still need a fresh engine, lexical state and event list.
+        script.setting.script = R"(
+            const __workshopId = String(__nodeId);
+            const asset = createLayerAssetHandle('models/test.json');
+            let ticks = 0;
+            engine.tag = __nodeId;
+            scene.on('update', () => ++ticks);
+            export function init() { thisLayer = { tag: engine.tag }; }
+            export function update() {
+                if (asset.workshopId !== __workshopId) return new Vec3(-1);
+                return new Vec3(engine.tag, thisLayer.tag, ticks);
+            }
+        )";
+        if (i == 2) script.setting.script += "\n";
+        check(host.RegisterPropertyScript(script), "binding registration failed");
+    }
+    host.Initialize();
+    for (int step = 1; step <= 2; ++step) {
+        host.FrameBegin(1.0 / 60.0);
+        for (const auto& node : nodes) {
+            const float id = static_cast<float>(node.ID());
+            check(node.Translate() == Eigen::Vector3f(id, id, static_cast<float>(step)),
+                  "module binding, workshop namespace or update callback leaked across owners");
+        }
+    }
+}
+
 void test_camera_properties(bool orthographic) {
     Scene scene;
     scene.ortho[0] = 1920;
@@ -117,6 +160,7 @@ void test_camera_properties(bool orthographic) {
 } // namespace
 
 int main() {
+    test_script_bindings();
     test_camera_properties(true);
     test_camera_properties(false);
 
