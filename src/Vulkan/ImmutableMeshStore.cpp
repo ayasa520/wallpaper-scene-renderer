@@ -2,7 +2,6 @@
 
 #include "Device.hpp"
 #include "Scene/SceneMesh.h"
-#include "Util.hpp"
 
 #include <cstring>
 #include <utility>
@@ -84,7 +83,7 @@ bool ImmutableGpuBuffer::create(const Device& device, VkBufferUsageFlags usage,
     m_gpu       = std::move(*gpu);
     m_size      = data.size();
 
-    if (! CreateStagingBuffer(device.vma_allocator(), data.size(), m_stage)) return false;
+    if (!device.CreateUploadBuffer(data.size(), m_stage)) return false;
     std::memcpy(m_stage.mappedData(), data.data(), data.size());
     m_copy_recorded = false;
     return true;

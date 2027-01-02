@@ -105,7 +105,8 @@ StagingBuffer::VirtualBlock* StagingBuffer::newVirtualBlock(VkDeviceSize nsize) 
 bool StagingBuffer::increaseBuf(VkDeviceSize additional_size) {
     VmaBufferParameters next;
     const auto old_size = m_stage_buf.req_size;
-    if (!CreateStagingBuffer(m_device.vma_allocator(), old_size + additional_size, next)) return false;
+    if (!CreateStagingBuffer(m_device.vma_allocator(), old_size + additional_size, next,
+                             VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) return false;
 
     std::memcpy(next.mappedData(), m_stage_buf.mappedData(), old_size);
     std::memset(next.mappedData() + old_size, 0, additional_size);
@@ -117,7 +118,10 @@ bool StagingBuffer::increaseBuf(VkDeviceSize additional_size) {
 }
 
 bool StagingBuffer::allocate() {
-    if (! CreateStagingBuffer(m_device.vma_allocator(), m_size_step, m_stage_buf)) return false;
+    // Only the vertex and dynamic buffers keep their mappings across frames.
+    // Size these two allocations to the buffers instead of retaining a VMA block.
+    if (!CreateStagingBuffer(m_device.vma_allocator(), m_size_step, m_stage_buf,
+                             VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT)) return false;
     auto* block = newVirtualBlock(m_size_step);
     return block != nullptr;
 }

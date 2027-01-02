@@ -2,6 +2,7 @@
 
 #include "Utils/Logging.h"
 #include "GraphicsPipeline.hpp"
+#include "Util.hpp"
 #include "VideoTextureCache.hpp"
 
 #include <algorithm>
@@ -182,6 +183,33 @@ VkDeviceSize Device::GetUsage() const {
         total_usage += budgets[heap_index].usage;
     }
     return total_usage;
+}
+
+bool Device::CreateUploadBuffer(std::size_t size, VmaBufferParameters& buffer) const {
+    // One-shot mesh and texture transfers share a pool on the render thread.
+    // VMA can keep an empty block for reuse, so mixing these with long-lived
+    // mappings would pin a large host allocation for the rest of the scene.
+    const auto allocator = vma_allocator();
+    if (!m_upload_pool) {
+        const auto ci = StagingBufferInfo(size);
+        VmaPoolCreateInfo info {};
+        VmaPool pool {};
+        if (vmaFindMemoryTypeIndexForBufferInfo(allocator, &ci, &kStagingAllocation,
+                                                &info.memoryTypeIndex) == VK_SUCCESS &&
+            vmaCreatePool(allocator, &info, &pool) == VK_SUCCESS) {
+            m_upload_pool.emplace(allocator, pool);
+        }
+    }
+    return CreateStagingBuffer(allocator, size, buffer, 0,
+                               m_upload_pool ? m_upload_pool->handle : nullptr);
+}
+
+void Device::RetireUploadPool() {
+    if (!m_upload_pool) return;
+    // A later batch may already own staging buffers when a fence retires.
+    VmaPoolStats stats {};
+    vmaGetPoolStats(vma_allocator(), m_upload_pool->handle, &stats);
+    if (!stats.allocationCount) m_upload_pool.reset();
 }
 
 Device::Device() = default;

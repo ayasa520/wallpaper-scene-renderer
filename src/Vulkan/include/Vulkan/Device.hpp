@@ -51,6 +51,9 @@ public:
     TextureCache& tex_cache() const { return *m_tex_cache; }
     VideoTextureCache& video_tex_cache() const { return *m_video_tex_cache; }
 
+    bool CreateUploadBuffer(std::size_t size, VmaBufferParameters& buffer) const;
+    void RetireUploadPool();
+
     VkDeviceSize GetUsage() const;
 
 private:
@@ -60,6 +63,14 @@ private:
     vvk::Device             m_device;
     vvk::PhysicalDevice     m_gpu;
     vvk::VmaAllocatorHandle m_allocator;
+
+    // Outlive pending texture uploads, but release the pool before its allocator.
+    struct UploadPool {
+        VmaAllocator allocator;
+        VmaPool handle;
+        ~UploadPool() { vmaDestroyPool(allocator, handle); }
+    };
+    mutable std::optional<UploadPool> m_upload_pool;
 
     VkPhysicalDeviceFeatures m_features {};
     VkPhysicalDeviceProperties m_properties {};

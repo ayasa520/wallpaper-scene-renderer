@@ -27,7 +27,6 @@
 #include "Resource.hpp"
 #include "RenderCommandTrace.hpp"
 #include "GpuPassProfiler.hpp"
-#include "Vulkan/Util.hpp"
 
 #include "Core/ArrayHelper.hpp"
 
@@ -101,6 +100,13 @@ void WalkSceneMeshes(wallpaper::SceneNode* node,
     for (auto& child : node->GetChildren()) {
         WalkSceneMeshes(child.get(), fn);
     }
+}
+
+void RetireFrameUploads(Device& device, RenderingResources& rr) {
+    device.tex_cache().RetireCompletedUploads();
+    rr.immutable_meshes.retireStaging();
+    rr.immutable_meshes.retireUnused();
+    device.RetireUploadPool();
 }
 
 void ReleaseUploadedFileMeshCpu(wallpaper::Scene& scene) {
@@ -802,9 +808,7 @@ void VulkanRender::Impl::drawFrameSwapchain() {
 
     if (!checkVkResult(rr.fence_frame.Wait(vk_wait_time), "wait swapchain frame fence"))
         return;
-    m_device->tex_cache().RetireCompletedUploads();
-    rr.immutable_meshes.retireStaging();
-    rr.immutable_meshes.retireUnused();
+    RetireFrameUploads(*m_device, rr);
     if (rr.scene != nullptr) ReleaseUploadedFileMeshCpu(*rr.scene);
     if (!checkVkResult(rr.fence_frame.Reset(), "reset swapchain frame fence"))
         return;
@@ -824,9 +828,7 @@ bool VulkanRender::Impl::drainOffscreenFrame() {
     m_offscreen_fence_pending = false;
     if (!checkVkResult(rr.fence_frame.Wait(vk_wait_time), "wait deferred offscreen fence"))
         return false;
-    m_device->tex_cache().RetireCompletedUploads();
-    rr.immutable_meshes.retireStaging();
-    rr.immutable_meshes.retireUnused();
+    RetireFrameUploads(*m_device, rr);
     if (!checkVkResult(rr.fence_frame.Reset(), "reset deferred offscreen fence"))
         return false;
     return true;
@@ -1029,9 +1031,7 @@ void VulkanRender::Impl::drawFrameOffscreen(Scene& scene) {
         if (!checkVkResult(rr.fence_frame.Wait(vk_wait_time), "wait offscreen frame fence"))
             return;
         if (trace_frame) LOG_INFO("OffscreenFirstFrameTrace: stage=fence-wait-complete");
-        m_device->tex_cache().RetireCompletedUploads();
-        rr.immutable_meshes.retireStaging();
-        rr.immutable_meshes.retireUnused();
+        RetireFrameUploads(*m_device, rr);
         if (!checkVkResult(rr.fence_frame.Reset(), "reset offscreen frame fence"))
             return;
     }

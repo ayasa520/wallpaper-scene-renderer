@@ -6,7 +6,6 @@
 #include "Video/Upscale.hpp"
 #include "TexturePixels.hpp"
 #include "Device.hpp"
-#include "Util.hpp"
 
 #include "Image.hpp"
 #include "Core/MapSet.hpp"
@@ -373,7 +372,7 @@ BuildImageUploadJob(const Device& device, std::string_view key, const Image& ima
                         : static_cast<size_t>(mip.size);
     }
 
-    if (!CreateStagingBuffer(device.vma_allocator(), bytes, upload.staging)) return std::nullopt;
+    if (!device.CreateUploadBuffer(bytes, upload.staging)) return std::nullopt;
     auto* dst = upload.staging.mappedData();
     for (size_t level = 0; level < image_slot.mipmaps.size(); ++level) {
         const auto& mip = image_slot.mipmaps[level];
